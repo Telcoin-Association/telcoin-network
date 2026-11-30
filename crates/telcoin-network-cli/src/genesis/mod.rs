@@ -667,10 +667,17 @@ mod tests {
 
     /// The balance of the Issuance contract at mainnet genesis, in whole TEL.
     ///
-    /// The Issuance contract pays epoch rewards out of its own balance. 200,000,000 TEL covers
-    /// the 1,460 epochs of the first twelve months at [`MAINNET_EPOCH_ISSUANCE_TEL`], which pay
-    /// 199,999,560 TEL.
-    const MAINNET_ISSUANCE_FUNDING_TEL: u64 = 200_000_000;
+    /// The Issuance contract pays epoch rewards out of its own balance. 10,000,000 TEL covers 73
+    /// epochs at [`MAINNET_EPOCH_ISSUANCE_TEL`], which pay 9,999,978 TEL: 18 days of 6-hour
+    /// epochs. Issuance accepts TEL from the `ConsensusRegistry` only, so after genesis the
+    /// registry owner adds the rest of the first twelve months' 199,999,560 TEL through the
+    /// payable `allocateIssuance()`.
+    ///
+    /// Rewards accrue in the `ConsensusRegistry` at every epoch close whatever Issuance holds. A
+    /// reward claim that Issuance cannot cover reverts, and the amount stays owed. So does an
+    /// `unstake`, unless its caller accepts the shortfall (`acceptRewardShortfall`) and so gives up
+    /// the rewards Issuance cannot pay.
+    const MAINNET_ISSUANCE_FUNDING_TEL: u64 = 10_000_000;
 
     /// The gas target of mainnet worker 0, the only mainnet worker, under the EIP-1559 fee
     /// strategy (strategy 0 of `--worker-fee-config`).
@@ -1034,7 +1041,7 @@ mod tests {
     /// - epoch issuance [`MAINNET_EPOCH_ISSUANCE_TEL`] (136,986 TEL), passed explicitly (stake
     ///   amount / min withdrawal stay on the clap defaults, which also match the committed storage:
     ///   1M TEL / 1k TEL);
-    /// - Issuance contract balance [`MAINNET_ISSUANCE_FUNDING_TEL`] (200,000,000 TEL,
+    /// - Issuance contract balance [`MAINNET_ISSUANCE_FUNDING_TEL`] (10,000,000 TEL,
     ///   `--issuance-balance`), the pot the epoch rewards are paid from;
     /// - worker 0 fee config `0:0:1000000` (`--worker-fee-config`): the EIP-1559 strategy with a
     ///   gas target of [`MAINNET_WORKER_GAS_TARGET`] (1,000,000 gas), and no other worker;
