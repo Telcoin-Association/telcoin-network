@@ -766,9 +766,11 @@ where
                         );
                         // The signature is valid: report Accept before downstream work (#1772).
                         pending.accept().await;
-                        // Once we have seen 1/3 + 1 committe members have signed this it should be
-                        // valid.
-                        enough_sigs = (committee.len() / 3) + 1;
+                        // f + 1 distinct committee signers guarantee at least one honest one under
+                        // `n >= 3f + 1`. `n.div_ceil(3)` is `(n - 1) / 3 + 1`, the same value as
+                        // `Committee::validity_threshold` with one vote per member. `n / 3 + 1`
+                        // asked for f + 2 when `n` is a multiple of 3 (issue #646).
+                        enough_sigs = committee.len().div_ceil(3);
                         // The tally map is hard-capped so a flood of validly-signed but non-quorum
                         // results cannot grow it without bound. The cap SCALES with committee size
                         // (with `MAX_CONSENSUS_CERTS` as a floor): the number of Byzantine members
