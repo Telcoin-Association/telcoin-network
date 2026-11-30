@@ -56,6 +56,8 @@ The test refuses to replace a file that is not one of its placeholders.
 
 The ignored test `regenerate_mainnet_chain_configs` in the same file runs the genesis ceremony over the ten validator files and rewrites `genesis.yaml`, `committee.yaml` and `parameters.yaml`.
 It mints no keys.
+It also passes `mainnet/accounts.yaml` to the ceremony as `--accounts`, which merges its accounts into the genesis last of all; an entry replaces any account already at its address.
+The file maps each address to its balance in wei, in hex, and today funds two accounts with 5,000 TEL each.
 Before the ceremony it refuses a directory that does not hold exactly the ten files, a file whose `execution_address` is not its Safe, a proof of possession that does not verify for the file's BLS key and Safe, and a BLS key listed in two files.
 Rerun it after a `tn-contracts` artifact bump and after any change to the validator files:
 
@@ -87,6 +89,7 @@ The final mainnet data is installed in this order, in one commit:
    Check the remaining arguments at the same time: the stake and minimum withdrawal stay on the CLI defaults, and the epoch duration, the epoch issuance, the Issuance contract's balance (`--issuance-balance`) and worker 0's fee config (`--worker-fee-config`) come from constants in the same file.
    These four are decided: 6-hour epochs, 136,986 TEL for each epoch, 200,000,000 TEL on the Issuance contract, and one worker with the EIP-1559 fee strategy and a gas target of 1,000,000 gas.
    The header and batch delays are literals in the same argument list (`--max-header-delay-ms 1000`, `--min-header-delay-ms 350`, `--max-batch-delay-ms 250`), and the regeneration writes them to `parameters.yaml`.
+   Check `mainnet/accounts.yaml` as well: the regeneration passes it as `--accounts`, and the genesis funds each account it lists with the balance it lists.
 4. Fill `mainnet/bootstrap_servers.yaml` with the real bootstrap servers, the nodes that answer a new node's first contact, which need not be validators.
    Each entry lists the server's BLS key, its primary and worker addresses, and the `/p2p/<peer id>` of its network key.
    Every address must be a public IP address, not a DNS name, which the node does not resolve.

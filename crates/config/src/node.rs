@@ -1203,7 +1203,12 @@ mod test {
     /// regeneration passes as `--issuance-balance`. `Issuance.sol` pays the epoch rewards out of
     /// its own balance, so this is the pot every epoch reward comes from: 1,460 epochs of
     /// 136,986 TEL, the first twelve months of 6-hour epochs, pay 199,999,560 TEL of it.
-    const MAINNET_FUNDED_ACCOUNTS: [(Address, u64); 21] = [
+    ///
+    /// `0x9F403140Bc0574D7d36eA472b82DAa1Bbd4eF327` and
+    /// `0xBaEb92889696217A3A6be2175E5a95dC4cFFC9f7` hold 5,000 TEL each from
+    /// `chain-configs/mainnet/accounts.yaml`, which the mainnet regeneration passes as
+    /// `--accounts`.
+    const MAINNET_FUNDED_ACCOUNTS: [(Address, u64); 23] = [
         (GOVERNANCE_SAFE_ADDRESS, 10),
         (CONSENSUS_REGISTRY_ADDRESS, 10_000_000),
         (ISSUANCE_ADDRESS, 200_000_000),
@@ -1225,6 +1230,8 @@ mod test {
         (MAINNET_GOVERNANCE_SAFE_OWNERS[4], 100),
         (MAINNET_GOVERNANCE_SAFE_OWNERS[5], 100),
         (MAINNET_GOVERNANCE_SAFE_OWNERS[6], 100),
+        (address!("9F403140Bc0574D7d36eA472b82DAa1Bbd4eF327"), 5_000),
+        (address!("BaEb92889696217A3A6be2175E5a95dC4cFFC9f7"), 5_000),
     ];
 
     /// The accounts of the committed mainnet genesis that hold a balance are exactly

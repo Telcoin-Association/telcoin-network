@@ -1038,6 +1038,9 @@ mod tests {
     ///   `--issuance-balance`), the pot the epoch rewards are paid from;
     /// - worker 0 fee config `0:0:1000000` (`--worker-fee-config`): the EIP-1559 strategy with a
     ///   gas target of [`MAINNET_WORKER_GAS_TARGET`] (1,000,000 gas), and no other worker;
+    /// - the accounts of `chain-configs/mainnet/accounts.yaml` (`--accounts`), two accounts of
+    ///   5,000 TEL each, which the ceremony merges into the genesis last of all, an entry replacing
+    ///   any account already at its address;
     /// - a 1,000 ms max header delay, a 350 ms min header delay and a 250 ms max batch delay, which
     ///   the regeneration writes into parameters.yaml (`max_header_delay`, `min_header_delay`,
     ///   `max_batch_delay`). These are the values the benchmark fleet runs, with an idle round of
@@ -1076,6 +1079,7 @@ mod tests {
         let issuance_funding = MAINNET_ISSUANCE_FUNDING_TEL.to_string();
         // worker 0, strategy 0 (EIP-1559), gas target
         let worker_fee_config = format!("0:0:{MAINNET_WORKER_GAS_TARGET}");
+        let accounts = mainnet_chain_configs_dir().join("accounts.yaml").display().to_string();
         let ceremony = CommandParser::<GenesisArgs>::parse_from([
             "tn",
             "--chain-id",
@@ -1094,6 +1098,8 @@ mod tests {
             issuance_funding.as_str(),
             "--worker-fee-config",
             worker_fee_config.as_str(),
+            "--accounts",
+            accounts.as_str(),
             "--max-header-delay-ms",
             "1000",
             "--min-header-delay-ms",
