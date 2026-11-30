@@ -1097,7 +1097,7 @@ mod test {
     ///
     /// Equal storage means the same singleton, fallback handler, owners, owner order and
     /// threshold, so a reserve Safe is configured exactly like the Safes the genesis validators
-    /// stake under. Each holds 1,000,001 TEL (pinned in [`MAINNET_FUNDED_ACCOUNTS`]): a reserve
+    /// stake under. Each holds 1,000,000 TEL (pinned in [`MAINNET_FUNDED_ACCOUNTS`]): a reserve
     /// Safe that drifted from that configuration would be a Safe with other owners or another
     /// singleton holding that balance.
     #[test]
@@ -1194,28 +1194,37 @@ mod test {
     /// mainnet regeneration passes.
     ///
     /// The balances of the ten [`MAINNET_RESERVE_SAFES`] also come from tn-contracts' precompile
-    /// config (`RESERVE_SAFE_BALANCE`): 1,000,001 TEL each, the 1,000,000 TEL stake of a validator
-    /// that joins after genesis plus 1 TEL for gas.
+    /// config (`RESERVE_SAFE_BALANCE`): 1,000,000 TEL each, exactly the stake of a validator that
+    /// joins after genesis. Each of the seven [`MAINNET_GOVERNANCE_SAFE_OWNERS`] holds 100 TEL from
+    /// the same config (`SAFE_OWNER_BALANCE`), because a Safe never pays the gas of its own
+    /// transactions and the account that submits one does.
     ///
     /// The Issuance contract ([`ISSUANCE_ADDRESS`]) holds 200,000,000 TEL, which the mainnet
     /// regeneration passes as `--issuance-balance`. `Issuance.sol` pays the epoch rewards out of
     /// its own balance, so this is the pot every epoch reward comes from: 1,460 epochs of
     /// 136,986 TEL, the first twelve months of 6-hour epochs, pay 199,999,560 TEL of it.
-    const MAINNET_FUNDED_ACCOUNTS: [(Address, u64); 14] = [
+    const MAINNET_FUNDED_ACCOUNTS: [(Address, u64); 21] = [
         (GOVERNANCE_SAFE_ADDRESS, 10),
         (CONSENSUS_REGISTRY_ADDRESS, 10_000_000),
         (ISSUANCE_ADDRESS, 200_000_000),
         (address!("3DCc9a6f3A71F0A6C8C659c65558321c374E917a"), 1_000_000_000),
-        (MAINNET_RESERVE_SAFES[0], 1_000_001),
-        (MAINNET_RESERVE_SAFES[1], 1_000_001),
-        (MAINNET_RESERVE_SAFES[2], 1_000_001),
-        (MAINNET_RESERVE_SAFES[3], 1_000_001),
-        (MAINNET_RESERVE_SAFES[4], 1_000_001),
-        (MAINNET_RESERVE_SAFES[5], 1_000_001),
-        (MAINNET_RESERVE_SAFES[6], 1_000_001),
-        (MAINNET_RESERVE_SAFES[7], 1_000_001),
-        (MAINNET_RESERVE_SAFES[8], 1_000_001),
-        (MAINNET_RESERVE_SAFES[9], 1_000_001),
+        (MAINNET_RESERVE_SAFES[0], 1_000_000),
+        (MAINNET_RESERVE_SAFES[1], 1_000_000),
+        (MAINNET_RESERVE_SAFES[2], 1_000_000),
+        (MAINNET_RESERVE_SAFES[3], 1_000_000),
+        (MAINNET_RESERVE_SAFES[4], 1_000_000),
+        (MAINNET_RESERVE_SAFES[5], 1_000_000),
+        (MAINNET_RESERVE_SAFES[6], 1_000_000),
+        (MAINNET_RESERVE_SAFES[7], 1_000_000),
+        (MAINNET_RESERVE_SAFES[8], 1_000_000),
+        (MAINNET_RESERVE_SAFES[9], 1_000_000),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[0], 100),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[1], 100),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[2], 100),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[3], 100),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[4], 100),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[5], 100),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[6], 100),
     ];
 
     /// The accounts of the committed mainnet genesis that hold a balance are exactly
