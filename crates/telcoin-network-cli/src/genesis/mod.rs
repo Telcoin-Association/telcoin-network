@@ -630,14 +630,13 @@ mod tests {
     /// [`mainnet_final_data_is_complete`] refuses to find in either contract's storage.
     const MAINNET_PLACEHOLDER_OWNER: Address = address!("3DCc9a6f3A71F0A6C8C659c65558321c374E917a");
 
-    /// The placeholder dev-funded account of the committed mainnet genesis, the
-    /// `--dev-funded-account` that [`regenerate_mainnet_chain_configs`] passes. The ceremony
-    /// allocates it one billion TEL.
+    /// The placeholder dev-funded account of the mainnet genesis, the `--dev-funded-account` that
+    /// [`regenerate_mainnet_chain_configs`] passed until the launch decision. The ceremony
+    /// allocated it one billion TEL.
     ///
-    /// Whether mainnet has a dev-funded account, and which, is a launch decision. The commit
-    /// that installs the final mainnet data passes it in place of this constant, or drops the
-    /// flag, and keeps the constant: [`mainnet_final_data_is_complete`] fails while this account
-    /// holds a balance.
+    /// Mainnet has no dev-funded account, and the regeneration passes no `--dev-funded-account`.
+    /// The constant stays so that [`mainnet_final_data_is_complete`] fails if this account holds
+    /// a balance again.
     const MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT: Address =
         address!("3DCc9a6f3A71F0A6C8C659c65558321c374E917a");
 
@@ -1055,8 +1054,8 @@ mod tests {
     /// hold one file per genesis validator Safe, each staked under and signed over its Safe),
     /// then run the ceremony with flags mirroring the committed placeholder identity:
     /// - chain id 0x2db (731), unchanged from the committed genesis;
-    /// - owner [`MAINNET_PLACEHOLDER_OWNER`] and dev-funded account
-    ///   [`MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT`];
+    /// - owner [`MAINNET_PLACEHOLDER_OWNER`];
+    /// - no `--dev-funded-account`, so the mainnet genesis has no dev-funded account;
     /// - basefee address [`MAINNET_PLACEHOLDER_BASEFEE_ADDRESS`], preserving the committed
     ///   parameters.yaml;
     /// - epoch duration [`MAINNET_EPOCH_DURATION_SECS`] (21600s, the mainnet target of issue
@@ -1103,7 +1102,6 @@ mod tests {
         );
 
         let owner = MAINNET_PLACEHOLDER_OWNER.to_string();
-        let dev_funded_account = MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT.to_string();
         let basefee_address = MAINNET_PLACEHOLDER_BASEFEE_ADDRESS.to_string();
         let epoch_duration = MAINNET_EPOCH_DURATION_SECS.to_string();
         let epoch_issuance = MAINNET_EPOCH_ISSUANCE_TEL.to_string();
@@ -1117,8 +1115,6 @@ mod tests {
             "0x2db",
             "--consensus-registry-owner",
             owner.as_str(),
-            "--dev-funded-account",
-            dev_funded_account.as_str(),
             "--basefee-address",
             basefee_address.as_str(),
             "--epoch-duration-in-secs",
@@ -1527,10 +1523,13 @@ mod tests {
     /// the committed committee. They enter `committee_peers.yaml`, the peer map the genesis
     /// validators start with, so the gate refuses one that cannot be reached.
     ///
-    /// The owner, the dev-funded account and the basefee recipient are launch decisions, passed
-    /// as arguments of [`regenerate_mainnet_chain_configs`]. The gate compares them with the
-    /// placeholder constants that the regeneration passes today, so it cannot drift from what the
-    /// regeneration writes. The funding of the Issuance contract is decided: the regeneration
+    /// The owner and the basefee recipient are launch decisions, passed as arguments of
+    /// [`regenerate_mainnet_chain_configs`]. The gate compares them with the placeholder
+    /// constants that the regeneration passes today, so it cannot drift from what the
+    /// regeneration writes. Mainnet has no dev-funded account, and the regeneration passes no
+    /// `--dev-funded-account`. The gate refuses a balance on
+    /// [`MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT`], the account the regeneration passed before
+    /// that decision. The funding of the Issuance contract is decided: the regeneration
     /// passes [`MAINNET_ISSUANCE_FUNDING_TEL`], and
     /// `mainnet_genesis_funds_only_the_pinned_accounts` in `crates/config` pins the balance.
     /// The final-data commit also decides the TEL total-supply slot, which this gate does not

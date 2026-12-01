@@ -1188,10 +1188,8 @@ mod test {
     /// The accounts of the committed mainnet genesis that hold a balance, with their balances in
     /// whole TEL.
     ///
-    /// The governance Safe's balance comes from tn-contracts' precompile config, the
-    /// `ConsensusRegistry` holds the ten genesis stakes of 1,000,000 TEL, and
-    /// `0x3DCc9a6f3A71F0A6C8C659c65558321c374E917a` is the placeholder dev-funded account that the
-    /// mainnet regeneration passes.
+    /// The governance Safe's balance comes from tn-contracts' precompile config, and the
+    /// `ConsensusRegistry` holds the ten genesis stakes of 1,000,000 TEL.
     ///
     /// The balances of the ten [`MAINNET_RESERVE_SAFES`] also come from tn-contracts' precompile
     /// config (`RESERVE_SAFE_BALANCE`): 1,000,000 TEL each, exactly the stake of a validator that
@@ -1209,11 +1207,10 @@ mod test {
     /// `0xBaEb92889696217A3A6be2175E5a95dC4cFFC9f7` hold 5,000 TEL each from
     /// `chain-configs/mainnet/accounts.yaml`, which the mainnet regeneration passes as
     /// `--accounts`.
-    const MAINNET_FUNDED_ACCOUNTS: [(Address, u64); 23] = [
+    const MAINNET_FUNDED_ACCOUNTS: [(Address, u64); 22] = [
         (GOVERNANCE_SAFE_ADDRESS, 10),
         (CONSENSUS_REGISTRY_ADDRESS, 10_000_000),
         (ISSUANCE_ADDRESS, 10_000_000),
-        (address!("3DCc9a6f3A71F0A6C8C659c65558321c374E917a"), 1_000_000_000),
         (MAINNET_RESERVE_SAFES[0], 1_000_000),
         (MAINNET_RESERVE_SAFES[1], 1_000_000),
         (MAINNET_RESERVE_SAFES[2], 1_000_000),
