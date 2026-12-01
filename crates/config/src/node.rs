@@ -1206,8 +1206,8 @@ mod test {
     /// of it. After genesis the governance Safe, which owns the `ConsensusRegistry`, adds the rest
     /// of the first twelve months' 199,999,560 TEL through `allocateIssuance()`.
     ///
-    /// `0x9F403140Bc0574D7d36eA472b82DAa1Bbd4eF327` and
-    /// `0xBaEb92889696217A3A6be2175E5a95dC4cFFC9f7` hold 5,000 TEL each from
+    /// The LayerZero bridge's two accounts, `0x9F403140Bc0574D7d36eA472b82DAa1Bbd4eF327` and
+    /// `0xBaEb92889696217A3A6be2175E5a95dC4cFFC9f7`, hold 5,000 TEL each from
     /// `chain-configs/mainnet/accounts.yaml`, which the mainnet regeneration passes as
     /// `--accounts`.
     const MAINNET_FUNDED_ACCOUNTS: [(Address, u64); 22] = [

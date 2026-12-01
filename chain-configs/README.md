@@ -63,7 +63,7 @@ It stays for minting a throwaway set into a directory emptied by hand, for a tes
 The ignored test `regenerate_mainnet_chain_configs` in the same file runs the genesis ceremony over the ten validator files and rewrites `genesis.yaml`, `committee.yaml` and `parameters.yaml`.
 It mints no keys.
 It also passes `mainnet/accounts.yaml` to the ceremony as `--accounts`, which merges its accounts into the genesis last of all; an entry replaces any account already at its address.
-The file maps each address to its balance in wei, in hex, and today funds two accounts with 5,000 TEL each.
+The file maps each address to its balance in wei, in hex, and today funds the LayerZero bridge's two accounts with 5,000 TEL each.
 Before the ceremony it refuses a directory that does not hold exactly the ten files, a file whose `execution_address` is not its Safe, a proof of possession that does not verify for the file's BLS key and Safe, and a BLS key listed in two files.
 Rerun it after a `tn-contracts` artifact bump and after any change to the validator files:
 
@@ -109,7 +109,7 @@ Steps 2, 3 and 4 are done; step 1 happens outside the repository and no commit r
    The TEL precompile account `0x00000000000000000000000000000000000007e1` holds the 100,000,000,000 TEL supply in its storage slot 100, and the governance Safe holds 99,914,983,000 TEL, the part of the supply that no other genesis account holds, so the genesis balances sum to exactly the supply.
    `mainnet_genesis_balances_sum_to_the_tel_total_supply` checks the slot and the sum, so a change to an allocation the ceremony makes (`--issuance-balance`, the stakes, `accounts.yaml`) needs the matching change in tn-contracts' generator.
    The header and batch delays are literals in the same argument list (`--max-header-delay-ms 1000`, `--min-header-delay-ms 350`, `--max-batch-delay-ms 250`), and the regeneration writes them to `parameters.yaml`.
-   Check `mainnet/accounts.yaml` as well: the regeneration passes it as `--accounts`, and the genesis funds each account it lists with the balance it lists.
+   Check `mainnet/accounts.yaml` as well: the regeneration passes it as `--accounts`, and the genesis funds each account it lists with the balance it lists, today the LayerZero bridge's two accounts with 5,000 TEL each.
 4. Done: `mainnet/bootstrap_servers.yaml` lists the real bootstrap servers, the nodes that answer a new node's first contact, which need not be validators.
    Any later change to the list keeps its rules.
    Each entry lists the server's BLS key, its primary and worker addresses, and the `/p2p/<peer id>` of its network key.
