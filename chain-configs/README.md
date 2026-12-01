@@ -42,7 +42,7 @@ For the registry ABI that is live today, read the `tn-contracts` sources or the 
 `mainnet/` (chain ID 731) is not the final mainnet configuration yet.
 Its `bootstrap_servers.yaml` lists the real mainnet bootstrap servers.
 Its validator files are the ten collected node-info records of the genesis validators.
-The genesis timestamp and the launch values of "Final data" step 3 are still placeholders, so `genesis.yaml` and `parameters.yaml` are not final either.
+The launch values of "Final data" step 3 are set, and only the genesis timestamp is still a placeholder, so `genesis.yaml` is not final either.
 
 ### The validator files
 
@@ -89,7 +89,7 @@ The ignored test `mainnet_final_data_is_complete` in `crates/telcoin-network-cli
 Run it by name with `cargo nextest run -p telcoin-network-cli --run-ignored ignored-only -E 'test(mainnet_final_data_is_complete)'`.
 
 The final mainnet data is installed in this order.
-Steps 2 and 4 are done; the remaining steps land in one commit:
+Steps 2, 3 and 4 are done; step 1 happens outside the repository and no commit records it; steps 5 to 9 land in one commit:
 
 1. Confirm each operator's BLS public key out of band.
    The operator reads back the `bls_public_key` of their file over a second channel and confirms the Safe index they were assigned.
@@ -97,11 +97,11 @@ Steps 2 and 4 are done; the remaining steps land in one commit:
    The check happens outside the repository, and no commit records it.
 2. Done: `mainnet/validators/validator-NN.yaml` is the collected file of the operator assigned Safe NN, under the same file names.
    The regeneration refuses a directory that does not hold exactly the ten files.
-3. Set the launch value in the ceremony arguments of `regenerate_mainnet_chain_configs`: the basefee recipient (`--basefee-address`).
-   Today this argument passes the constant `MAINNET_PLACEHOLDER_BASEFEE_ADDRESS`.
-   Replace the argument and keep the constant, which the final-data gate refuses to find in `parameters.yaml`.
-   The owner of the ConsensusRegistry and WorkerConfigs is decided: the governance Safe `0x00000000000000000000000000000000000007a0` (`GOVERNANCE_SAFE_ADDRESS`), which the regeneration passes as `--consensus-registry-owner`.
-   The dev-funded account is decided: mainnet has none, and the regeneration passes no `--dev-funded-account`.
+3. Done: the ceremony arguments of `regenerate_mainnet_chain_configs` carry the launch values.
+   The owner of the ConsensusRegistry and WorkerConfigs is the governance Safe `0x00000000000000000000000000000000000007a0` (`GOVERNANCE_SAFE_ADDRESS`), which the regeneration passes as `--consensus-registry-owner`.
+   Mainnet has no dev-funded account, and the regeneration passes no `--dev-funded-account`.
+   The basefee recipient is the governance Safe too, and the regeneration passes it as `--basefee-address`.
+   The placeholder constants `MAINNET_PLACEHOLDER_OWNER`, `MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT` and `MAINNET_PLACEHOLDER_BASEFEE_ADDRESS` stay, because the final-data gate refuses each of them.
    Check the remaining arguments at the same time: the stake and minimum withdrawal stay on the CLI defaults, and the epoch duration, the epoch issuance, the Issuance contract's balance (`--issuance-balance`) and worker 0's fee config (`--worker-fee-config`) come from constants in the same file.
    These four are decided: 6-hour epochs, 136,986 TEL for each epoch, 10,000,000 TEL on the Issuance contract, and one worker with the EIP-1559 fee strategy and a gas target of 1,000,000 gas.
    After genesis the governance Safe, as the owner of the ConsensusRegistry, adds the rest of the first twelve months' issuance to the Issuance contract through `allocateIssuance()`.
@@ -119,6 +119,5 @@ Steps 2 and 4 are done; the remaining steps land in one commit:
 8. Run the mainnet tests: `cargo nextest run -p tn-types -p tn-config -p telcoin-network-cli`, which now includes the final-data gate, and `cargo nextest run -p tn-reth -E 'test(mainnet)'`.
 9. Commit the regenerated `genesis.yaml`, `committee.yaml`, `parameters.yaml` and `committee_peers.yaml`, the ceremony arguments, the pinned constants and the gate together.
 
-Some of these steps cannot be done yet.
-The basefee recipient of step 3 is a launch decision that has not been made yet, so the committed `parameters.yaml` keeps its placeholder.
-Step 5 waits for a ceremony option that fixes the genesis timestamp: today the ceremony stamps the wall clock, so it is run with the fixed launch timestamp once that option is available.
+Only step 5 cannot be done yet.
+It waits for a ceremony option that fixes the genesis timestamp: today the ceremony stamps the wall clock, so it is run with the fixed launch timestamp once that option is available.

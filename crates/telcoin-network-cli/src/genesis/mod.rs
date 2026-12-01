@@ -640,12 +640,13 @@ mod tests {
     const MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT: Address =
         address!("3DCc9a6f3A71F0A6C8C659c65558321c374E917a");
 
-    /// The placeholder basefee recipient of the committed mainnet `parameters.yaml`, the
-    /// `--basefee-address` that [`regenerate_mainnet_chain_configs`] passes.
+    /// The placeholder basefee recipient of the mainnet `parameters.yaml`, the
+    /// `--basefee-address` that [`regenerate_mainnet_chain_configs`] passed until the launch
+    /// decision.
     ///
-    /// The mainnet recipient is a launch decision. The commit that installs the final mainnet
-    /// data passes it in place of this constant and keeps the constant, which
-    /// [`mainnet_final_data_is_complete`] refuses to find in `parameters.yaml`.
+    /// The governance Safe ([`GOVERNANCE_SAFE_ADDRESS`]) receives the mainnet base fees now. The
+    /// constant stays so that [`mainnet_final_data_is_complete`] refuses to find it in
+    /// `parameters.yaml`.
     const MAINNET_PLACEHOLDER_BASEFEE_ADDRESS: Address =
         address!("9999999999999999999999999999999999999999");
 
@@ -1117,13 +1118,12 @@ mod tests {
     /// node-info files `chain-configs/mainnet/validators/validator-00.yaml` to `validator-09.yaml`
     /// as the ceremony's validators ([`stage_mainnet_validators`] refuses a set that does not
     /// hold one file per genesis validator Safe, each staked under and signed over its Safe),
-    /// then run the ceremony with flags mirroring the committed placeholder identity:
+    /// then run the ceremony with flags set to the launch values:
     /// - chain id 0x2db (731), unchanged from the committed genesis;
     /// - owner [`GOVERNANCE_SAFE_ADDRESS`]: the governance Safe owns both the `ConsensusRegistry`
     ///   and `WorkerConfigs`;
     /// - no `--dev-funded-account`, so the mainnet genesis has no dev-funded account;
-    /// - basefee address [`MAINNET_PLACEHOLDER_BASEFEE_ADDRESS`], preserving the committed
-    ///   parameters.yaml;
+    /// - basefee address [`GOVERNANCE_SAFE_ADDRESS`]: the governance Safe receives the base fees;
     /// - epoch duration [`MAINNET_EPOCH_DURATION_SECS`] (21600s, the mainnet target of issue
     ///   #1512). Do not decode this value from the committed file: that copied a stale 86400s into
     ///   each regeneration;
@@ -1168,7 +1168,7 @@ mod tests {
         );
 
         let owner = GOVERNANCE_SAFE_ADDRESS.to_string();
-        let basefee_address = MAINNET_PLACEHOLDER_BASEFEE_ADDRESS.to_string();
+        let basefee_address = GOVERNANCE_SAFE_ADDRESS.to_string();
         let epoch_duration = MAINNET_EPOCH_DURATION_SECS.to_string();
         let epoch_issuance = MAINNET_EPOCH_ISSUANCE_TEL.to_string();
         let issuance_funding = MAINNET_ISSUANCE_FUNDING_TEL.to_string();
@@ -1589,16 +1589,16 @@ mod tests {
     /// the committed committee. They enter `committee_peers.yaml`, the peer map the genesis
     /// validators start with, so the gate refuses one that cannot be reached.
     ///
-    /// The basefee recipient is a launch decision, passed as an argument of
-    /// [`regenerate_mainnet_chain_configs`]. The gate compares it with the placeholder constant
-    /// that the regeneration passes today, so it cannot drift from what the regeneration writes.
-    /// The governance Safe owns the `ConsensusRegistry` and `WorkerConfigs`, and the regeneration
-    /// passes it as `--consensus-registry-owner`. The gate refuses
-    /// [`MAINNET_PLACEHOLDER_OWNER`], the owner the regeneration passed before that decision, in
-    /// either contract's storage. Mainnet has no dev-funded account, and the regeneration passes
-    /// no `--dev-funded-account`. The gate refuses a balance on
-    /// [`MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT`], the account the regeneration passed before
-    /// that decision. The funding of the Issuance contract is decided: the regeneration
+    /// The owner, the dev-funded account and the basefee recipient are decided, and each is an
+    /// argument of [`regenerate_mainnet_chain_configs`]. The governance Safe
+    /// ([`GOVERNANCE_SAFE_ADDRESS`]) owns the `ConsensusRegistry` and `WorkerConfigs`, and the
+    /// regeneration passes it as `--consensus-registry-owner`. Mainnet has no dev-funded account,
+    /// and the regeneration passes no `--dev-funded-account`. The governance Safe receives the
+    /// base fees, and the regeneration passes it as `--basefee-address`. The gate keeps refusing
+    /// the three placeholders the regeneration passed before those decisions:
+    /// [`MAINNET_PLACEHOLDER_OWNER`] in either contract's storage, a balance on
+    /// [`MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT`], and [`MAINNET_PLACEHOLDER_BASEFEE_ADDRESS`] in
+    /// `parameters.yaml`. The funding of the Issuance contract is decided: the regeneration
     /// passes [`MAINNET_ISSUANCE_FUNDING_TEL`], and
     /// `mainnet_genesis_funds_only_the_pinned_accounts` in `crates/config` pins the balance.
     /// The final-data commit also decides the TEL total-supply slot, which this gate does not

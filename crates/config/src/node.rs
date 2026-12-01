@@ -1510,8 +1510,7 @@ mod test {
         let adiri: Parameters =
             serde_yaml::from_str(TESTNET_PARAMETERS).expect("adiri parameters parse");
         assert_eq!(
-            mainnet.basefee_address,
-            address!("0x9999999999999999999999999999999999999999"),
+            mainnet.basefee_address, GOVERNANCE_SAFE_ADDRESS,
             "mainnet's committed basefee address changed"
         );
         assert_eq!(
