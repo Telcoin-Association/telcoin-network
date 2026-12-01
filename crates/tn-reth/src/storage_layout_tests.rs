@@ -35,7 +35,7 @@ use tn_storage::exec_state_pack::{ExecStateAccount, ExecStatePackReader};
 use tn_types::{
     gas_accumulator::{BaseFeeContainer, GasAccumulator},
     keccak256, now, Address, BlockNumHash, Bytes, ConsensusOutput, GenesisAccount, NodeMode,
-    SealedHeader, TaskManager, B256, U256,
+    SealedHeader, TaskManager, B256, MIN_PROTOCOL_BASE_FEE, U256,
 };
 
 /// The layouts under test.
@@ -119,7 +119,8 @@ impl Plan {
         let mut owner = governance_owner_factory();
         let created = owner.address().create(3);
         let mut tx = |to: Option<Address>, value: u64, input: Bytes| {
-            owner.create_eip1559_encoded(chain.clone(), None, 100, to, U256::from(value), input)
+            let fee_cap = u128::from(MIN_PROTOCOL_BASE_FEE) * 2;
+            owner.create_eip1559_encoded(chain.clone(), None, fee_cap, to, U256::from(value), input)
         };
         let block1 = vec![
             tx(Some(FRESH[0]), 1, Bytes::new()),

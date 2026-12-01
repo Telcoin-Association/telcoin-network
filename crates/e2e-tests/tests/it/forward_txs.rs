@@ -7,7 +7,7 @@
 use crate::common::{
     acquire_test_permit, address_from_word, call_rpc, get_balance, get_balance_above_with_retry,
     get_key, get_node_info, get_node_mode, network_advancing, scrape_metrics, send_tel,
-    start_observer_with_args, start_validator, ProcessGuard, WEI_PER_TEL,
+    start_observer_with_args, start_validator, ProcessGuard, TEST_GAS_PRICE, WEI_PER_TEL,
 };
 use alloy::{
     consensus::{
@@ -36,8 +36,6 @@ use tracing::info;
 
 /// The chain id of the harness genesis, the one `send_tel` signs for.
 const TEST_CHAIN_ID: u64 = 0xde7e1;
-/// Legacy gas price, in wei, of every transfer these tests sign.
-const GAS_PRICE: u128 = 250;
 /// Gas limit of a plain value transfer.
 const TRANSFER_GAS: u128 = 21_000;
 /// Value of each funded transfer.
@@ -221,7 +219,7 @@ fn test_restarts_observer_forward_txs() -> eyre::Result<()> {
     let start_balance = get_balance(&net.obs_url, &to.to_string(), 5)?;
 
     // the first submission meets the dead target first, so it can only land through failover
-    let hash = send_tel(&net.obs_url, &key, to, TRANSFER_AMOUNT, GAS_PRICE, TRANSFER_GAS, 0)?;
+    let hash = send_tel(&net.obs_url, &key, to, TRANSFER_AMOUNT, TEST_GAS_PRICE, TRANSFER_GAS, 0)?;
     wait_for_receipt(validator, &hash)?;
     get_balance_above_with_retry(&net.obs_url, &to.to_string(), start_balance)?;
 
@@ -354,7 +352,7 @@ fn test_restarts_observer_forward_txs_sanitized() -> eyre::Result<()> {
     );
 
     let start_balance = get_balance(&net.obs_url, &to.to_string(), 5)?;
-    let hash = send_tel(&net.obs_url, &key, to, TRANSFER_AMOUNT, GAS_PRICE, TRANSFER_GAS, 0)?;
+    let hash = send_tel(&net.obs_url, &key, to, TRANSFER_AMOUNT, TEST_GAS_PRICE, TRANSFER_GAS, 0)?;
     wait_for_receipt(&net.client_urls[0], &hash)?;
     get_balance_above_with_retry(&net.obs_url, &to.to_string(), start_balance)?;
     eyre::ensure!(
@@ -402,7 +400,7 @@ fn signed_transfer(key: &str, to: Address, nonce: u128) -> eyre::Result<Vec<u8>>
         nonce,
         to: Some(to.into_array()),
         value: TRANSFER_AMOUNT,
-        gas_price: GAS_PRICE,
+        gas_price: TEST_GAS_PRICE,
         gas: TRANSFER_GAS,
         data: vec![],
     };
@@ -416,7 +414,7 @@ fn eip1559_transfer(chain_id: u64, to: Address) -> TxEip1559 {
         chain_id,
         nonce: 0,
         gas_limit: 21_000,
-        max_fee_per_gas: GAS_PRICE,
+        max_fee_per_gas: TEST_GAS_PRICE,
         max_priority_fee_per_gas: 0,
         to: TxKind::Call(to),
         value: U256::from(1),
