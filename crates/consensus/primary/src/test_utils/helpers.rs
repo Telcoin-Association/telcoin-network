@@ -14,7 +14,7 @@ use std::{
 use tempfile::TempDir;
 use tn_config::KeyConfig;
 use tn_reth::{
-    test_utils::{batch, TransactionFactory},
+    test_utils::{batch, TransactionFactory, RANDOM_TX_FEE_CAP},
     RethChainSpec,
 };
 use tn_types::{
@@ -67,12 +67,11 @@ pub fn fixture_payload_with_rand<R: Rng + ?Sized>(
     payload
 }
 
-/// Create a transaction with a randomly generated keypair.
+/// Create a transaction with a randomly generated keypair and a fee cap of [`RANDOM_TX_FEE_CAP`].
 pub fn transaction_with_rand<R: Rng + ?Sized>(rand: &mut R) -> Vec<u8> {
     let mut tx_factory = TransactionFactory::new_random_from_seed(rand);
     let chain = test_chain_spec_arc();
-    // TODO: this is excessively high, but very unlikely to ever fail
-    let gas_price = 875000000;
+    let gas_price = RANDOM_TX_FEE_CAP;
     let value = U256::from(10).checked_pow(U256::from(18)).expect("1e18 doesn't overflow U256");
 
     // random transaction

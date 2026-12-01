@@ -12,7 +12,8 @@ fn main() {
     // before any threads exist (see `get_bls_passphrase_from_env`).
     let preloaded = get_bls_passphrase_from_env();
     // Seeds reth's transaction pool defaults, then parses (see `Cli::parse_args`). The seeding
-    // has to precede the parse: clap resolves `--txpool.max-account-slots` against those defaults.
+    // has to precede the parse: clap resolves `--txpool.max-account-slots` and
+    // `--txpool.minimal-protocol-fee` against those defaults.
     let cli = Cli::<NoArgs>::parse_args();
 
     let passphrase = cli.resolve_bls_passphrase(preloaded).unwrap_or_else(|err| {

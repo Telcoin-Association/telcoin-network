@@ -569,7 +569,7 @@ impl TransactionFactory {
     /// - chain_id: 2017 (adiri testnet)
     /// - nonce: `Self::nonce` (correctly incremented)
     /// - max_priority_fee_per_gas: 0 (no tip)
-    /// - max_fee_per_gas: basefee minimum (7 wei)
+    /// - max_fee_per_gas: basefee minimum ([`MIN_PROTOCOL_BASE_FEE`]: 10 gwei, 7 wei with `adiri`)
     /// - gas_limit: 1_000_000 wei
     /// - to: None (results in `TxKind::Create`)
     /// - value: 1TEL (1^10*18 wei)
@@ -624,7 +624,7 @@ impl TransactionFactory {
     /// All arguments are optional and default to:
     /// - chain_id: 2017 (adiri testnet)
     /// - nonce: `Self::nonce` (correctly incremented)
-    /// - gas_price: basefee minimum (7 wei)
+    /// - gas_price: basefee minimum ([`MIN_PROTOCOL_BASE_FEE`]: 10 gwei, 7 wei with `adiri`)
     /// - gas_limit: 1_000_000 wei
     /// - to: None (results in `TxKind::Create`)
     /// - value: 1TEL (1^10*18 wei)
@@ -739,10 +739,18 @@ pub fn get_gas_price(reth_env: &RethEnv) -> u128 {
     reth_env.get_gas_price().expect("gas price")
 }
 
-/// Create a random encoded transaction.
+/// The fee cap of the random transactions [`transaction`] builds.
+///
+/// Twice [`MIN_PROTOCOL_BASE_FEE`] leaves room for a base fee that has risen from the floor. The
+/// 100_000 wei on top clears the small fixed fees tests give these transactions' batches (a
+/// `Static` fee of 12_345 wei, `MIN_PROTOCOL_BASE_FEE + 3_000`) in an `adiri` build, whose floor
+/// is 7 wei.
+pub const RANDOM_TX_FEE_CAP: u128 = 2 * MIN_PROTOCOL_BASE_FEE as u128 + 100_000;
+
+/// Create a random encoded transaction with a fee cap of [`RANDOM_TX_FEE_CAP`].
 pub fn transaction(chain: Arc<RethChainSpec>) -> Vec<u8> {
     let mut tx_factory = TransactionFactory::new_random();
-    let gas_price = 100_000;
+    let gas_price = RANDOM_TX_FEE_CAP;
     let value = U256::from(10).checked_pow(U256::from(18)).expect("1e18 doesn't overflow U256");
 
     // random transaction
@@ -886,7 +894,8 @@ pub fn governance_owner_factory() -> TransactionFactory {
 ///
 /// Burning a validator's ConsensusNFT forcibly ejects it from the current and both future
 /// committees. The caller supplies the governance factory (see [`governance_owner_factory`])
-/// so nonces stay sequential across multiple governance transactions.
+/// so nonces stay sequential across multiple governance transactions. Its fee cap is twice
+/// [`MIN_PROTOCOL_BASE_FEE`], above the base fee of the block it runs in.
 pub fn governance_burn_tx(
     governance: &mut TransactionFactory,
     chain: Arc<RethChainSpec>,
@@ -896,7 +905,7 @@ pub fn governance_burn_tx(
     governance.create_eip1559_encoded(
         chain,
         None,
-        100,
+        u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
         Some(CONSENSUS_REGISTRY_ADDRESS),
         U256::ZERO,
         calldata,

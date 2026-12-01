@@ -77,7 +77,7 @@ fn mine_transfer(served: &CliServer) -> eyre::Result<B256> {
     let tx = TransactionFactory::new().create_eip1559(
         served.chain.clone(),
         Some(21_000),
-        7,
+        u128::from(MIN_PROTOCOL_BASE_FEE),
         Some(Address::ZERO),
         U256::from(100),
         Bytes::new(),

@@ -54,7 +54,7 @@
 use crate::{AuthorityIdentifier, Committee, SealedHeader, WorkerId};
 
 use alloy::{
-    eips::eip1559::{calc_next_block_base_fee, BaseFeeParams, MIN_PROTOCOL_BASE_FEE},
+    eips::eip1559::{calc_next_block_base_fee, BaseFeeParams},
     primitives::{aliases::U184, Address},
     rpc::types::{Withdrawal, Withdrawals},
 };
@@ -67,6 +67,39 @@ use std::{
     },
 };
 use tracing::warn;
+
+/// The protocol's minimum base fee in wei: 10 gwei in the default build.
+///
+/// It is the base fee every worker holds in epoch 0 (the [`BaseFeeContainer`] default), the floor
+/// under every EIP-1559 adjustment ([`compute_next_base_fee_eip1559`] and
+/// [`entry_fee_for_worker`]), and the minimal protocol fee the node seeds into the transaction
+/// pool, which rejects a transaction whose fee cap is below it. The genesis ceremony also writes
+/// it as the base fee of a new genesis header.
+///
+/// The `adiri` build keeps 7 wei, the Ethereum value from alloy that this constant replaced,
+/// because the adiri testnet has run on that floor since its genesis and its history must
+/// re-execute to the same fees.
+///
+/// Batches are compared by their exact base fee, so changing this value is a hard fork for every
+/// network the default build runs.
+#[cfg(not(feature = "adiri"))]
+pub const MIN_PROTOCOL_BASE_FEE: u64 = 10_000_000_000;
+
+/// The protocol's minimum base fee in wei: 7 wei in the `adiri` build.
+///
+/// It is the base fee every worker holds in epoch 0 (the [`BaseFeeContainer`] default), the floor
+/// under every EIP-1559 adjustment ([`compute_next_base_fee_eip1559`] and
+/// [`entry_fee_for_worker`]), and the minimal protocol fee the node seeds into the transaction
+/// pool, which rejects a transaction whose fee cap is below it. The genesis ceremony also writes
+/// it as the base fee of a new genesis header.
+///
+/// The default build uses 10 gwei. This build keeps 7 wei, the Ethereum value from alloy that this
+/// constant replaced, because the adiri testnet has run on that floor since its genesis and its
+/// history must re-execute to the same fees.
+///
+/// Batches are compared by their exact base fee, so changing this value is a hard fork for adiri.
+#[cfg(feature = "adiri")]
+pub const MIN_PROTOCOL_BASE_FEE: u64 = 7;
 
 /// Fee strategy for a worker, read from the WorkerConfigs contract each epoch.
 /// Adding a new strategy = new contract constant + new enum variant + match arm in
@@ -623,7 +656,8 @@ pub fn next_base_fee_for_config(
 ///    empirical fact about adiri (no governance target has moved a worker's fee off the protocol
 ///    minimum yet), NOT a structural identity.
 ///
-/// The same floor lifts a hypothetical governance-written `1..=6` to the protocol minimum.
+/// The same floor lifts a hypothetical governance-written word below [`MIN_PROTOCOL_BASE_FEE`] to
+/// the protocol minimum.
 ///
 /// # Errors
 ///
@@ -658,6 +692,10 @@ impl Default for GasAccumulator {
 mod tests {
     use super::*;
 
+    /// A current fee far enough above [`MIN_PROTOCOL_BASE_FEE`] in either build that a 12.5% move
+    /// never reaches the floor, so the formula tests see alloy's arithmetic unclamped.
+    const BASE: u64 = 1_000 * MIN_PROTOCOL_BASE_FEE;
+
     #[test]
     fn worker_attribution_matches_header_encoding() {
         use crate::{ExecHeader, U256};
@@ -678,31 +716,44 @@ mod tests {
     #[test]
     fn gas_at_target_no_change() {
         // When gas_used == target_gas, delta is 0, fee unchanged
-        assert_eq!(compute_next_base_fee_eip1559(1000, 500, 500), 1000);
+        assert_eq!(compute_next_base_fee_eip1559(BASE, 500, 500), BASE);
     }
 
     #[test]
     fn gas_over_target_increases_fee() {
-        // gas_used = 2 * target → delta = 1000 * 1.0 / 8 = 125
-        assert_eq!(compute_next_base_fee_eip1559(1000, 1000, 500), 1125);
+        // gas_used = 2 * target → delta = BASE * 1.0 / 8
+        assert_eq!(compute_next_base_fee_eip1559(BASE, 1000, 500), BASE + BASE / 8);
     }
 
     #[test]
     fn gas_under_target_decreases_fee() {
-        // gas_used = 0 → delta = 1000 * 1.0 / 8 = 125
-        assert_eq!(compute_next_base_fee_eip1559(1000, 0, 500), 875);
+        // gas_used = 0 → delta = BASE * 1.0 / 8
+        assert_eq!(compute_next_base_fee_eip1559(BASE, 0, 500), BASE - BASE / 8);
+    }
+
+    /// [`MIN_PROTOCOL_BASE_FEE`] is 10 gwei in the default build and adiri's historical 7 wei in
+    /// the `adiri` build. Either value changing is a hard fork, so the literals are pinned here.
+    #[test]
+    fn min_protocol_base_fee_is_ten_gwei_and_seven_wei_on_adiri() {
+        let expected = if cfg!(feature = "adiri") { 7 } else { 10_000_000_000 };
+        assert_eq!(MIN_PROTOCOL_BASE_FEE, expected);
     }
 
     #[test]
     fn floor_at_min_protocol_base_fee() {
-        // Large decrease should floor at MIN_PROTOCOL_BASE_FEE (7)
-        // base=8, gas_used=0, target=1 → delta = 8 * 1 / 1 / 8 = 1, result = 7
-        assert_eq!(compute_next_base_fee_eip1559(8, 0, 1), MIN_PROTOCOL_BASE_FEE);
+        // A decrease from one above MIN_PROTOCOL_BASE_FEE lands on the floor.
+        // base = MIN + 1, gas_used = 0, target = 1 → delta = base / 8. Under adiri that is
+        // 8 - 1 = 7, the floor itself; in the default build the 12.5% drop to ~8.75 gwei is
+        // lifted back to 10 gwei.
+        assert_eq!(
+            compute_next_base_fee_eip1559(MIN_PROTOCOL_BASE_FEE + 1, 0, 1),
+            MIN_PROTOCOL_BASE_FEE
+        );
     }
 
     #[test]
     fn zero_target_returns_current() {
-        assert_eq!(compute_next_base_fee_eip1559(1000, 500, 0), 1000);
+        assert_eq!(compute_next_base_fee_eip1559(BASE, 500, 0), BASE);
     }
 
     #[test]
@@ -829,7 +880,7 @@ mod tests {
     #[test]
     fn clamp_does_not_change_in_range_fees() {
         let target = 15_000_000u64;
-        assert_eq!(compute_next_base_fee_eip1559(1000, target * 2, target), 1125);
+        assert_eq!(compute_next_base_fee_eip1559(BASE, target * 2, target), BASE + BASE / 8);
         assert_eq!(
             compute_next_base_fee_eip1559(SAFE_MAX_BASE_FEE, target * 2, target),
             SAFE_MAX_BASE_FEE + SAFE_MAX_BASE_FEE / 8
@@ -852,19 +903,17 @@ mod tests {
     #[test]
     fn max_increase_is_12_5_percent() {
         // Even with huge gas overshoot, increase is capped at base_fee/8
-        // excess = min(u64::MAX - 1, 1) = 1, delta = 1_000_000 * 1 / 1 / 8 = 125_000
-        let base = 1_000_000u64;
-        let result = compute_next_base_fee_eip1559(base, u64::MAX, 1);
-        assert_eq!(result, base + base / 8);
+        // excess = min(u64::MAX - 1, 1) = 1, delta = BASE * 1 / 1 / 8
+        let result = compute_next_base_fee_eip1559(BASE, u64::MAX, 1);
+        assert_eq!(result, BASE + BASE / 8);
     }
 
     #[test]
     fn max_decrease_is_12_5_percent() {
         // Even with zero gas usage, decrease is capped at base_fee/8
-        // deficit = min(1, 1) = 1, delta = 1_000_000 * 1 / 1 / 8 = 125_000
-        let base = 1_000_000u64;
-        let result = compute_next_base_fee_eip1559(base, 0, 1);
-        assert_eq!(result, base - base / 8);
+        // deficit = min(1, 1) = 1, delta = BASE * 1 / 1 / 8
+        let result = compute_next_base_fee_eip1559(BASE, 0, 1);
+        assert_eq!(result, BASE - BASE / 8);
     }
 
     #[test]
@@ -879,24 +928,28 @@ mod tests {
     #[test]
     fn partial_utilization() {
         // 75% utilization → 25% under target → decrease by 25%/8 = 3.125%
-        // base=1000, delta = 1000 * 250 / 1000 / 8 = 31
-        assert_eq!(compute_next_base_fee_eip1559(1000, 750, 1000), 969);
+        // delta = BASE * 250 / 1000 / 8 (integer division; adiri: 7000 → 218)
+        assert_eq!(compute_next_base_fee_eip1559(BASE, 750, 1000), BASE - BASE * 250 / 1000 / 8);
     }
 
     #[test]
     fn slight_over_target() {
         // 110% utilization → 10% over → increase by 10%/8 = 1.25%
-        // base=1000, delta = 1000 * 100 / 1000 / 8 = 12 (integer division)
-        assert_eq!(compute_next_base_fee_eip1559(1000, 1100, 1000), 1012);
+        // delta = BASE * 100 / 1000 / 8 (integer division; adiri: 7000 → 87)
+        assert_eq!(compute_next_base_fee_eip1559(BASE, 1100, 1000), BASE + BASE * 100 / 1000 / 8);
     }
 
     #[test]
     fn min_base_fee_still_increases_over_target() {
-        // At MIN_PROTOCOL_BASE_FEE (7), integer 7/8 = 0 but delta is floored at 1
-        assert_eq!(
-            compute_next_base_fee_eip1559(MIN_PROTOCOL_BASE_FEE, 200, 100),
-            MIN_PROTOCOL_BASE_FEE + 1
-        );
+        // A fee at the floor still climbs when gas is over target.
+        let next = compute_next_base_fee_eip1559(MIN_PROTOCOL_BASE_FEE, 200, 100);
+        // alloy floors the over-target delta at 1 wei, which only shows where MIN / 8 truncates
+        // to 0: under adiri 7 / 8 = 0 and the fee moves by exactly 1 wei
+        #[cfg(feature = "adiri")]
+        assert_eq!(next, MIN_PROTOCOL_BASE_FEE + 1);
+        // the default build's 10 gwei floor has a non-zero MIN / 8, so it moves by the full 12.5%
+        #[cfg(not(feature = "adiri"))]
+        assert_eq!(next, MIN_PROTOCOL_BASE_FEE + MIN_PROTOCOL_BASE_FEE / 8);
     }
 
     #[test]
@@ -917,7 +970,7 @@ mod tests {
     #[test]
     fn eip1559_config_moves_fee_with_gas_vs_target() {
         let target = 1_000_000u64;
-        let current = 1_000_000u64;
+        let current = BASE;
         let cfg = WorkerFeeConfig::Eip1559 { target_gas: target };
         // gas above target -> fee increases; below -> decreases; at target -> unchanged.
         assert!(next_base_fee_for_config(cfg, current, 2_000_000) > current);
@@ -964,9 +1017,11 @@ mod tests {
 
     #[test]
     fn entry_fee_eip1559_reads_the_recorded_word() {
+        // a word above the floor, as a close after an over-target epoch records it
         let cfg = WorkerFeeConfig::Eip1559 { target_gas: 1_000_000 };
-        let entry = WorkerConfigEntry { config: cfg, data: U184::from(1_125_000u64) };
-        assert_eq!(entry_fee_for_worker(0, &entry), Ok(1_125_000));
+        let recorded = BASE + BASE / 8;
+        let entry = WorkerConfigEntry { config: cfg, data: U184::from(recorded) };
+        assert_eq!(entry_fee_for_worker(0, &entry), Ok(recorded));
     }
 
     #[test]
@@ -980,10 +1035,14 @@ mod tests {
 
     #[test]
     fn entry_fee_eip1559_floors_sub_min_words() {
-        // 1..=6 is unreachable from the write path (a recorded fee is never below MIN) but a
-        // governance write could store one; the floor keeps the protocol minimum
+        // a word in 1..MIN is unreachable from the write path (a recorded fee is never below MIN)
+        // but a governance write could store one; the floor keeps the protocol minimum. Every such
+        // word is checked under adiri (1..=6); the default build has 10^10 of them, so it checks
+        // about a thousand evenly spaced words plus the top one, MIN - 1.
         let cfg = WorkerFeeConfig::Eip1559 { target_gas: 1_000_000 };
-        for word in 1..MIN_PROTOCOL_BASE_FEE {
+        let stride = usize::try_from(MIN_PROTOCOL_BASE_FEE / 1_000).unwrap_or(usize::MAX).max(1);
+        let words = (1..MIN_PROTOCOL_BASE_FEE).step_by(stride).chain([MIN_PROTOCOL_BASE_FEE - 1]);
+        for word in words {
             let entry = WorkerConfigEntry { config: cfg, data: U184::from(word) };
             assert_eq!(entry_fee_for_worker(0, &entry), Ok(MIN_PROTOCOL_BASE_FEE), "word {word}");
         }

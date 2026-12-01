@@ -38,6 +38,7 @@ pub use committee::*;
 pub use consensus_chain_traits::*;
 pub use crypto::*;
 pub use database_traits::*;
+pub use gas_accumulator::MIN_PROTOCOL_BASE_FEE;
 pub use genesis::*;
 pub use helpers::*;
 pub use notifier::*;
@@ -58,7 +59,7 @@ pub use alloy::{
         TxEip1559,
     },
     eips::{
-        eip1559::{ETHEREUM_BLOCK_GAS_LIMIT_30M, MIN_PROTOCOL_BASE_FEE},
+        eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
         eip2718::{Decodable2718, Encodable2718, Typed2718},
         eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobTransactionSidecar},
         BlockHashOrNumber, BlockNumHash,

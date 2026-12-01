@@ -1526,7 +1526,7 @@ async fn catchup_heals_finality_lag_across_epoch_boundary() -> eyre::Result<()> 
     let transfer = tx_factory.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        u128::from(chain_fee) * 2,
         Some(Address::random()),
         U256::from(1),
         Default::default(),
@@ -1549,7 +1549,7 @@ async fn catchup_heals_finality_lag_across_epoch_boundary() -> eyre::Result<()> 
     let transfer2 = tx_factory.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        u128::from(chain_fee) * 2,
         Some(Address::random()),
         U256::from(1),
         Default::default(),
@@ -1817,7 +1817,7 @@ async fn catchup_errors_on_worker_id_beyond_onchain_count() -> eyre::Result<()> 
     let transfer0 = tx_factory.create_eip1559_encoded(
         chain.clone(),
         None,
-        1_000,
+        u128::from(worker0_fee) * 2,
         Some(Address::random()),
         U256::from(1),
         Default::default(),
@@ -1837,7 +1837,7 @@ async fn catchup_errors_on_worker_id_beyond_onchain_count() -> eyre::Result<()> 
     let transfer1 = tx_factory.create_eip1559_encoded(
         chain.clone(),
         None,
-        1_000,
+        u128::from(worker1_fee) * 2,
         Some(Address::random()),
         U256::from(1),
         Default::default(),
@@ -2395,8 +2395,9 @@ async fn test_entry_reads_written_fee_after_empty_close() -> eyre::Result<()> {
     let temp_dir = TempDir::with_prefix("entry_after_empty_close").unwrap();
     // registry + WorkerConfigs genesis: worker 0 Eip1559 { target_gas: 30M } (strategy 0), with
     // a genesis base fee the synthetic block will copy — provably different from the MIN the
-    // close writes for an at-MIN worker AND from any fold of the copied fee
-    let poison_fee = MIN_PROTOCOL_BASE_FEE + 777;
+    // close writes for an at-MIN worker AND from any fold of the copied fee (twice MIN plus a
+    // margin, so its one-eighth fall stays above the floor in every build)
+    let poison_fee = 2 * MIN_PROTOCOL_BASE_FEE + 777;
     let mut genesis =
         test_genesis_with_consensus_registry_and_workers(4, vec![(0u8, 30_000_000u64)]);
     genesis.base_fee_per_gas = Some(poison_fee as u128);
@@ -2575,7 +2576,8 @@ async fn test_entry_reads_idle_worker_fee_from_closing_data() -> eyre::Result<()
     // epoch-0 seam), then preload worker 1's stand-in fee; worker 0 keeps MIN
     sync_num_workers_from_chain(&reth_env, &acc, 0).await?;
     assert_eq!(acc.num_workers(), 2, "accumulator sized from the on-chain worker count");
-    let worker1_fee = 1_000_000u64;
+    // twice MIN plus a margin: both one-eighth decays stay above the floor in every build
+    let worker1_fee = 2 * MIN_PROTOCOL_BASE_FEE + 1_000_000;
     acc.base_fee(1).set_base_fee(worker1_fee);
 
     let no_txs: Vec<Vec<u8>> = vec![];
@@ -2895,7 +2897,7 @@ async fn test_boundary_added_worker_data_written_at_creation_close() -> eyre::Re
     let set_config_tx = governance.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
         Some(WORKER_CONFIGS_ADDRESS),
         U256::ZERO,
         set_config_calldata,
@@ -2905,7 +2907,7 @@ async fn test_boundary_added_worker_data_written_at_creation_close() -> eyre::Re
     let set_count_tx = governance.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
         Some(WORKER_CONFIGS_ADDRESS),
         U256::ZERO,
         set_count_calldata,

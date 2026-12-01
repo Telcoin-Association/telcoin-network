@@ -521,9 +521,16 @@ mod tests {
     use tn_types::{
         gas_accumulator::{BaseFeeContainer, GasAccumulator},
         test_genesis, test_genesis_at, Address, Bytes, Decodable2718 as _, Encodable2718 as _,
-        TaskManager, TransactionTrait as _, WorkerId, B256, U256,
+        TaskManager, TransactionTrait as _, WorkerId, B256, MIN_PROTOCOL_BASE_FEE, U256,
     };
     use url::Url;
+
+    /// The `--rpc.txfeecap` (wei) of the fee-cap tests: 30,000 gas at [`MIN_PROTOCOL_BASE_FEE`].
+    ///
+    /// A 21,000-gas transfer at the minimum fee costs at most `21_000 * MIN_PROTOCOL_BASE_FEE`
+    /// (under the cap); a 1,000,000-gas budget at the minimum fee costs at most
+    /// `1_000_000 * MIN_PROTOCOL_BASE_FEE` (over it).
+    const TX_FEE_CAP: u128 = 30_000 * MIN_PROTOCOL_BASE_FEE as u128;
 
     /// Build a temp env with the given `--rpc.txfeecap` value (wei) and return the
     /// built RPC server's methods plus the pool for assertions.
@@ -609,7 +616,7 @@ mod tests {
         let tx = factory.create_eip1559(
             chain,
             Some(21_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -723,7 +730,7 @@ mod tests {
         let tx = factory.create_eip1559(
             chain.clone(),
             Some(21_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -749,7 +756,7 @@ mod tests {
         let observer_tx = factory.create_eip1559(
             chain,
             Some(21_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -778,11 +785,10 @@ mod tests {
     async fn test_send_raw_transaction_enforces_fee_cap() {
         let tmp_dir = TempDir::new().expect("temp dir");
         let task_manager = TaskManager::default();
-        // Cap 200,000 wei: a 21,000-gas transfer at 7 wei/gas costs at most 147,000
-        // wei (under), a 1,000,000-gas budget at 7 wei/gas costs at most 7,000,000
-        // wei (over).
+        // Cap `TX_FEE_CAP`: a 21,000-gas transfer at the minimum fee is under it, a
+        // 1,000,000-gas budget at the minimum fee is over it.
         let (methods, pool, chain) = rpc_methods_with_cap(
-            200_000,
+            TX_FEE_CAP,
             reth_node_core::args::RpcServerArgs::default(),
             &task_manager,
             &tmp_dir,
@@ -793,7 +799,7 @@ mod tests {
         let under_cap = tx_factory.create_eip1559(
             chain.clone(),
             Some(21_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -808,7 +814,7 @@ mod tests {
         let over_cap = tx_factory.create_eip1559(
             chain,
             Some(1_000_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -818,9 +824,11 @@ mod tests {
             .call::<_, B256>("eth_sendRawTransaction", rpc_params![over_cap_bytes.clone()])
             .await
             .expect_err("over-cap transaction is refused");
+        let over_cap_fee = 1_000_000 * u128::from(MIN_PROTOCOL_BASE_FEE);
         assert!(
-            err.to_string()
-                .contains("tx fee (7000000 wei) exceeds the configured cap (200000 wei)"),
+            err.to_string().contains(&format!(
+                "tx fee ({over_cap_fee} wei) exceeds the configured cap ({TX_FEE_CAP} wei)"
+            )),
             "unexpected error: {err}"
         );
         // The refused transaction never reaches the pool.
@@ -848,11 +856,12 @@ mod tests {
         );
         let mut tx_factory = TransactionFactory::new();
 
-        // 7,000,000 wei max fee sails through a disabled cap.
+        // A 1,000,000-gas budget at the minimum fee, over `TX_FEE_CAP`, sails through a
+        // disabled cap.
         let tx = tx_factory.create_eip1559(
             chain,
             Some(1_000_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -879,15 +888,16 @@ mod tests {
             ..Default::default()
         };
         let (methods, pool, chain) =
-            rpc_methods_with_cap(200_000, rpc_args, &task_manager, &tmp_dir, || {
+            rpc_methods_with_cap(TX_FEE_CAP, rpc_args, &task_manager, &tmp_dir, || {
                 NodeMode::CvvActive
             });
         let mut tx_factory = TransactionFactory::new();
 
+        // Priced at the pool's minimum, so only the cap can refuse it.
         let over_cap = tx_factory.create_eip1559(
             chain,
             Some(1_000_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -934,7 +944,7 @@ mod tests {
                     temp.path(),
                     &tasks,
                     None,
-                    reth_node_core::args::RpcServerArgs { rpc_tx_fee_cap: 200_000, ..rpc_args },
+                    reth_node_core::args::RpcServerArgs { rpc_tx_fee_cap: TX_FEE_CAP, ..rpc_args },
                 )?;
                 let pool = env.init_txn_pool(BaseFeeContainer::default())?;
                 let network = WorkerNetwork::new_for_test(env.chainspec());
@@ -953,7 +963,7 @@ mod tests {
                 let transaction = factory.create_eip1559(
                     chain,
                     Some(21_000),
-                    7,
+                    u128::from(MIN_PROTOCOL_BASE_FEE),
                     Some(Address::ZERO),
                     U256::from(100),
                     Bytes::new(),
@@ -1100,10 +1110,12 @@ mod tests {
         init_reth_defaults();
         let tmp_dir = TempDir::new()?;
         let task_manager = TaskManager::default();
-        // The header differs, so a matching fill proves the container is the source.
+        // The header differs, so a matching fill proves the container is the source. The
+        // epoch fee is above the floor, so the fill does not lift it.
+        let epoch_fee = MIN_PROTOCOL_BASE_FEE + 12_345;
         let (methods, _) = epoch_fee_methods(
-            12_345,
-            7,
+            epoch_fee,
+            MIN_PROTOCOL_BASE_FEE,
             reth_node_core::args::RpcServerArgs::default(),
             &task_manager,
             &tmp_dir,
@@ -1116,12 +1128,12 @@ mod tests {
         };
         let filled: serde_json::Value =
             methods.call("eth_fillTransaction", rpc_params![bare.clone()]).await?;
-        assert_filled_transfer(filled, 24_690, 0)?;
+        assert_filled_transfer(filled, 2 * u128::from(epoch_fee), 0)?;
 
         let with_tip =
             alloy::rpc::types::TransactionRequest { max_priority_fee_per_gas: Some(5), ..bare };
         let filled = methods.call("eth_fillTransaction", rpc_params![with_tip]).await?;
-        assert_filled_transfer(filled, 24_695, 5)
+        assert_filled_transfer(filled, 2 * u128::from(epoch_fee) + 5, 5)
     }
 
     /// An unpriced, zero-value request from an unfunded account must estimate gas
@@ -1132,8 +1144,8 @@ mod tests {
         let tmp_dir = TempDir::new()?;
         let task_manager = TaskManager::default();
         let (methods, _) = epoch_fee_methods(
-            7,
-            7,
+            MIN_PROTOCOL_BASE_FEE,
+            MIN_PROTOCOL_BASE_FEE,
             reth_node_core::args::RpcServerArgs::default(),
             &task_manager,
             &tmp_dir,
@@ -1146,7 +1158,7 @@ mod tests {
             ..Default::default()
         };
         let filled = methods.call("eth_fillTransaction", rpc_params![request]).await?;
-        assert_filled_transfer(filled, 14, 0)
+        assert_filled_transfer(filled, 2 * u128::from(MIN_PROTOCOL_BASE_FEE), 0)
     }
 
     /// An unpriced request must estimate successfully when the pending header's fee
@@ -1156,9 +1168,11 @@ mod tests {
         init_reth_defaults();
         let tmp_dir = TempDir::new()?;
         let task_manager = TaskManager::default();
+        // The header fee stays above the filled cap (twice the epoch fee) even after an
+        // EIP-1559 step down, so estimating with the filled fees would be refused.
         let (methods, _) = epoch_fee_methods(
-            7,
-            1_000,
+            MIN_PROTOCOL_BASE_FEE,
+            MIN_PROTOCOL_BASE_FEE * 100,
             reth_node_core::args::RpcServerArgs::default(),
             &task_manager,
             &tmp_dir,
@@ -1170,7 +1184,7 @@ mod tests {
             ..Default::default()
         };
         let filled = methods.call("eth_fillTransaction", rpc_params![request]).await?;
-        assert_filled_transfer(filled, 14, 0)
+        assert_filled_transfer(filled, 2 * u128::from(MIN_PROTOCOL_BASE_FEE), 0)
     }
 
     /// HTTP alone must serve the fill override: `methods_by` unions transports, so
@@ -1185,7 +1199,9 @@ mod tests {
             ipcdisable: true,
             ..Default::default()
         };
-        let (methods, _) = epoch_fee_methods(12_345, 7, rpc_args, &task_manager, &tmp_dir)?;
+        let epoch_fee = MIN_PROTOCOL_BASE_FEE + 12_345;
+        let (methods, _) =
+            epoch_fee_methods(epoch_fee, MIN_PROTOCOL_BASE_FEE, rpc_args, &task_manager, &tmp_dir)?;
         let request = alloy::rpc::types::TransactionRequest {
             from: Some(TransactionFactory::new().address()),
             to: Some(Address::ZERO.into()),
@@ -1193,7 +1209,7 @@ mod tests {
             ..Default::default()
         };
         let filled = methods.call("eth_fillTransaction", rpc_params![request]).await?;
-        assert_filled_transfer(filled, 24_690, 0)
+        assert_filled_transfer(filled, 2 * u128::from(epoch_fee), 0)
     }
 
     /// Every applied [`EthConfig`] value reaches the [`EthApiBuilder`]: build a builder over
@@ -1557,8 +1573,8 @@ mod tests {
         let tmp_dir = TempDir::new().expect("temp dir");
         let task_manager = TaskManager::default();
         // A value no oracle fallback (1 gwei, cached last price, 500-gwei clamp) or
-        // EIP-1559 step from the genesis header can produce.
-        let epoch_fee = 2_468_013_579_u64;
+        // EIP-1559 step from the genesis header can produce, above the quote's floor.
+        let epoch_fee = MIN_PROTOCOL_BASE_FEE + 2_468_013_579;
         let (methods, base_fee) = gas_price_methods(
             epoch_fee,
             reth_node_core::args::RpcServerArgs::default(),
@@ -1570,12 +1586,12 @@ mod tests {
         assert_eq!(quote, U256::from(epoch_fee));
 
         // Governance rewrites the worker's fee at an epoch boundary.
-        base_fee.set_base_fee(7);
+        base_fee.set_base_fee(MIN_PROTOCOL_BASE_FEE);
         let updated: U256 = methods
             .call("eth_gasPrice", rpc_params![])
             .await
             .expect("gas price after the epoch update");
-        assert_eq!(updated, U256::from(7));
+        assert_eq!(updated, U256::from(MIN_PROTOCOL_BASE_FEE));
     }
 
     /// `eth_maxPriorityFeePerGas` answers zero over the production registration
@@ -1608,7 +1624,7 @@ mod tests {
     async fn test_http_transport_gets_the_gas_price_quotes() {
         let tmp_dir = TempDir::new().expect("temp dir");
         let task_manager = TaskManager::default();
-        let epoch_fee = 1_122_334_455_u64;
+        let epoch_fee = MIN_PROTOCOL_BASE_FEE + 1_122_334_455;
         let rpc_args = reth_node_core::args::RpcServerArgs {
             http: true,
             ipcdisable: true,
