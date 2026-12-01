@@ -255,13 +255,16 @@ impl<Ext: clap::Args + fmt::Debug> NodeCommand<Ext> {
             leader_seeded_ordering_fork_epoch = tn_types::forks::LEADER_SEEDED_ORDERING_FORK_EPOCH,
             subsecond_timestamp_fork_epoch = tn_types::forks::SUBSECOND_TIMESTAMP_FORK_EPOCH,
             governance_safe_fork_epoch = tn_types::forks::GOVERNANCE_SAFE_FORK_EPOCH,
+            leader_schedule_window_fork_epoch =
+                tn_types::forks::LEADER_SCHEDULE_WINDOW_FORK_EPOCH,
             "fork schedule (adiri)"
         );
         #[cfg(not(feature = "adiri"))]
         info!(
             target: "cli",
             "fork schedule: seed_signature, multi_workers, prevrandao, \
-             leader_seeded_ordering, and subsecond_timestamp active from genesis"
+             leader_seeded_ordering, subsecond_timestamp, and leader_schedule_window active from \
+             genesis"
         );
 
         // Both lines above report compiled fork points, which a `test-utils` binary does not have

@@ -380,6 +380,16 @@ TN_LEADER_SEEDED_ORDERING_FORK_EPOCH ?= 0
 # subsecond_timestamp_override_is_inert_when_unset requires a process WITHOUT the variable.
 TN_SUBSECOND_TIMESTAMP_FORK_EPOCH ?= 0
 
+# Leader-schedule-window fork epoch (#472) for the e2e lanes. Defaults to u32::MAX, the 60-slot
+# reputation window, matching the e2e harness default (TestBinary::command): the mixed-binary
+# lanes run a previous binary that predates the gate and always uses 60 slots, and nodes on
+# different windows compute different sub-DAG digests. test-e2e-forked arms it with 0, the 61-slot
+# window a non-adiri build uses from genesis. Lanes that do not pass it get the harness default.
+# Only test-utils builds consult it (tn_types::forks::leader_schedule_window_fork_epoch_override).
+# Set only on name-filtered nextest lines, never a bare --workspace run: tn-types'
+# leader_schedule_window_override_is_inert_when_unset requires a process WITHOUT the variable.
+TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH ?= 4294967295
+
 # Governance-Safe fork epoch for the e2e lanes. Defaults to u32::MAX so every lane below runs
 # the fork DORMANT (the pre-fork Safe state, which live adiri keeps until its compiled
 # GOVERNANCE_SAFE_FORK_EPOCH of 554 fires in the block closing epoch 553). UNLIKE the five
@@ -442,7 +452,7 @@ test-upgrade: build-e2e-bin
 
 # run e2e tests
 test-e2e: build-e2e-bin
-	TN_BIN_PATH="$(E2E_BIN)" TN_SEED_SIGNATURE_FORK_EPOCH=$(TN_SEED_SIGNATURE_FORK_EPOCH) TN_MULTI_WORKERS_FORK_EPOCH=$(TN_MULTI_WORKERS_FORK_EPOCH) TN_PREVRANDAO_FORK_EPOCH=$(TN_PREVRANDAO_FORK_EPOCH) TN_LEADER_SEEDED_ORDERING_FORK_EPOCH=$(TN_LEADER_SEEDED_ORDERING_FORK_EPOCH) TN_SUBSECOND_TIMESTAMP_FORK_EPOCH=$(TN_SUBSECOND_TIMESTAMP_FORK_EPOCH) TN_GOVERNANCE_SAFE_FORK_EPOCH=$(TN_GOVERNANCE_SAFE_FORK_EPOCH) cargo nextest run -p e2e-tests --run-ignored ignored-only --all-features ;
+	TN_BIN_PATH="$(E2E_BIN)" TN_SEED_SIGNATURE_FORK_EPOCH=$(TN_SEED_SIGNATURE_FORK_EPOCH) TN_MULTI_WORKERS_FORK_EPOCH=$(TN_MULTI_WORKERS_FORK_EPOCH) TN_PREVRANDAO_FORK_EPOCH=$(TN_PREVRANDAO_FORK_EPOCH) TN_LEADER_SEEDED_ORDERING_FORK_EPOCH=$(TN_LEADER_SEEDED_ORDERING_FORK_EPOCH) TN_SUBSECOND_TIMESTAMP_FORK_EPOCH=$(TN_SUBSECOND_TIMESTAMP_FORK_EPOCH) TN_GOVERNANCE_SAFE_FORK_EPOCH=$(TN_GOVERNANCE_SAFE_FORK_EPOCH) TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH=$(TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH) cargo nextest run -p e2e-tests --run-ignored ignored-only --all-features ;
 
 # run the e2e tests with the PREVRANDAO fork ARMED, the only invocation that executes the
 # seeded mix hash on spawned nodes. Both variables are required and neither is redundant:
@@ -455,13 +465,14 @@ test-e2e: build-e2e-bin
 # timestamps, whose fork points default to 0 and whose gates conjoin the seed fork: this lane
 # runs the seed-signature, PREVRANDAO, leader-seeded-ordering and sub-second-timestamp forks
 # together, as a non-adiri build does from genesis (the multi-workers fork stays on its
-# u32::MAX default). Pass
+# u32::MAX default). It also arms the leader-schedule-window fork (#472), which is independent of
+# the seed fork, so the lane runs the 61-slot reputation window a non-adiri build uses. Pass
 # TN_LEADER_SEEDED_ORDERING_FORK_EPOCH=4294967295 TN_SUBSECOND_TIMESTAMP_FORK_EPOCH=4294967295
-# to isolate the PREVRANDAO change instead.
+# TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH=4294967295 to isolate the PREVRANDAO change instead.
 # Recursive rather than a second nextest line so the lane cannot drift from `test-e2e`;
 # command-line assignments override the `?=` defaults above.
 test-e2e-forked:
-	$(MAKE) test-e2e TN_SEED_SIGNATURE_FORK_EPOCH=0 TN_PREVRANDAO_FORK_EPOCH=0 ;
+	$(MAKE) test-e2e TN_SEED_SIGNATURE_FORK_EPOCH=0 TN_PREVRANDAO_FORK_EPOCH=0 TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH=0 ;
 
 # run the governance-Safe fork e2e test with the fork ARMED on spawned node processes. The only
 # invocation that executes this fork outside the in-process adiri unit suites, and the reason
