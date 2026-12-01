@@ -369,7 +369,9 @@ mod tests {
     use clap::Parser as _;
     use eyre::WrapErr as _;
     use std::{collections::BTreeSet, path::Path};
-    use tn_config::{genesis_validator_safes, NodeInfo, WORKER_CONFIGS_ADDRESS};
+    use tn_config::{
+        genesis_validator_safes, NetworkConfig, NodeInfo, TrustedNode, WORKER_CONFIGS_ADDRESS,
+    };
     use tn_reth::{system_calls::CONSENSUS_REGISTRY_ADDRESS, TELCOIN_PRECOMPILE_ADDRESS};
     use tn_types::{
         address, generate_proof_of_possession_bls_for_test, test_utils::CommandParser,
@@ -1190,6 +1192,9 @@ mod tests {
     /// file with an empty `bootstrap_servers` map (kept, not dropped, because older binaries
     /// require the key).
     ///
+    /// `trusted_nodes.yaml` is not regenerated either: the trusted nodes are chosen by hand, and
+    /// the binary does not embed the file.
+    ///
     /// This is the full genesis ceremony (`GenesisArgs::execute`) driven in-process the same
     /// way the e2e suite drives it (`crates/e2e-tests/src/lib.rs`): stage the committed
     /// node-info files `chain-configs/mainnet/validators/validator-00.yaml` to `validator-09.yaml`
@@ -1412,6 +1417,102 @@ mod tests {
                  {MAINNET_REGENERATION_LEVER}",
                 mainnet_validator_file_name(index)
             );
+        }
+        Ok(())
+    }
+
+    /// The committed `chain-configs/mainnet/trusted_nodes.yaml` parses as the node's
+    /// `trusted_nodes` setting and passes the check a mainnet validator runs on that setting at
+    /// startup.
+    ///
+    /// The file lists the hubs that every mainnet validator is set up to trust; none of them holds
+    /// a committee seat. The binary does not embed it: the deployment tooling installs it into
+    /// each validator's `network-config`, so the node meets this data only on an operator's host,
+    /// at startup, where a bad entry stops the validator before any swarm is spawned. This gate
+    /// reads the file from disk and runs [`NetworkConfig::validate_trusted_nodes`] on it as each
+    /// validator of `committee_peers.yaml`, with mainnet's worker count, against the bundled
+    /// bootstrap servers and `committee_peers.yaml` merged the way the node merges them. It also
+    /// refuses a committee key and an address a mainnet validator cannot dial.
+    #[test]
+    fn mainnet_trusted_nodes_file_passes_the_nodes_own_checks() -> eyre::Result<()> {
+        let file = "chain-configs/mainnet/trusted_nodes.yaml";
+        let path = mainnet_chain_configs_dir().join("trusted_nodes.yaml");
+        let bytes = std::fs::read(&path).wrap_err_with(|| format!("read {}", path.display()))?;
+        let trusted: BTreeMap<BlsPublicKey, TrustedNode> = serde_yaml::from_slice(&bytes)
+            .wrap_err_with(|| {
+                format!(
+                    "{file} must parse as network-config's trusted_nodes: fix the entry the error \
+                     names"
+                )
+            })?;
+        assert!(
+            !trusted.is_empty(),
+            "{file} lists no trusted node: list the hubs every mainnet validator trusts"
+        );
+
+        let committee: Committee = serde_yaml::from_str(MAINNET_COMMITTEE)?;
+        let committee_keys = committee.bls_keys();
+        for key in trusted.keys() {
+            assert!(
+                !committee_keys.contains(key),
+                "{file} lists {key}, a key of chain-configs/mainnet/committee.yaml: a validator is \
+                 listed in committee_peers.yaml, remove it from the trusted nodes"
+            );
+        }
+
+        // the identities the node checks trusted entries against: the bootstrap servers, each
+        // replaced by its committee_peers entry
+        let peers_path = mainnet_chain_configs_dir().join("committee_peers.yaml");
+        let committee_peers: BTreeMap<BlsPublicKey, BootstrapServer> =
+            serde_yaml::from_slice(&std::fs::read(&peers_path)?)?;
+        let bundled: BTreeMap<BlsPublicKey, BootstrapServer> =
+            serde_yaml::from_str(MAINNET_BOOTSTRAP_SERVERS)?;
+        let known_identities: BTreeMap<BlsPublicKey, BootstrapServer> =
+            bundled.into_iter().chain(committee_peers.clone()).collect();
+        // the file's map under `trusted_nodes`, as a validator's network-config carries it
+        let network_config: NetworkConfig = serde_yaml::from_value(serde_yaml::Value::Mapping(
+            [(serde_yaml::Value::String("trusted_nodes".into()), serde_yaml::from_slice(&bytes)?)]
+                .into_iter()
+                .collect(),
+        ))?;
+        assert_eq!(
+            network_config.trusted_nodes(),
+            &trusted,
+            "{file} must carry over whole into network-config's trusted_nodes: fix its YAML"
+        );
+        for (key, validator) in &committee_peers {
+            network_config
+                .clone()
+                .validate_trusted_nodes(
+                    &known_identities,
+                    committee.number_of_workers(),
+                    key,
+                    &validator.primary,
+                    &validator.workers,
+                )
+                .wrap_err_with(|| {
+                    format!(
+                        "{file} fails the startup check of trusted_nodes on validator {key}, which \
+                         stops that validator: fix the entry the error names"
+                    )
+                })?;
+        }
+
+        for (key, node) in &trusted {
+            let endpoints = std::iter::once(("primary".to_string(), node.primary())).chain(
+                committee.worker_ids().filter_map(|id| {
+                    node.worker(id).map(|worker| (format!("worker {id}"), worker))
+                }),
+            );
+            for (role, endpoint) in endpoints {
+                let address = &endpoint.network_address;
+                assert_eq!(
+                    unreachable_address_reason(address),
+                    None,
+                    "{file}: the {role} address {address} of {key} is one a mainnet validator \
+                     cannot dial: give it a public IP address"
+                );
+            }
         }
         Ok(())
     }

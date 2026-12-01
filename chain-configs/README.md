@@ -83,6 +83,11 @@ The binary does not embed it: a node reads it only if its operator puts it in th
 `bootstrap_servers.yaml` lists the twelve observer nodes that serve as mainnet's bootstrap servers.
 It is written by hand from their node-info records, and the regeneration does not touch it.
 
+`trusted_nodes.yaml` lists five nodes that are not validators and that every mainnet validator is set up to trust, keyed by BLS public key in the shape of `network-config`'s `trusted_nodes`.
+They were supplied as trusted-node entries, without node-info records.
+The regeneration does not touch the file and the binary does not embed it: the deployment tooling installs it into each validator's `trusted_nodes`.
+`mainnet_trusted_nodes_file_passes_the_nodes_own_checks` reads it from disk and runs the node's startup check of `trusted_nodes` on it as each genesis validator.
+
 ### Final data
 
 The ignored test `mainnet_final_data_is_complete` in `crates/telcoin-network-cli/src/genesis/mod.rs` fails while any placeholder is left: the genesis timestamp, a placeholder validator file, the placeholder owner, dev-funded account and basefee recipient, and unreachable validator or bootstrap server addresses.
