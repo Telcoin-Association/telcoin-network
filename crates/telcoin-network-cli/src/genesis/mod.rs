@@ -891,6 +891,7 @@ mod tests {
 
     /// Copy every entry of the committed validators directory `source` into the ceremony's
     /// validators directory `staged`, then check the copies with [`check_mainnet_validators`].
+    /// Returns the checked copies in Safe order.
     ///
     /// The copies are what the ceremony reads, so checking them rather than `source` leaves no
     /// window in which a file can change between the check and the ceremony. Copying every
@@ -899,7 +900,7 @@ mod tests {
         source: &Path,
         staged: &Path,
         safes: &[Address],
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<Vec<NodeInfo>> {
         for entry in std::fs::read_dir(source)
             .wrap_err_with(|| format!("read validators directory {}", source.display()))?
         {
@@ -907,8 +908,7 @@ mod tests {
             std::fs::copy(entry.path(), staged.join(entry.file_name()))
                 .wrap_err_with(|| format!("copy {} into the ceremony", entry.path().display()))?;
         }
-        check_mainnet_validators(staged, safes)?;
-        Ok(())
+        check_mainnet_validators(staged, safes)
     }
 
     /// Mint throwaway placeholder validators into `chain-configs/mainnet/validators`, one for
@@ -1007,8 +1007,19 @@ mod tests {
             .expect("written placeholders must pass the ceremony input checks");
     }
 
-    /// Regenerate the committed `chain-configs/mainnet/{genesis,committee,parameters}.yaml` from
-    /// the committed validator inputs and the CURRENT tn-contracts artifacts (issue #1063).
+    /// The header of the committed `chain-configs/mainnet/committee_peers.yaml`, which
+    /// [`regenerate_mainnet_chain_configs`] writes above the peer map.
+    const MAINNET_COMMITTEE_PEERS_HEADER: &str = "\
+# Committee peers for mainnet (chain id 731): the genesis validators' peer map.\n\
+#\n\
+# Each entry is keyed by a genesis validator's BLS public key and lists its primary and its\n\
+# workers in worker id order, in the shape of `network-config`'s `committee_peers`.\n\
+# The regeneration (`regenerate_mainnet_chain_configs`) writes this file from the genesis\n\
+# ceremony's own map; do not edit it by hand. The binary does not embed it.\n";
+
+    /// Regenerate the committed `chain-configs/mainnet/{genesis,committee,parameters}.yaml` and
+    /// `chain-configs/mainnet/committee_peers.yaml` from the committed validator inputs and the
+    /// CURRENT tn-contracts artifacts (issue #1063).
     ///
     /// WHEN to run: after a tn-contracts submodule/artifact bump, after a change to
     /// `chain-configs/mainnet/validators`, or whenever a mainnet gate fails
@@ -1018,11 +1029,19 @@ mod tests {
     /// `mainnet_genesis_encodes_the_six_hour_epoch_target` in this module).
     ///
     /// HOW to run: `cargo test -p telcoin-network-cli regenerate_mainnet_chain_configs --
-    /// --ignored` then commit the three rewritten yaml files.
+    /// --ignored` then commit the four rewritten yaml files.
+    ///
+    /// The fourth file, `committee_peers.yaml`, is the genesis validators' peer map: every
+    /// validator's primary and workers keyed by its BLS public key, the shape of the node's
+    /// `committee_peers` setting. The binary does not embed it: it is published in
+    /// `chain-configs/mainnet` for starting the genesis validators.
     ///
     /// `bootstrap_servers.yaml` is not regenerated: the bootstrap servers are chosen by hand and
-    /// need not be validators, so the ceremony's committee file is written with an empty
-    /// `bootstrap_servers` map (kept, not dropped, because older binaries require the key).
+    /// need not be validators. The ceremony lists its validators in its committee file's
+    /// `bootstrap_servers` map. The regeneration moves that map into `committee_peers.yaml`,
+    /// refusing a map that does not list exactly the staged validators, and writes the committee
+    /// file with an empty `bootstrap_servers` map (kept, not dropped, because older binaries
+    /// require the key).
     ///
     /// This is the full genesis ceremony (`GenesisArgs::execute`) driven in-process the same
     /// way the e2e suite drives it (`crates/e2e-tests/src/lib.rs`): stage the committed
@@ -1058,9 +1077,9 @@ mod tests {
     /// node-info files replace them, the committed validator files are the throwaway placeholders
     /// of [`mint_mainnet_placeholder_validators`] (`chain-configs/README.md`).
     ///
-    /// All three ceremony outputs are read into memory BEFORE any file under
-    /// `chain-configs/mainnet` is written, so a missing/unreadable output aborts without
-    /// leaving a half-regenerated (2-of-3) config set behind.
+    /// All three ceremony outputs are read, and all four file bodies built, in memory BEFORE any
+    /// file under `chain-configs/mainnet` is written, so a missing/unreadable output or a refused
+    /// peer map aborts without leaving a half-regenerated config set behind.
     #[test]
     #[ignore = "regenerates chain-configs/mainnet in the working tree from its validator files and the current tn-contracts artifacts; run explicitly after an artifact bump, a validator file change, or when the mainnet config gates fail"]
     fn regenerate_mainnet_chain_configs() {
@@ -1068,7 +1087,7 @@ mod tests {
         let shared = tmp.path().join("mainnet-genesis");
         let validators_dir = shared.join("genesis").join("validators");
         std::fs::create_dir_all(&validators_dir).expect("create genesis validators dir");
-        stage_mainnet_validators(
+        let staged = stage_mainnet_validators(
             &mainnet_validators_dir(),
             &validators_dir,
             &genesis_validator_safes(),
@@ -1116,40 +1135,55 @@ mod tests {
         ]);
         ceremony.args.execute(shared.clone()).expect("mainnet genesis ceremony");
 
-        // splice the ceremony output over the committed placeholders: read ALL three
-        // outputs first (any read failure aborts before chain-configs is touched), then
-        // write, so a partial ceremony can never leave a half-regenerated config set
+        // splice the ceremony output over the committed placeholders: read ALL three outputs
+        // and build ALL four files first (any failure aborts before chain-configs is touched),
+        // then write, so a partial ceremony can never leave a half-regenerated config set
+        let read = |source: PathBuf| {
+            std::fs::read(&source)
+                .unwrap_or_else(|e| panic!("read ceremony output {}: {e}", source.display()))
+        };
+        let genesis = read(shared.join("genesis").join("genesis.yaml"));
+        let ceremony_committee = read(shared.join("genesis").join("committee.yaml"));
+        let parameters = read(shared.join("parameters.yaml"));
+
+        // the ceremony lists its validators as bootstrap servers; the bundled chain keeps its own
+        // list in bootstrap_servers.yaml, so the map moves into committee_peers.yaml and the
+        // committee file keeps an empty map (older binaries require the key)
+        let mut committee: serde_yaml::Value = serde_yaml::from_slice(&ceremony_committee)
+            .unwrap_or_else(|e| panic!("parse ceremony committee.yaml: {e}"));
+        let ceremony_peers = std::mem::replace(
+            committee
+                .as_mapping_mut()
+                .expect("ceremony committee.yaml is a mapping")
+                .get_mut(&serde_yaml::Value::String("bootstrap_servers".into()))
+                .expect("ceremony committee.yaml lists bootstrap_servers"),
+            serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+        );
+        let committee_peers: BTreeMap<BlsPublicKey, BootstrapServer> =
+            serde_yaml::from_value(ceremony_peers)
+                .unwrap_or_else(|e| panic!("parse ceremony committee.yaml bootstrap_servers: {e}"));
+        assert!(!committee_peers.is_empty(), "the ceremony's committee.yaml lists no validator");
+        assert_eq!(
+            committee_peers.keys().copied().collect::<BTreeSet<_>>(),
+            staged.iter().map(|validator| validator.bls_public_key).collect::<BTreeSet<_>>(),
+            "the ceremony's committee.yaml bootstrap_servers must list exactly the staged \
+             validators"
+        );
+        let committee = serde_yaml::to_string(&committee)
+            .unwrap_or_else(|e| panic!("serialize regenerated committee.yaml: {e}"));
+        let committee_peers = serde_yaml::to_string(&committee_peers)
+            .unwrap_or_else(|e| panic!("serialize regenerated committee_peers.yaml: {e}"));
+
         let target = mainnet_chain_configs_dir();
-        let outputs = [
-            (shared.join("genesis").join("genesis.yaml"), target.join("genesis.yaml")),
-            (shared.join("genesis").join("committee.yaml"), target.join("committee.yaml")),
-            (shared.join("parameters.yaml"), target.join("parameters.yaml")),
+        let contents = [
+            (target.join("genesis.yaml"), genesis),
+            (target.join("committee.yaml"), committee.into_bytes()),
+            (target.join("parameters.yaml"), parameters),
+            (
+                target.join("committee_peers.yaml"),
+                format!("{MAINNET_COMMITTEE_PEERS_HEADER}{committee_peers}").into_bytes(),
+            ),
         ];
-        let committee_destination = target.join("committee.yaml");
-        let contents: Vec<(std::path::PathBuf, Vec<u8>)> = outputs
-            .into_iter()
-            .map(|(source, destination)| {
-                let bytes = std::fs::read(&source)
-                    .unwrap_or_else(|e| panic!("read ceremony output {}: {e}", source.display()));
-                if destination != committee_destination {
-                    return (destination, bytes);
-                }
-                // the ceremony lists its validators as bootstrap servers; the bundled chain keeps
-                // its own list in bootstrap_servers.yaml, so the committee file's map is emptied
-                // in place (older binaries require the key)
-                let mut committee: serde_yaml::Value = serde_yaml::from_slice(&bytes)
-                    .unwrap_or_else(|e| panic!("parse ceremony committee.yaml: {e}"));
-                *committee
-                    .as_mapping_mut()
-                    .expect("ceremony committee.yaml is a mapping")
-                    .get_mut(&serde_yaml::Value::String("bootstrap_servers".into()))
-                    .expect("ceremony committee.yaml lists bootstrap_servers") =
-                    serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
-                let yaml = serde_yaml::to_string(&committee)
-                    .unwrap_or_else(|e| panic!("serialize regenerated committee.yaml: {e}"));
-                (destination, yaml.into_bytes())
-            })
-            .collect();
         contents.iter().for_each(|(destination, bytes)| {
             std::fs::write(destination, bytes)
                 .unwrap_or_else(|e| panic!("write regenerated {}: {e}", destination.display()))
@@ -1188,6 +1222,49 @@ mod tests {
                 Some(*safe),
                 "chain-configs/mainnet/committee.yaml must seat the BLS key of \
                  chain-configs/mainnet/validators/{} under Safe {safe} - \
+                 {MAINNET_REGENERATION_LEVER}",
+                mainnet_validator_file_name(index)
+            );
+        }
+        Ok(())
+    }
+
+    /// The committed `chain-configs/mainnet/committee_peers.yaml` parses as the node's
+    /// `committee_peers` setting, lists exactly the BLS keys of the committed `committee.yaml`,
+    /// and maps each key to the primary and workers of the validator file that holds it.
+    ///
+    /// The expected entry is built from the validator file the way the ceremony builds its
+    /// committee's map: the primary from its network address and network key, the workers as the
+    /// file lists them. The binary does not embed the peer map, so this gate reads it from disk;
+    /// a hand edit, or a map left behind by a change to the validator files, fails here.
+    #[test]
+    fn mainnet_committee_peers_map_each_committee_key_to_its_validator_file() -> eyre::Result<()> {
+        let validators =
+            check_mainnet_validators(&mainnet_validators_dir(), &genesis_validator_safes())?;
+        let committee: Committee = serde_yaml::from_str(MAINNET_COMMITTEE)?;
+        let path = mainnet_chain_configs_dir().join("committee_peers.yaml");
+        let bytes = std::fs::read(&path).wrap_err_with(|| format!("read {}", path.display()))?;
+        let peers: BTreeMap<BlsPublicKey, BootstrapServer> = serde_yaml::from_slice(&bytes)
+            .wrap_err_with(|| format!("{} is not a committee peer map", path.display()))?;
+        let committee_keys: BTreeSet<_> =
+            committee.authorities().iter().map(|authority| *authority.protocol_key()).collect();
+        assert_eq!(
+            peers.keys().copied().collect::<BTreeSet<_>>(),
+            committee_keys,
+            "chain-configs/mainnet/committee_peers.yaml must list exactly the BLS keys of \
+             chain-configs/mainnet/committee.yaml - {MAINNET_REGENERATION_LEVER}"
+        );
+        for (index, validator) in validators.iter().enumerate() {
+            let p2p = &validator.p2p_info;
+            let expected = BootstrapServer::new(
+                (p2p.primary.network_address.clone(), p2p.primary.network_key.clone()).into(),
+                p2p.workers.clone(),
+            );
+            assert_eq!(
+                peers.get(&validator.bls_public_key),
+                Some(&expected),
+                "chain-configs/mainnet/committee_peers.yaml must list the primary and workers of \
+                 chain-configs/mainnet/validators/{} under its BLS key - \
                  {MAINNET_REGENERATION_LEVER}",
                 mainnet_validator_file_name(index)
             );
@@ -1645,7 +1722,7 @@ mod tests {
                 ConfigFmt::YAML,
             )
         })?;
-        Ok(stage_mainnet_validators(&committed, &staged, &genesis_validator_safes()))
+        Ok(stage_mainnet_validators(&committed, &staged, &genesis_validator_safes()).map(drop))
     }
 
     /// Stage `validators` and return the message of the refusal, with its causes.

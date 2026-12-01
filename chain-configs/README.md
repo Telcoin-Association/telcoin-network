@@ -69,6 +69,11 @@ The ceremony stamps the current time as the genesis timestamp, so two runs over 
 Every regeneration therefore changes the genesis hash: commit the regenerated files together with the new `MAINNET_GENESIS_HASH` and `MAINNET_GENESIS_TIMESTAMP` of `crates/types/src/genesis.rs`, which `mainnet_genesis_hash_is_pinned` prints.
 Run each ignored test by name: an unfiltered `-- --ignored` run starts both at once.
 
+The regeneration also writes `committee_peers.yaml`, the genesis validators' peer map: each validator's primary and workers, keyed by its BLS public key.
+It is the map the ceremony writes into its committee file's `bootstrap_servers`, which the regeneration moves here before writing `committee.yaml` with an empty map, so it is rewritten on every run and not edited by hand.
+The binary does not embed it: a node reads it only if its operator puts it in the datadir's `network-config` as `committee_peers`, or passes it as a bootstrap map (`--bootstrap-peers`).
+`mainnet_committee_peers_map_each_committee_key_to_its_validator_file` checks that it lists exactly the BLS keys of `committee.yaml`, each with the addresses and network keys of its validator file.
+
 `bootstrap_servers.yaml` is not written by the ceremony. It holds an earlier placeholder set on loopback addresses and is edited by hand; the real bootstrap servers are set there before launch.
 
 ### Final data
@@ -100,7 +105,7 @@ The final mainnet data is installed in this order, in one commit:
    Update any other pin the launch values move, such as the funded accounts or the stake: each failing test names the value it pins.
 7. Remove the `#[ignore]` of `mainnet_final_data_is_complete`.
 8. Run the mainnet tests: `cargo nextest run -p tn-types -p tn-config -p telcoin-network-cli`, which now includes the final-data gate, and `cargo nextest run -p tn-reth -E 'test(mainnet)'`.
-9. Commit the ten validator files, `bootstrap_servers.yaml`, the regenerated `genesis.yaml`, `committee.yaml` and `parameters.yaml`, the ceremony arguments, the pinned constants and the gate together.
+9. Commit the ten validator files, `bootstrap_servers.yaml`, the regenerated `genesis.yaml`, `committee.yaml`, `parameters.yaml` and `committee_peers.yaml`, the ceremony arguments, the pinned constants and the gate together.
 
 Some of these steps cannot be done yet.
 Steps 1 and 2 wait for the operators' node-info files.

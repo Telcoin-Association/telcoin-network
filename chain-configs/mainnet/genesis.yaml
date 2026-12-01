@@ -18,7 +18,7 @@ config:
   terminalTotalDifficulty: 0
   terminalTotalDifficultyPassed: true
 nonce: "0x0"
-timestamp: "0x6b0dea06"
+timestamp: "0x6b0ea8fd"
 extraData: "0x"
 gasLimit: "0x1c9c380"
 difficulty: "0x0"
