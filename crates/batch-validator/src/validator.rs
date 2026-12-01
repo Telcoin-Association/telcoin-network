@@ -740,6 +740,8 @@ mod tests {
         let genesis = genesis.extend_accounts(account);
         let chain: Arc<RethChainSpec> = Arc::new(genesis.into());
 
+        // The fee is a fixed 7 wei in every build: the validator never reads a transaction's fee,
+        // and the counts and sizes asserted below depend on its one-byte encoding.
         // currently: 9714 txs
         let mut too_many_txs = Vec::new();
         let mut total_bytes = 0;
@@ -749,7 +751,7 @@ mod tests {
                     Some(chain.chain.id()),
                     None,                    // default nonce
                     None,                    // no tip
-                    Some(7),                 // min basefee for block 1
+                    Some(7),                 // fixed fee, see above
                     Some(1),                 // low gas limit to prevent excess gas used error
                     Some(Address::random()), // send to random address
                     Some(U256::from(100)),   // send low amount
@@ -785,7 +787,7 @@ mod tests {
             Some(chain.chain.id()),
             Some(0),                      // make this first tx in block 1
             None,                         // no tip
-            Some(7),                      // min basefee for block 1
+            Some(7),                      // fixed fee, see above
             Some(max_gas),                // high gas limit bc this is a lot of data
             None,                         // create tx
             Some(U256::ZERO),             // no transfer
@@ -1239,7 +1241,7 @@ mod tests {
         let encoded = tx_factory.create_eip1559_encoded(
             chain,
             None,
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1271,7 +1273,7 @@ mod tests {
         let encoded = tx_factory.create_eip1559_encoded(
             chain,
             None,
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1304,7 +1306,7 @@ mod tests {
             let encoded = tx_factory.create_eip1559_encoded(
                 chain.clone(),
                 None,
-                7,
+                u128::from(MIN_PROTOCOL_BASE_FEE),
                 Some(Address::ZERO),
                 U256::from(100),
                 Bytes::new(),

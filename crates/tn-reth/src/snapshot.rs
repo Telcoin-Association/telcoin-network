@@ -2816,7 +2816,9 @@ mod tests {
     #[tokio::test]
     async fn entry_readiness_accepts_epoch_boundary_snapshot() -> eyre::Result<()> {
         const TARGET_GAS: u64 = 1_000_000;
-        const START_FEE: u64 = 1_000_000;
+        // twice the floor stays above it after a full one-eighth fall; the 1_000_000 keeps the fee
+        // move thousands of wei wide at the 7 wei adiri floor
+        const START_FEE: u64 = 2 * MIN_PROTOCOL_BASE_FEE + 1_000_000;
         const EPOCH_GAS: u64 = 1_500_000;
 
         let genesis = test_genesis_with_consensus_registry_and_workers(5, vec![(0u8, TARGET_GAS)]);
@@ -3182,7 +3184,7 @@ mod tests {
         let poison_tx = governance.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
             Some(WORKER_CONFIGS_ADDRESS),
             U256::ZERO,
             WorkerConfigs::setWorkerConfigCall {
@@ -3281,7 +3283,7 @@ mod tests {
         let zero_tx = governance.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
             Some(WORKER_CONFIGS_ADDRESS),
             U256::ZERO,
             WorkerConfigs::setWorkerConfigCall {
@@ -3359,7 +3361,7 @@ mod tests {
         let garbage_tx = governance.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
             Some(WORKER_CONFIGS_ADDRESS),
             U256::ZERO,
             WorkerConfigs::setWorkerConfigCall {

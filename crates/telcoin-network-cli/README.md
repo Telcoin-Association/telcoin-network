@@ -590,6 +590,7 @@ namespace, the limits, and how to check what a node serves.
 | Flag                         | Default | Description                                                                                |
 | ---------------------------- | ------- | ------------------------------------------------------------------------------------------ |
 | `--txpool.max-account-slots` | `256`   | Max pending transactions per sender. Telcoin Network raises Reth's default of 16 to 256; any explicit value is honored, including 16 |
+| `--txpool.minimal-protocol-fee` | `10000000000` | Lowest fee cap, in wei, of a transaction the pool admits. Telcoin Network raises Reth's default of 7 wei to the protocol's minimum base fee: 10 gwei, or 7 wei in an `adiri` build. Any explicit value is honored with no clamp; a value below the minimum base fee admits transactions that a worker on the EIP-1559 fee strategy never includes |
 
 ## Networking
 

@@ -1108,6 +1108,12 @@ mod tests {
         TaskManager, MIN_PROTOCOL_BASE_FEE, U256,
     };
 
+    /// Fee cap of the registry, governance and transfer transactions these tests execute.
+    ///
+    /// Twice [`MIN_PROTOCOL_BASE_FEE`] clears the base fee of every block these tests build in
+    /// both builds, so the transactions execute instead of being skipped as underpriced.
+    const TX_FEE_CAP: u128 = 2 * MIN_PROTOCOL_BASE_FEE as u128;
+
     /// In-protocol `ConsensusRegistry` + `WorkerConfigs` fork over the PRE-fork testnet genesis.
     ///
     /// `test_genesis()` embeds the committed testnet `genesis.yaml`, whose `ConsensusRegistry`
@@ -2091,7 +2097,7 @@ mod tests {
         let mint_nft = governance_multisig.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(CONSENSUS_REGISTRY_ADDRESS),
             U256::ZERO,
             calldata,
@@ -2108,7 +2114,7 @@ mod tests {
         let stake_tx = new_validator_eoa.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(CONSENSUS_REGISTRY_ADDRESS),
             initial_stake_config.stakeAmount,
             calldata,
@@ -2117,7 +2123,7 @@ mod tests {
         let activate_tx = new_validator_eoa.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(CONSENSUS_REGISTRY_ADDRESS),
             U256::ZERO,
             calldata,
@@ -2326,7 +2332,7 @@ mod tests {
         let begin_exit_tx = validator_2_eoa.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(CONSENSUS_REGISTRY_ADDRESS),
             U256::ZERO,
             calldata,
@@ -3221,7 +3227,7 @@ mod tests {
         let mint_tx = governance.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(CONSENSUS_REGISTRY_ADDRESS),
             U256::ZERO,
             ConsensusRegistry::mintCall { validatorAddress: newval_addr }.abi_encode().into(),
@@ -3229,7 +3235,7 @@ mod tests {
         let stake_tx = newval_eoa.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(CONSENSUS_REGISTRY_ADDRESS),
             stake_amount,
             ConsensusRegistry::stakeCall {
@@ -3244,7 +3250,7 @@ mod tests {
         let activate_tx = newval_eoa.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(CONSENSUS_REGISTRY_ADDRESS),
             U256::ZERO,
             ConsensusRegistry::activateCall {}.abi_encode().into(),
@@ -3667,7 +3673,7 @@ mod tests {
             signer.create_eip1559_encoded(
                 chain.clone(),
                 None,
-                100,
+                TX_FEE_CAP,
                 Some(CONSENSUS_REGISTRY_ADDRESS),
                 value,
                 calldata,
@@ -3955,7 +3961,7 @@ mod tests {
         let set_config_tx = governance_multisig.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(WORKER_CONFIGS_ADDRESS),
             U256::ZERO,
             WorkerConfigs::setWorkerConfigCall {
@@ -3970,7 +3976,7 @@ mod tests {
         let set_num_workers_tx = governance_multisig.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(WORKER_CONFIGS_ADDRESS),
             U256::ZERO,
             WorkerConfigs::setNumWorkersCall { numWorkers_: 2 }.abi_encode().into(),
@@ -4179,7 +4185,9 @@ mod tests {
     #[tokio::test]
     async fn test_close_records_eip1559_next_epoch_base_fee_in_worker_data() -> eyre::Result<()> {
         const TARGET_GAS: u64 = 1_000_000;
-        const START_FEE: u64 = 1_000_000;
+        // twice the floor stays above it after a full one-eighth fall; the 1_000_000 keeps every
+        // fee move thousands of wei wide at the 7 wei adiri floor, so rounding cannot merge two
+        const START_FEE: u64 = 2 * MIN_PROTOCOL_BASE_FEE + 1_000_000;
         const EPOCH_GAS: u64 = 1_500_000;
 
         // fund an EOA so the closing block carries real user-tx gas
@@ -4214,7 +4222,7 @@ mod tests {
         let tx = sender.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(Address::from_slice(&[0xab; 20])),
             U256::from(1),
             Bytes::new(),
@@ -4266,7 +4274,9 @@ mod tests {
     #[tokio::test]
     async fn test_close_records_eip1559_worker_and_skips_static_worker() -> eyre::Result<()> {
         const TARGET_GAS: u64 = 1_000_000;
-        const START_FEE: u64 = 1_000_000;
+        // twice the floor stays above it after a full one-eighth fall; the 1_000_000 keeps every
+        // fee move thousands of wei wide at the 7 wei adiri floor, so rounding cannot merge two
+        const START_FEE: u64 = 2 * MIN_PROTOCOL_BASE_FEE + 1_000_000;
         const EPOCH_GAS: u64 = 500_000;
         const STATIC_FEE: u64 = 777;
 
@@ -4362,7 +4372,9 @@ mod tests {
     #[tokio::test]
     async fn test_close_folds_closing_block_gas_into_recorded_fee() -> eyre::Result<()> {
         const TARGET_GAS: u64 = 1_000_000;
-        const START_FEE: u64 = 1_000_000;
+        // twice the floor stays above it after a full one-eighth fall; the 1_000_000 keeps every
+        // fee move thousands of wei wide at the 7 wei adiri floor, so rounding cannot merge two
+        const START_FEE: u64 = 2 * MIN_PROTOCOL_BASE_FEE + 1_000_000;
         const EPOCH_GAS: u64 = 1_200_000;
 
         let mut sender = TransactionFactory::new_random_from_seed(&mut StdRng::seed_from_u64(78));
@@ -4391,7 +4403,7 @@ mod tests {
             sender.create_eip1559_encoded(
                 chain.clone(),
                 None,
-                100,
+                TX_FEE_CAP,
                 Some(recipient),
                 U256::from(1),
                 Bytes::new(),
@@ -4399,7 +4411,7 @@ mod tests {
             sender.create_eip1559_encoded(
                 chain.clone(),
                 None,
-                100,
+                TX_FEE_CAP,
                 Some(recipient),
                 U256::from(1),
                 Bytes::new(),
@@ -4452,10 +4464,13 @@ mod tests {
         use tn_types::{Hash as _, WorkerId};
 
         const TARGET_GAS_0: u64 = 2_000_000;
-        const START_FEE_0: u64 = 2_000_000;
+        // twice the floor stays above it after a full one-eighth fall; the 2_000_000 and
+        // 1_000_000 keep the two start fees apart and every fee move thousands of wei wide at the
+        // 7 wei adiri floor, so rounding cannot merge two
+        const START_FEE_0: u64 = 2 * MIN_PROTOCOL_BASE_FEE + 2_000_000;
         const EPOCH_GAS_0: u64 = 1_100_000;
         const TARGET_GAS_1: u64 = 1_000_000;
-        const START_FEE_1: u64 = 1_000_000;
+        const START_FEE_1: u64 = 2 * MIN_PROTOCOL_BASE_FEE + 1_000_000;
         const EPOCH_GAS_1: u64 = 1_500_000;
         const CLOSING_WORKER: WorkerId = 1;
 
@@ -4492,7 +4507,7 @@ mod tests {
             sender.create_eip1559_encoded(
                 chain.clone(),
                 None,
-                100,
+                TX_FEE_CAP,
                 Some(recipient),
                 U256::from(1),
                 Bytes::new(),
@@ -4500,7 +4515,7 @@ mod tests {
             sender.create_eip1559_encoded(
                 chain.clone(),
                 None,
-                100,
+                TX_FEE_CAP,
                 Some(recipient),
                 U256::from(1),
                 Bytes::new(),
@@ -4592,7 +4607,9 @@ mod tests {
     async fn test_close_prices_mid_epoch_added_worker_without_resizing_accumulator(
     ) -> eyre::Result<()> {
         const TARGET_GAS_0: u64 = 2_000_000;
-        const START_FEE_0: u64 = 2_000_000;
+        // twice the floor stays above it after a full one-eighth fall; the 2_000_000 keeps the fee
+        // move thousands of wei wide at the 7 wei adiri floor
+        const START_FEE_0: u64 = 2 * MIN_PROTOCOL_BASE_FEE + 2_000_000;
         const EPOCH_GAS_0: u64 = 2_500_000;
         const TARGET_GAS_1: u64 = 1_000_000;
 
@@ -4618,7 +4635,7 @@ mod tests {
         let set_config_tx = governance.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(WORKER_CONFIGS_ADDRESS),
             U256::ZERO,
             WorkerConfigs::setWorkerConfigCall {
@@ -4633,7 +4650,7 @@ mod tests {
         let set_num_workers_tx = governance.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            TX_FEE_CAP,
             Some(WORKER_CONFIGS_ADDRESS),
             U256::ZERO,
             WorkerConfigs::setNumWorkersCall { numWorkers_: 2 }.abi_encode().into(),
