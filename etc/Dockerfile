@@ -15,6 +15,12 @@ ENV RUSTUP_TOOLCHAIN=1.94.1
 # workspace's release profile (CI, local) is unchanged.
 ENV CARGO_PROFILE_RELEASE_STRIP=true
 
+# Link with mold (installed below), which is multithreaded and much faster than the default
+# linker on the node binary's final link. Set through RUSTFLAGS rather than a per-target linker
+# so it applies to amd64 and arm64 builds alike; gcc 12 on bookworm accepts -fuse-ld=mold for
+# both. mold emits standard ELF, so the binary behaves the same. Docker builds only.
+ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+
 WORKDIR /usr/src/telcoin-network
 
 # Cargo features for the node build. Empty by default. Ad-hoc images: `make docker-adiri`
@@ -35,6 +41,7 @@ RUN apt-get update && \
     build-essential \
     cmake \
     libclang-16-dev \
+    mold \
     pkg-config && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
