@@ -103,7 +103,7 @@ Steps 2, 3 and 4 are done; step 1 happens outside the repository and no commit r
    The basefee recipient is the governance Safe too, and the regeneration passes it as `--basefee-address`.
    The placeholder constants `MAINNET_PLACEHOLDER_OWNER`, `MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT` and `MAINNET_PLACEHOLDER_BASEFEE_ADDRESS` stay, because the final-data gate refuses each of them.
    Check the remaining arguments at the same time: the stake and minimum withdrawal stay on the CLI defaults, and the epoch duration, the epoch issuance, the Issuance contract's balance (`--issuance-balance`) and worker 0's fee config (`--worker-fee-config`) come from constants in the same file.
-   These four are decided: 6-hour epochs, 136,986 TEL for each epoch, 10,000,000 TEL on the Issuance contract, and one worker with the EIP-1559 fee strategy and a gas target of 1,000,000 gas.
+   These four are decided: 6-hour epochs, 136,986 TEL for each epoch, 65,000,000 TEL on the Issuance contract, and one worker with the EIP-1559 fee strategy and a gas target of 1,000,000 gas.
    After genesis the governance Safe, as the owner of the ConsensusRegistry, adds the rest of the first twelve months' issuance to the Issuance contract through `allocateIssuance()`.
    The header and batch delays are literals in the same argument list (`--max-header-delay-ms 1000`, `--min-header-delay-ms 350`, `--max-batch-delay-ms 250`), and the regeneration writes them to `parameters.yaml`.
    Check `mainnet/accounts.yaml` as well: the regeneration passes it as `--accounts`, and the genesis funds each account it lists with the balance it lists.

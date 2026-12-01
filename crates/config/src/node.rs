@@ -1197,11 +1197,11 @@ mod test {
     /// the same config (`SAFE_OWNER_BALANCE`), because a Safe never pays the gas of its own
     /// transactions and the account that submits one does.
     ///
-    /// The Issuance contract ([`ISSUANCE_ADDRESS`]) holds 10,000,000 TEL, which the mainnet
+    /// The Issuance contract ([`ISSUANCE_ADDRESS`]) holds 65,000,000 TEL, which the mainnet
     /// regeneration passes as `--issuance-balance`. `Issuance.sol` pays the epoch rewards out of
-    /// its own balance: 73 epochs of 136,986 TEL, 18 days of 6-hour epochs, pay 9,999,978 TEL of
-    /// it. After genesis the `ConsensusRegistry` owner adds the rest of the first twelve months'
-    /// 199,999,560 TEL through `allocateIssuance()`.
+    /// its own balance: 474 epochs of 136,986 TEL, 118 days of 6-hour epochs, pay 64,931,364 TEL
+    /// of it. After genesis the governance Safe, which owns the `ConsensusRegistry`, adds the rest
+    /// of the first twelve months' 199,999,560 TEL through `allocateIssuance()`.
     ///
     /// `0x9F403140Bc0574D7d36eA472b82DAa1Bbd4eF327` and
     /// `0xBaEb92889696217A3A6be2175E5a95dC4cFFC9f7` hold 5,000 TEL each from
@@ -1210,7 +1210,7 @@ mod test {
     const MAINNET_FUNDED_ACCOUNTS: [(Address, u64); 22] = [
         (GOVERNANCE_SAFE_ADDRESS, 10),
         (CONSENSUS_REGISTRY_ADDRESS, 10_000_000),
-        (ISSUANCE_ADDRESS, 10_000_000),
+        (ISSUANCE_ADDRESS, 65_000_000),
         (MAINNET_RESERVE_SAFES[0], 1_000_000),
         (MAINNET_RESERVE_SAFES[1], 1_000_000),
         (MAINNET_RESERVE_SAFES[2], 1_000_000),
