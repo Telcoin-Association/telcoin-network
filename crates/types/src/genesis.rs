@@ -160,11 +160,11 @@ pub const MAINNET_BOOTSTRAP_SERVERS: &str =
 /// committed placeholder genesis. The commit that installs the final mainnet genesis replaces
 /// both with the final genesis's values.
 pub const MAINNET_GENESIS_HASH: B256 =
-    b256!("0xd26150eda6971a8cdc708844fa9d0484b625a77d5de0db488a2aa6712ae1f9f5");
+    b256!("0x7a2febe4c2da24541156d292edc04eca8e5f3d359b7be0b873f47c61275cc1c7");
 
 /// The timestamp, in seconds since the unix epoch, of the embedded mainnet genesis
 /// [`MAINNET_GENESIS`], whose block hash is [`MAINNET_GENESIS_HASH`].
-pub const MAINNET_GENESIS_TIMESTAMP: u64 = 1_796_122_877;
+pub const MAINNET_GENESIS_TIMESTAMP: u64 = 1_796_124_608;
 
 #[cfg(test)]
 mod tests {

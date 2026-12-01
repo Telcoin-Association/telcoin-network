@@ -1,14 +1,14 @@
 ---
-name: placeholder-validator-05
-bls_public_key: zojpLkvZEsydyW796fwaLxttHMDTUe3XSPozB1ZA7ERpzx8fTPH2S8LH8rzGutFVrXnEqKrGi8w1nWnyqCE7PHBH35mKWQvWmpiiqH88gUiiDEM7etrnUmmxTVELuzaSLFN
+name: node-WAwWab1v8yB
+bls_public_key: 235X1RdNWDnLjpuG7gNxtF1ZWaLoViuPhWNapFQh6oeezJcgreDcfTNZbvjfwwhG5AsrTqcVkjwhdWDgNA9PZQ5okw3Qew5PDF5YcGHAEuKwQdsRrUoppPhF8bKTKHgbRn42
 p2p_info:
   primary:
-    network_address: /ip4/192.0.2.15/udp/49590/quic-v1/p2p/12D3KooWBxWhRPvnEMm1dWNkHAynd5z7QjRmVuoRJmuCj4rdmnXX
-    network_key: 4XTTM3HCMGYPrqitffAqAQCscmgdmtQRDd8Qf2zJxmJUAjZJd
+    network_address: /ip4/15.222.193.160/udp/49590/quic-v1/p2p/12D3KooWKKHq8q1mtHm4ZBUT6VuL8JcwhnvBGbQJCWYVqFpYbUdt
+    network_key: 4XTTMAdyUyyUrVetiaqvsDXoAGuGcBTudPp1XvixFsVS5ZFQz
     rpc: ~
   workers:
-    - network_address: /ip4/192.0.2.15/udp/49594/quic-v1/p2p/12D3KooWCZsZt35FqgBH1uBeFnpb2aPrv7NbE49dAZ3ZhwMofzHY
-      network_key: 4XTTM3tZDjBYLT3Jw3Ze4NpiRBB3XPnN3MGkrtmTKkAyLdm4e
+    - network_address: /ip4/15.222.193.160/udp/49594/quic-v1/p2p/12D3KooWNCkJma6AskfyE8jnCLAJ5HkMzroRyiKxXZ8j69CdMKTi
+      network_key: 4XTTMDXRxciZFV7odFoCCKN48DtQ2UXnt6vwCFmYV8NpAK6Ep
       rpc: ~
-execution_address: "0x000000000000000000000000000007310005eed5"
-proof_of_possession: 6QD7kRheopN4dz2XdWiEBs5GewthBCXMekNDTXff7R21CJn65YmNYABtLsp5A3dEbL
+execution_address: "0x000000000000000000000000000007a00005eed5"
+proof_of_possession: 7bSvVt1fUznjoYFHdN14mkSo9i4EPbFxKdf5o52iK779skSyEJvyz5uXqg3KaS4XSt

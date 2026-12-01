@@ -41,7 +41,8 @@ For the registry ABI that is live today, read the `tn-contracts` sources or the 
 
 `mainnet/` (chain ID 731) is not the final mainnet configuration yet.
 Its `bootstrap_servers.yaml` lists the real mainnet bootstrap servers.
-The validator files and the values listed under "Final data" are still placeholders, and so is every file the regeneration builds from them.
+Its validator files are the ten collected node-info records of the genesis validators.
+The genesis timestamp and the launch values of "Final data" step 3 are still placeholders, so `genesis.yaml` and `parameters.yaml` are not final either.
 
 ### The validator files
 
@@ -49,10 +50,13 @@ The validator files and the values listed under "Final data" are still placehold
 The files are named `validator-00.yaml` to `validator-09.yaml`.
 File N belongs to the validator that stakes under genesis validator Safe N, the Nth address of `tn-contracts/deployments/genesis/validator-safes.yaml` (`tn_config::genesis_validator_safes()`).
 Its `execution_address` must be that Safe, and its proof of possession must be signed over it.
+The ten validator Safes are `0x000000000000000000000000000007a00005eed0` to `0x000000000000000000000000000007a00005eed9`, in file order.
 
-Today the ten files are throwaway placeholders from the ignored test `mint_mainnet_placeholder_validators` in `crates/telcoin-network-cli/src/genesis/mod.rs`.
+The ten files are the collected node-info records of the genesis validators, committed byte for byte as they were collected.
+Until they were collected, the directory held throwaway placeholders from the ignored test `mint_mainnet_placeholder_validators` in `crates/telcoin-network-cli/src/genesis/mod.rs`.
 Their names start with `placeholder-validator-`, their addresses are in 192.0.2.0/24 (a documentation range that is never routed), and their private keys were discarded when the test finished.
-The test refuses to replace a file that is not one of its placeholders.
+The test refuses to replace a file that is not one of its placeholders, so it does not run over the collected files.
+It stays for minting a throwaway set into a directory emptied by hand, for a test network or to try the regeneration without the collected files.
 
 ### Regenerating the configs
 
@@ -81,15 +85,17 @@ It is written by hand from their node-info records, and the regeneration does no
 
 ### Final data
 
-The ignored test `mainnet_final_data_is_complete` in `crates/telcoin-network-cli/src/genesis/mod.rs` fails while any placeholder is left: the genesis timestamp, the placeholder validator files, the placeholder owner, dev-funded account and basefee recipient, and unreachable validator or bootstrap server addresses.
+The ignored test `mainnet_final_data_is_complete` in `crates/telcoin-network-cli/src/genesis/mod.rs` fails while any placeholder is left: the genesis timestamp, a placeholder validator file, the placeholder owner, dev-funded account and basefee recipient, and unreachable validator or bootstrap server addresses.
 Run it by name with `cargo nextest run -p telcoin-network-cli --run-ignored ignored-only -E 'test(mainnet_final_data_is_complete)'`.
 
-The final mainnet data is installed in this order, in one commit:
+The final mainnet data is installed in this order.
+Steps 2 and 4 are done; the remaining steps land in one commit:
 
 1. Confirm each operator's BLS public key out of band.
    The operator reads back the `bls_public_key` of their file over a second channel and confirms the Safe index they were assigned.
    The proof of possession shows that the file's author holds the key, not that the key belongs to the operator of that Safe.
-2. Replace `mainnet/validators/validator-NN.yaml` with the file of the operator assigned Safe NN, keeping the file names.
+   The check happens outside the repository, and no commit records it.
+2. Done: `mainnet/validators/validator-NN.yaml` is the collected file of the operator assigned Safe NN, under the same file names.
    The regeneration refuses a directory that does not hold exactly the ten files.
 3. Set the launch values in the ceremony arguments of `regenerate_mainnet_chain_configs`: the owner of the ConsensusRegistry and WorkerConfigs (`--consensus-registry-owner`), the dev-funded account (`--dev-funded-account`, or no flag for none) and the basefee recipient (`--basefee-address`).
    Today these arguments pass the constants `MAINNET_PLACEHOLDER_OWNER`, `MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT` and `MAINNET_PLACEHOLDER_BASEFEE_ADDRESS`.
@@ -109,9 +115,8 @@ The final mainnet data is installed in this order, in one commit:
    Update any other pin the launch values move, such as the funded accounts or the stake: each failing test names the value it pins.
 7. Remove the `#[ignore]` of `mainnet_final_data_is_complete`.
 8. Run the mainnet tests: `cargo nextest run -p tn-types -p tn-config -p telcoin-network-cli`, which now includes the final-data gate, and `cargo nextest run -p tn-reth -E 'test(mainnet)'`.
-9. Commit the ten validator files, the regenerated `genesis.yaml`, `committee.yaml`, `parameters.yaml` and `committee_peers.yaml`, the ceremony arguments, the pinned constants and the gate together.
+9. Commit the regenerated `genesis.yaml`, `committee.yaml`, `parameters.yaml` and `committee_peers.yaml`, the ceremony arguments, the pinned constants and the gate together.
 
 Some of these steps cannot be done yet.
-Steps 1 and 2 wait for the operators' node-info files.
 The owner, dev-funded account and basefee recipient of step 3 are launch decisions that have not been made yet, so the committed files keep their placeholders.
 Step 5 waits for a ceremony option that fixes the genesis timestamp: today the ceremony stamps the wall clock, so it is run with the fixed launch timestamp once that option is available.

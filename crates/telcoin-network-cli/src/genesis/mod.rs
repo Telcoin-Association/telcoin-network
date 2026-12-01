@@ -755,13 +755,14 @@ mod tests {
     const PLACEHOLDER_VALIDATOR_NAME_PREFIX: &str = "placeholder-validator-";
 
     /// The BLS public keys of the placeholder validators of
-    /// [`mint_mainnet_placeholder_validators`], in the base58 form their node-info files hold,
+    /// [`mint_mainnet_placeholder_validators`] that `chain-configs/mainnet/validators` held until
+    /// the collected node-info files replaced them, in the base58 form their node-info files hold,
     /// `validator-00.yaml` first.
     ///
     /// Their private keys were discarded when the placeholders were minted, so a validator with
     /// one of these keys can never sign. [`mainnet_final_data_is_complete`] refuses them whatever
     /// the file's `name` says, and [`mainnet_placeholder_validator_keys_are_pinned`] keeps this
-    /// list in step with the committed placeholder files.
+    /// list in step with any placeholder file committed there.
     const PLACEHOLDER_VALIDATOR_BLS_PUBLIC_KEYS: [&str; 10] = [
         "p8ZQ6KCubgiiyVvvS7MaeksxqBJTL1VRZeBSUXEpDjUiM3a4hfY5bGSm5pygaDe9XZKwQKQ5yfnwaGv3LzxNuWAPHEEUn9mva5ALT6R1DFF9acKVAk4ViXS9BbB7BfvKSxc",
         "puXJBUXuQ2Zzs2vCC1ijNRxbvJdUpUcrreNCJQfHWM5YQD5svXezdToAK8VxpBp3SiRUwi1hgHV636aFwrsJZV2mRRYYQakghJH25JsT937wnUXYrpVLP7atYDxSoF2SrR5",
@@ -931,12 +932,16 @@ mod tests {
     /// anything, and it refuses to replace a file whose `name` does not start with
     /// [`PLACEHOLDER_VALIDATOR_NAME_PREFIX`], so it never overwrites collected node-info files.
     ///
+    /// The committed files are the collected node-info records of the genesis validators, so the
+    /// test refuses to replace them. It stays for minting a throwaway set into a directory emptied
+    /// by hand, for a test network or to try the regeneration without the collected files.
+    ///
     /// HOW to run: `cargo test -p telcoin-network-cli mint_mainnet_placeholder_validators --
     /// --ignored`, then run [`regenerate_mainnet_chain_configs`], pin the new keys in
     /// [`PLACEHOLDER_VALIDATOR_BLS_PUBLIC_KEYS`] and [`PLACEHOLDER_VALIDATOR_NETWORK_KEYS`], and
     /// commit the validator files together with the regenerated configs and the pins.
     #[test]
-    #[ignore = "replaces the placeholder files in chain-configs/mainnet/validators with freshly minted throwaway validators; run explicitly, then regenerate_mainnet_chain_configs"]
+    #[ignore = "writes freshly minted throwaway validators into chain-configs/mainnet/validators, replacing only placeholder files; run explicitly, then regenerate_mainnet_chain_configs"]
     fn mint_mainnet_placeholder_validators() {
         use crate::keytool::KeyArgs;
 
@@ -1073,9 +1078,9 @@ mod tests {
     ///   353 ms.
     ///
     /// The test mints no keys, so two runs over the same validator files differ only in the
-    /// genesis timestamp, which the ceremony takes from the wall clock. Until the collected
-    /// node-info files replace them, the committed validator files are the throwaway placeholders
-    /// of [`mint_mainnet_placeholder_validators`] (`chain-configs/README.md`).
+    /// genesis timestamp, which the ceremony takes from the wall clock. The committed validator
+    /// files are the collected node-info records of the ten genesis validators
+    /// (`chain-configs/README.md`).
     ///
     /// All three ceremony outputs are read, and all four file bodies built, in memory BEFORE any
     /// file under `chain-configs/mainnet` is written, so a missing/unreadable output or a refused
@@ -1519,8 +1524,8 @@ mod tests {
     ///
     /// A validator file's network addresses are not signed by its proof of possession, which
     /// covers only the BLS key and the execution address, and they do not enter the genesis or
-    /// the committed committee (the regeneration empties its bootstrap map), so they matter only
-    /// where `bootstrap_servers.yaml` is written from them.
+    /// the committed committee. They enter `committee_peers.yaml`, the peer map the genesis
+    /// validators start with, so the gate refuses one that cannot be reached.
     ///
     /// The owner, the dev-funded account and the basefee recipient are launch decisions, passed
     /// as arguments of [`regenerate_mainnet_chain_configs`]. The gate compares them with the
@@ -1648,10 +1653,10 @@ mod tests {
     /// [`PLACEHOLDER_VALIDATOR_NAME_PREFIX`] holds only pinned placeholder keys.
     ///
     /// [`mainnet_final_data_is_complete`] refuses the placeholders by their keys as well as by
-    /// their names, so the pins must list the keys of the committed placeholders. Each run of
+    /// their names, so the pins must list the keys of any committed placeholder. Each run of
     /// [`mint_mainnet_placeholder_validators`] mints new keys and fails this test until the pins
-    /// are updated. Once the collected files replace the placeholders, no file carries the prefix
-    /// and the test has nothing to compare.
+    /// are updated. The committed files are the collected node-info records, so no file carries
+    /// the prefix and the test has nothing to compare.
     #[test]
     fn mainnet_placeholder_validator_keys_are_pinned() -> eyre::Result<()> {
         let validators =
