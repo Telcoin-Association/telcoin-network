@@ -1565,8 +1565,8 @@ mod test {
 
     /// Each bundled bootstrap servers file parses, lists servers, names no BLS key twice, and
     /// passes the node's startup checks on bootstrap entries: every address ends with the
-    /// `/p2p/` identity of its network key, and no network key serves two BLS keys. The adiri
-    /// servers are public: a loopback address there would dial nothing outside the host.
+    /// `/p2p/` identity of its network key, and no network key serves two BLS keys. The adiri and
+    /// mainnet servers are public: a loopback address there would dial nothing outside the host.
     #[test]
     fn bundled_bootstrap_servers_are_dialable() -> eyre::Result<()> {
         use libp2p::multiaddr::Protocol;
@@ -1578,7 +1578,7 @@ mod test {
 
         for (chain, yaml, public) in [
             ("adiri", TESTNET_BOOTSTRAP_SERVERS, true),
-            ("mainnet", MAINNET_BOOTSTRAP_SERVERS, false),
+            ("mainnet", MAINNET_BOOTSTRAP_SERVERS, true),
         ] {
             let servers = super::parse_bootstrap_servers(chain, yaml)?;
             assert!(!servers.is_empty(), "{chain}: no bootstrap servers");

@@ -18,7 +18,7 @@ To change the list, edit `bootstrap_servers.yaml` and build a new binary. A node
 An operator can override the list without a new binary: `bootstrap_peers` in the datadir's `network-config`, or `--bootstrap-peers` for one run (`docs/src/getting-started/bootstrap-peers.md`).
 
 Each entry lists the server's primary and its workers in worker id order, and every address ends with `/p2p/<peer id>` of the entry's network key.
-`bundled_bootstrap_servers_are_dialable` in `crates/config/src/node.rs` checks both files: each parses, lists at least one server, names no BLS key twice, and passes the node's startup checks on bootstrap entries; the testnet list may hold no loopback address.
+`bundled_bootstrap_servers_are_dialable` in `crates/config/src/node.rs` checks both files: each parses, lists at least one server, names no BLS key twice, and passes the node's startup checks on bootstrap entries; neither list may hold a loopback address.
 
 A network started from datadir genesis files instead of `--chain` (a local testnet, or the output of `telcoin-network genesis`) has no built-in list, and takes its bootstrap servers from the `bootstrap_servers` of its `genesis/committee.yaml`.
 
@@ -39,7 +39,9 @@ For the registry ABI that is live today, read the `tn-contracts` sources or the 
 
 ## mainnet
 
-`mainnet/` (chain ID 731) holds placeholders, not the real mainnet configuration.
+`mainnet/` (chain ID 731) is not the final mainnet configuration yet.
+Its `bootstrap_servers.yaml` lists the real mainnet bootstrap servers.
+The validator files and the values listed under "Final data" are still placeholders, and so is every file the regeneration builds from them.
 
 ### The validator files
 
@@ -74,7 +76,8 @@ It is the map the ceremony writes into its committee file's `bootstrap_servers`,
 The binary does not embed it: a node reads it only if its operator puts it in the datadir's `network-config` as `committee_peers`, or passes it as a bootstrap map (`--bootstrap-peers`).
 `mainnet_committee_peers_map_each_committee_key_to_its_validator_file` checks that it lists exactly the BLS keys of `committee.yaml`, each with the addresses and network keys of its validator file.
 
-`bootstrap_servers.yaml` is not written by the ceremony. It holds an earlier placeholder set on loopback addresses and is edited by hand; the real bootstrap servers are set there before launch.
+`bootstrap_servers.yaml` lists the twelve observer nodes that serve as mainnet's bootstrap servers.
+It is written by hand from their node-info records, and the regeneration does not touch it.
 
 ### Final data
 
@@ -96,7 +99,8 @@ The final mainnet data is installed in this order, in one commit:
    After genesis the owner of the ConsensusRegistry adds the rest of the first twelve months' issuance to the Issuance contract through `allocateIssuance()`.
    The header and batch delays are literals in the same argument list (`--max-header-delay-ms 1000`, `--min-header-delay-ms 350`, `--max-batch-delay-ms 250`), and the regeneration writes them to `parameters.yaml`.
    Check `mainnet/accounts.yaml` as well: the regeneration passes it as `--accounts`, and the genesis funds each account it lists with the balance it lists.
-4. Fill `mainnet/bootstrap_servers.yaml` with the real bootstrap servers, the nodes that answer a new node's first contact, which need not be validators.
+4. Done: `mainnet/bootstrap_servers.yaml` lists the real bootstrap servers, the nodes that answer a new node's first contact, which need not be validators.
+   Any later change to the list keeps its rules.
    Each entry lists the server's BLS key, its primary and worker addresses, and the `/p2p/<peer id>` of its network key.
    Every address must be a public IP address, not a DNS name, which the node does not resolve.
    A node that can dial none of the listed servers starts without peers unless its operator names other bootstrap peers.
@@ -105,9 +109,9 @@ The final mainnet data is installed in this order, in one commit:
    Update any other pin the launch values move, such as the funded accounts or the stake: each failing test names the value it pins.
 7. Remove the `#[ignore]` of `mainnet_final_data_is_complete`.
 8. Run the mainnet tests: `cargo nextest run -p tn-types -p tn-config -p telcoin-network-cli`, which now includes the final-data gate, and `cargo nextest run -p tn-reth -E 'test(mainnet)'`.
-9. Commit the ten validator files, `bootstrap_servers.yaml`, the regenerated `genesis.yaml`, `committee.yaml`, `parameters.yaml` and `committee_peers.yaml`, the ceremony arguments, the pinned constants and the gate together.
+9. Commit the ten validator files, the regenerated `genesis.yaml`, `committee.yaml`, `parameters.yaml` and `committee_peers.yaml`, the ceremony arguments, the pinned constants and the gate together.
 
 Some of these steps cannot be done yet.
 Steps 1 and 2 wait for the operators' node-info files.
-The owner, dev-funded account and basefee recipient of step 3 and the servers of step 4 are launch decisions that have not been made yet, so the committed files keep their placeholders.
+The owner, dev-funded account and basefee recipient of step 3 are launch decisions that have not been made yet, so the committed files keep their placeholders.
 Step 5 waits for a ceremony option that fixes the genesis timestamp: today the ceremony stamps the wall clock, so it is run with the fixed launch timestamp once that option is available.
