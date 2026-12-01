@@ -1188,13 +1188,16 @@ mod test {
     /// The accounts of the committed mainnet genesis that hold a balance, with their balances in
     /// whole TEL.
     ///
-    /// The governance Safe's balance comes from tn-contracts' precompile config, and the
+    /// The governance Safe's balance comes from tn-contracts' precompile config: it holds the part
+    /// of the TEL supply that no other genesis account holds. tn-contracts' generator derives that
+    /// figure (`governanceInitialBalance`) as the 100,000,000,000 TEL supply less the node's
+    /// 75,010,000 TEL, the reserve Safes' 10,000,000 TEL and the owners' 7,000 TEL. The
     /// `ConsensusRegistry` holds the ten genesis stakes of 1,000,000 TEL.
     ///
     /// The balances of the ten [`MAINNET_RESERVE_SAFES`] also come from tn-contracts' precompile
     /// config (`RESERVE_SAFE_BALANCE`): 1,000,000 TEL each, exactly the stake of a validator that
-    /// joins after genesis. Each of the seven [`MAINNET_GOVERNANCE_SAFE_OWNERS`] holds 100 TEL from
-    /// the same config (`SAFE_OWNER_BALANCE`), because a Safe never pays the gas of its own
+    /// joins after genesis. Each of the seven [`MAINNET_GOVERNANCE_SAFE_OWNERS`] holds 1,000 TEL
+    /// from the same config (`SAFE_OWNER_BALANCE`), because a Safe never pays the gas of its own
     /// transactions and the account that submits one does.
     ///
     /// The Issuance contract ([`ISSUANCE_ADDRESS`]) holds 65,000,000 TEL, which the mainnet
@@ -1208,7 +1211,7 @@ mod test {
     /// `chain-configs/mainnet/accounts.yaml`, which the mainnet regeneration passes as
     /// `--accounts`.
     const MAINNET_FUNDED_ACCOUNTS: [(Address, u64); 22] = [
-        (GOVERNANCE_SAFE_ADDRESS, 10),
+        (GOVERNANCE_SAFE_ADDRESS, 99_914_983_000),
         (CONSENSUS_REGISTRY_ADDRESS, 10_000_000),
         (ISSUANCE_ADDRESS, 65_000_000),
         (MAINNET_RESERVE_SAFES[0], 1_000_000),
@@ -1221,13 +1224,13 @@ mod test {
         (MAINNET_RESERVE_SAFES[7], 1_000_000),
         (MAINNET_RESERVE_SAFES[8], 1_000_000),
         (MAINNET_RESERVE_SAFES[9], 1_000_000),
-        (MAINNET_GOVERNANCE_SAFE_OWNERS[0], 100),
-        (MAINNET_GOVERNANCE_SAFE_OWNERS[1], 100),
-        (MAINNET_GOVERNANCE_SAFE_OWNERS[2], 100),
-        (MAINNET_GOVERNANCE_SAFE_OWNERS[3], 100),
-        (MAINNET_GOVERNANCE_SAFE_OWNERS[4], 100),
-        (MAINNET_GOVERNANCE_SAFE_OWNERS[5], 100),
-        (MAINNET_GOVERNANCE_SAFE_OWNERS[6], 100),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[0], 1_000),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[1], 1_000),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[2], 1_000),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[3], 1_000),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[4], 1_000),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[5], 1_000),
+        (MAINNET_GOVERNANCE_SAFE_OWNERS[6], 1_000),
         (address!("9F403140Bc0574D7d36eA472b82DAa1Bbd4eF327"), 5_000),
         (address!("BaEb92889696217A3A6be2175E5a95dC4cFFC9f7"), 5_000),
     ];

@@ -370,7 +370,7 @@ mod tests {
     use eyre::WrapErr as _;
     use std::{collections::BTreeSet, path::Path};
     use tn_config::{genesis_validator_safes, NodeInfo, WORKER_CONFIGS_ADDRESS};
-    use tn_reth::system_calls::CONSENSUS_REGISTRY_ADDRESS;
+    use tn_reth::{system_calls::CONSENSUS_REGISTRY_ADDRESS, TELCOIN_PRECOMPILE_ADDRESS};
     use tn_types::{
         address, generate_proof_of_possession_bls_for_test, test_utils::CommandParser,
         verify_proof_of_possession_bls, Address, BlsKeypair, BlsPublicKey, BootstrapServer,
@@ -812,6 +812,77 @@ mod tests {
              WorkerConfigs (second: its storage slot 0, the Safe left-padded), which \
              regenerate_mainnet_chain_configs passes as `--consensus-registry-owner` - \
              {MAINNET_REGENERATION_LEVER}"
+        );
+    }
+
+    /// The TEL total supply at mainnet genesis, in whole TEL: 100,000,000,000 TEL.
+    ///
+    /// The mainnet genesis balances sum to exactly this supply, and the TEL precompile account
+    /// records it in [`TEL_TOTAL_SUPPLY_SLOT`]. tn-contracts' generator sets it
+    /// (`TEL_TOTAL_SUPPLY`); no argument of [`regenerate_mainnet_chain_configs`] does.
+    const MAINNET_TEL_TOTAL_SUPPLY_TEL: u64 = 100_000_000_000;
+
+    /// The storage slot of the TEL precompile account ([`TELCOIN_PRECOMPILE_ADDRESS`]) that holds
+    /// the TEL total supply in wei, slot 100.
+    ///
+    /// The slot restates tn-reth's private `TOTAL_SUPPLY_SLOT`, which the precompile's
+    /// `totalSupply()` reads. tn-contracts' generator writes the supply into this slot of the
+    /// precompile account's entry in `precompile-config.yaml`, and derives the governance Safe's
+    /// balance there so that the genesis balances sum to the supply. A change to any genesis
+    /// allocation of the node's ceremony (`--issuance-balance`, the validator stakes,
+    /// `accounts.yaml`) breaks the sum and needs the matching change in tn-contracts' generator
+    /// (`NODE_GENESIS_ALLOCATION`).
+    const TEL_TOTAL_SUPPLY_SLOT: B256 =
+        b256!("0x0000000000000000000000000000000000000000000000000000000000000064");
+
+    /// The balances of the committed mainnet genesis sum to the TEL total supply that the TEL
+    /// precompile account records in [`TEL_TOTAL_SUPPLY_SLOT`].
+    ///
+    /// The gate ties the node's ceremony to tn-contracts' precompile config. The ceremony
+    /// allocates the ten validator stakes in the `ConsensusRegistry`, the Issuance contract's
+    /// [`MAINNET_ISSUANCE_FUNDING_TEL`] and the accounts of `accounts.yaml`. The precompile config
+    /// carries the supply slot and the balances of the reserve Safes, the Safe owners and the
+    /// governance Safe, whose balance tn-contracts' generator derives as the supply less every
+    /// other genesis balance.
+    ///
+    /// The gate reads the slot and every balance from the compiled-in genesis. If tn-reth moves
+    /// its `TOTAL_SUPPLY_SLOT`, the lookup returns `None` and the gate fails. Update the slot
+    /// constant in that change.
+    #[test]
+    fn mainnet_genesis_balances_sum_to_the_tel_total_supply() {
+        let genesis: Genesis = serde_yaml::from_str(MAINNET_GENESIS)
+            .expect("embedded mainnet genesis.yaml must deserialize");
+        let total_supply_word = genesis
+            .alloc
+            .get(&TELCOIN_PRECOMPILE_ADDRESS)
+            .and_then(|account| account.storage.as_ref())
+            .and_then(|storage| storage.get(&TEL_TOTAL_SUPPLY_SLOT))
+            .map(|word| U256::from_be_bytes(word.0));
+
+        // 100,000,000,000 TEL in wei fits in a U256, so the expected value is always `Some`
+        assert_eq!(
+            total_supply_word,
+            U256::from(MAINNET_TEL_TOTAL_SUPPLY_TEL).checked_mul(U256::from(WEI_PER_TEL)),
+            "mainnet genesis must hold the {MAINNET_TEL_TOTAL_SUPPLY_TEL} TEL total supply in wei \
+             in storage slot 100 of the TEL precompile account {TELCOIN_PRECOMPILE_ADDRESS} \
+             (left: what it holds), which tn-contracts' generator writes into \
+             precompile-config.yaml: pin a tn-contracts commit whose precompile config holds the \
+             supply in that slot, then {MAINNET_REGENERATION_LEVER}"
+        );
+
+        let balances = genesis
+            .alloc
+            .values()
+            .try_fold(U256::ZERO, |sum, account| sum.checked_add(account.balance));
+        assert_eq!(
+            balances,
+            total_supply_word,
+            "the balances of mainnet genesis sum to the left value in wei, not to the total supply \
+             in slot 100 of the TEL precompile account on the right. A change to a genesis \
+             allocation of the node's ceremony (`--issuance-balance`, the validator stakes, \
+             accounts.yaml) needs the matching change to NODE_GENESIS_ALLOCATION in tn-contracts' \
+             generator, which derives the governance Safe's balance from it: pin the tn-contracts \
+             commit that makes it, then {MAINNET_REGENERATION_LEVER}"
         );
     }
 
@@ -1601,8 +1672,10 @@ mod tests {
     /// `parameters.yaml`. The funding of the Issuance contract is decided: the regeneration
     /// passes [`MAINNET_ISSUANCE_FUNDING_TEL`], and
     /// `mainnet_genesis_funds_only_the_pinned_accounts` in `crates/config` pins the balance.
-    /// The final-data commit also decides the TEL total-supply slot, which this gate does not
-    /// check.
+    /// The TEL total supply is decided too: tn-contracts' generator writes
+    /// [`MAINNET_TEL_TOTAL_SUPPLY_TEL`] into the TEL precompile's [`TEL_TOTAL_SUPPLY_SLOT`], and
+    /// [`mainnet_genesis_balances_sum_to_the_tel_total_supply`] checks the slot and that the
+    /// genesis balances sum to it.
     #[test]
     #[ignore = "fails until the commit that installs the final mainnet data, which removes this attribute"]
     fn mainnet_final_data_is_complete() -> eyre::Result<()> {
