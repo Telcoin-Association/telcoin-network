@@ -704,9 +704,8 @@ mod tests {
     const STAKE_CONFIG_EPOCH_DURATION_SLOT: B256 =
         b256!("0x13da86008ba1c6922daee3e07db95305ef49ebced9f5467a0b8613fcc6b343e6");
 
-    /// How to regenerate the committed mainnet chain-config placeholders when
-    /// `mainnet_genesis_encodes_the_six_hour_epoch_target` or
-    /// `mainnet_consensus_contracts_are_owned_by_the_governance_safe` fails.
+    /// How to regenerate the committed mainnet chain configs, quoted in the failure message of
+    /// each mainnet chain-config gate in this module that a regeneration can fix.
     const MAINNET_REGENERATION_LEVER: &str =
         "regenerate chain-configs/mainnet with `cargo test -p telcoin-network-cli \
          regenerate_mainnet_chain_configs -- --ignored`";
@@ -1166,12 +1165,15 @@ mod tests {
     /// `chain-configs/mainnet/committee_peers.yaml` from the committed validator inputs and the
     /// CURRENT tn-contracts artifacts (issue #1063).
     ///
-    /// WHEN to run: after a tn-contracts submodule/artifact bump, after a change to
+    /// WHEN to run: after a tn-contracts submodule bump that changes an artifact or the genesis
+    /// precompile config (`deployments/genesis/precompile-config.yaml`), after a change to
     /// `chain-configs/mainnet/validators`, or whenever a mainnet gate fails
     /// (`mainnet_genesis_registry_code_matches_current_artifact` /
     /// `mainnet_chain_configs_load_via_the_node_paths` in `crates/config`,
     /// `test_mainnet_genesis_registry_serves_post_fork_reads` in `crates/tn-reth`, or
-    /// `mainnet_genesis_encodes_the_six_hour_epoch_target` in this module).
+    /// `mainnet_genesis_encodes_the_six_hour_epoch_target` /
+    /// `mainnet_consensus_contracts_are_owned_by_the_governance_safe` /
+    /// `mainnet_genesis_balances_sum_to_the_tel_total_supply` in this module).
     ///
     /// HOW to run: `cargo test -p telcoin-network-cli regenerate_mainnet_chain_configs --
     /// --ignored` then commit the four rewritten yaml files.
@@ -1226,7 +1228,7 @@ mod tests {
     /// file under `chain-configs/mainnet` is written, so a missing/unreadable output or a refused
     /// peer map aborts without leaving a half-regenerated config set behind.
     #[test]
-    #[ignore = "regenerates chain-configs/mainnet in the working tree from its validator files and the current tn-contracts artifacts; run explicitly after an artifact bump, a validator file change, or when the mainnet config gates fail"]
+    #[ignore = "regenerates chain-configs/mainnet in the working tree from its validator files and the current tn-contracts artifacts and precompile config; run explicitly after a tn-contracts bump, a validator file change, or when the mainnet config gates fail"]
     fn regenerate_mainnet_chain_configs() {
         let tmp = tempfile::tempdir().expect("tempdir for the mainnet regeneration ceremony");
         let shared = tmp.path().join("mainnet-genesis");
@@ -1277,7 +1279,7 @@ mod tests {
         ]);
         ceremony.args.execute(shared.clone()).expect("mainnet genesis ceremony");
 
-        // splice the ceremony output over the committed placeholders: read ALL three outputs
+        // splice the ceremony output over the committed files: read ALL three outputs
         // and build ALL four files first (any failure aborts before chain-configs is touched),
         // then write, so a partial ceremony can never leave a half-regenerated config set
         let read = |source: PathBuf| {
@@ -1701,9 +1703,9 @@ mod tests {
             if !slots.is_empty() {
                 problems.push(format!(
                     "chain-configs/mainnet/genesis.yaml: the {contract} owner is the placeholder \
-                     {MAINNET_PLACEHOLDER_OWNER} (storage slots {slots:?}); the owner is a launch \
-                     decision, set by `--consensus-registry-owner` in \
-                     regenerate_mainnet_chain_configs"
+                     {MAINNET_PLACEHOLDER_OWNER} (storage slots {slots:?}); the owner is the \
+                     governance Safe, which regenerate_mainnet_chain_configs passes as \
+                     `--consensus-registry-owner`"
                 ));
             }
         }
@@ -1714,8 +1716,8 @@ mod tests {
         {
             problems.push(format!(
                 "chain-configs/mainnet/genesis.yaml: the placeholder dev-funded account \
-                 {MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT} holds {} wei; the dev-funded account is a \
-                 launch decision, set by `--dev-funded-account` in regenerate_mainnet_chain_configs",
+                 {MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT} holds {} wei; mainnet has no dev-funded \
+                 account, and regenerate_mainnet_chain_configs passes no `--dev-funded-account`",
                 account.balance
             ));
         }
@@ -1723,8 +1725,8 @@ mod tests {
         if parameters.basefee_address == MAINNET_PLACEHOLDER_BASEFEE_ADDRESS {
             problems.push(format!(
                 "chain-configs/mainnet/parameters.yaml: the basefee recipient is the placeholder \
-                 {MAINNET_PLACEHOLDER_BASEFEE_ADDRESS}; the recipient is a launch decision, set by \
-                 `--basefee-address` in regenerate_mainnet_chain_configs"
+                 {MAINNET_PLACEHOLDER_BASEFEE_ADDRESS}; the recipient is the governance Safe, \
+                 which regenerate_mainnet_chain_configs passes as `--basefee-address`"
             ));
         }
 

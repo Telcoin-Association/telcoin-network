@@ -65,7 +65,7 @@ It mints no keys.
 It also passes `mainnet/accounts.yaml` to the ceremony as `--accounts`, which merges its accounts into the genesis last of all; an entry replaces any account already at its address.
 The file maps each address to its balance in wei, in hex, and today funds the LayerZero bridge's two accounts with 5,000 TEL each.
 Before the ceremony it refuses a directory that does not hold exactly the ten files, a file whose `execution_address` is not its Safe, a proof of possession that does not verify for the file's BLS key and Safe, and a BLS key listed in two files.
-Rerun it after a `tn-contracts` artifact bump and after any change to the validator files:
+Rerun it after a `tn-contracts` bump that changes an artifact or `deployments/genesis/precompile-config.yaml`, and after any change to the validator files:
 
 ```
 cargo test -p telcoin-network-cli regenerate_mainnet_chain_configs -- --ignored
