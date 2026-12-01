@@ -828,10 +828,10 @@ mod tests {
     /// The slot restates tn-reth's private `TOTAL_SUPPLY_SLOT`, which the precompile's
     /// `totalSupply()` reads. tn-contracts' generator writes the supply into this slot of the
     /// precompile account's entry in `precompile-config.yaml`, and derives the governance Safe's
-    /// balance there so that the genesis balances sum to the supply. A change to any genesis
-    /// allocation of the node's ceremony (`--issuance-balance`, the validator stakes,
-    /// `accounts.yaml`) breaks the sum and needs the matching change in tn-contracts' generator
-    /// (`NODE_GENESIS_ALLOCATION`).
+    /// balance there so that the genesis balances sum to the supply. A change to the genesis
+    /// allocations of the node's ceremony (`--issuance-balance`, the validator stakes,
+    /// `accounts.yaml`) that alters the total they allocate breaks the sum and needs the matching
+    /// change in tn-contracts' generator (`NODE_GENESIS_ALLOCATION`).
     const TEL_TOTAL_SUPPLY_SLOT: B256 =
         b256!("0x0000000000000000000000000000000000000000000000000000000000000064");
 
@@ -845,9 +845,13 @@ mod tests {
     /// governance Safe, whose balance tn-contracts' generator derives as the supply less every
     /// other genesis balance.
     ///
-    /// The gate reads the slot and every balance from the compiled-in genesis. If tn-reth moves
-    /// its `TOTAL_SUPPLY_SLOT`, the lookup returns `None` and the gate fails. Update the slot
-    /// constant in that change.
+    /// The gate reads the slot and every balance from the compiled-in genesis. Its
+    /// [`TEL_TOTAL_SUPPLY_SLOT`] restates tn-reth's private `TOTAL_SUPPLY_SLOT`, so the gate does
+    /// not notice a change to that constant.
+    /// `mainnet_genesis_holds_the_total_supply_in_the_total_supply_slot` in tn-reth's TEL
+    /// precompile tests reads the committed genesis through the precompile's own constant and
+    /// fails on one. A move of the slot needs the same move in [`TEL_TOTAL_SUPPLY_SLOT`] and in
+    /// tn-contracts' generator.
     #[test]
     fn mainnet_genesis_balances_sum_to_the_tel_total_supply() {
         let genesis: Genesis = serde_yaml::from_str(MAINNET_GENESIS)

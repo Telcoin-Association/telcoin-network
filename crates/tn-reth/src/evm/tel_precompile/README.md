@@ -147,7 +147,7 @@ That mirror makes the log stream a complete account of the pool's balance across
 
 ### Total supply accounting
 
-`totalSupply` is only updated by `claim` (increment) and `burn` (decrement). It does **not** account for native balance changes outside the precompile (e.g., gas fees, coinbase rewards). The genesis value must be set correctly at chain initialization. Mainnet's genesis sets it to 100,000,000,000 TEL (10^29 wei) in slot 100, exactly the sum of the genesis balances: tn-contracts' generator writes it into the precompile account's entry in `precompile-config.yaml`, and `mainnet_genesis_balances_sum_to_the_tel_total_supply` in `crates/telcoin-network-cli/src/genesis/mod.rs` checks both the value and the sum.
+`totalSupply` is only updated by `claim` (increment), `burn` (decrement) and, in builds with the `faucet` feature, the faucet's `mint(recipient, amount)` (increment). It does **not** account for native balance changes outside the precompile (e.g., gas fees, coinbase rewards). The genesis value must be set correctly at chain initialization. Mainnet's genesis sets it to 100,000,000,000 TEL (10^29 wei) in slot 100, exactly the sum of the genesis balances: tn-contracts' generator writes it into the precompile account's entry in `precompile-config.yaml`, `mainnet_genesis_holds_the_total_supply_in_the_total_supply_slot` in `mod.rs` reads it through `TOTAL_SUPPLY_SLOT`, the slot constant `totalSupply()` reads, and `mainnet_genesis_balances_sum_to_the_tel_total_supply` in `crates/telcoin-network-cli/src/genesis/mod.rs` checks that the genesis balances sum to it.
 
 ### Genesis account and the `0xfe` code
 
