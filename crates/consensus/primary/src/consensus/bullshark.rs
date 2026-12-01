@@ -7,8 +7,8 @@ use crate::consensus::{
 use metrics::{counter, Counter};
 use std::collections::{BTreeMap, VecDeque};
 use tn_types::{
-    AuthorityIdentifier, Certificate, CommittedSubDag, Committee, Hash as _, ReputationScores,
-    Round, VotingPower,
+    forks::leader_schedule_window_fork_active, AuthorityIdentifier, Certificate, CommittedSubDag,
+    Committee, Epoch, Hash as _, ReputationScores, Round, VotingPower,
 };
 use tokio::time::Instant;
 use tracing::{debug, error_span, info, instrument};
@@ -21,6 +21,57 @@ mod bullshark_tests;
 #[path = "tests/randomized_tests.rs"]
 mod randomized_tests;
 
+/// Leader slots per reputation window before the leader schedule window fork, which only adiri
+/// history uses (see [`leader_schedule_window_fork_active`]).
+///
+/// A committee size that divides 60 puts every window-closing slot of an epoch on the same
+/// committee position, so one absent validator stops every window from closing and is never
+/// swapped out (#472). Kept so adiri epochs before the fork replay with the window they were
+/// committed with.
+pub const LEGACY_LEADER_SCHEDULE_WINDOW: u32 = 60;
+
+/// Leader slots per reputation window from the leader schedule window fork on, and in every
+/// mainnet epoch (#472).
+///
+/// A window counts leader slots (even rounds), not commits, so it closes only when the leader of
+/// its last slot is committed. Moving from one window's last slot to the next window's shifts the
+/// scheduled leader by `LEADER_SCHEDULE_WINDOW % committee_size` committee positions. The window
+/// must therefore be prime: for every committee smaller than the window that shift is coprime with
+/// the committee size, so the closing slot reaches every committee position, `k` absent
+/// validators block at most `k` window closes in a row, and the first close swaps them out. A
+/// committee whose size is a multiple of the window (61, 122, ...) would lose that property.
+pub const LEADER_SCHEDULE_WINDOW: u32 = 61;
+
+/// Compile-time enforcement of the constraint documented on [`LEADER_SCHEDULE_WINDOW`]: a retarget
+/// to a composite window fails to compile instead of bringing back the stuck swap table.
+const _: () = {
+    let mut divisor = 2;
+    while divisor < LEADER_SCHEDULE_WINDOW {
+        assert!(
+            !LEADER_SCHEDULE_WINDOW.is_multiple_of(divisor),
+            "LEADER_SCHEDULE_WINDOW must be prime so no committee smaller than it can pin the \
+             window-closing slot to one validator"
+        );
+        divisor += 1;
+    }
+};
+
+/// The reputation window, in leader slots, that Bullshark uses for `epoch`:
+/// [`LEADER_SCHEDULE_WINDOW`] once [`leader_schedule_window_fork_active`] holds, otherwise
+/// [`LEGACY_LEADER_SCHEDULE_WINDOW`].
+///
+/// `epoch` is the epoch of the committee the Bullshark instance orders. What this returns for an
+/// epoch is consensus-critical: the window decides when reputation scores reset and when they are
+/// marked final, both are hashed into every committed sub-DAG's digest, and the swap table built at
+/// each window close picks the leaders. Changing it for any epoch is a hard fork.
+pub fn leader_schedule_window(epoch: Epoch) -> u32 {
+    if leader_schedule_window_fork_active(epoch) {
+        LEADER_SCHEDULE_WINDOW
+    } else {
+        LEGACY_LEADER_SCHEDULE_WINDOW
+    }
+}
+
 /// Bullshark implementation.
 #[derive(Debug)]
 pub struct Bullshark {
@@ -30,8 +81,11 @@ pub struct Bullshark {
     pub max_inserted_certificate_round: Round,
     /// The last time we had a successful leader election
     pub last_successful_leader_election_timestamp: Instant,
-    /// The number of committed subdags that will trigger the schedule change and reputation
-    /// score reset.
+    /// The number of leader slots (even rounds) per reputation window; production passes
+    /// [`leader_schedule_window`]. A window counts slots, not commits: scores reset at its first
+    /// slot, and the commit of its last slot's leader marks them final and rebuilds the leader
+    /// swap table. A slot whose leader is not committed is skipped, together with any reset or
+    /// close that falls on it.
     pub num_sub_dags_per_schedule: u32,
     /// The leader election schedule to be used when need to find a round's leader
     pub leader_schedule: LeaderSchedule,
@@ -72,8 +126,9 @@ impl Bullshark {
     ) -> Result<ReputationScores, ConsensusError> {
         // we reset the scores for every schedule change window, or initialise when it's the first
         // sub dag we are going to create.
-        // sub_dag_index is based on epoch and round so / 2 so this check works on commit rounds
-        // (every other one).
+        // `sub_dag_index` is the leader's nonce, `epoch << 32 | round`. Leaders are elected on even
+        // rounds only, so `/ 2` numbers the leader slots (`epoch * 2^31 + round / 2`), and the
+        // window counts slots, not commits (see `num_sub_dags_per_schedule`).
         let mut reputation_score =
             if (sub_dag_index / 2).is_multiple_of(self.num_sub_dags_per_schedule as u64) {
                 ReputationScores::new(&self.committee)
@@ -98,8 +153,10 @@ impl Bullshark {
         // we check if this is the last sub dag of the current schedule. If yes then we mark the
         // scores as final_of_schedule = true so any downstream user can now that those are the last
         // ones calculated for the current schedule.
-        // sub_dag_index is based on epoch and round so / 2 so this check works on commit rounds
-        // (every other one).
+        // This is the window's last leader slot. If that slot's leader is never committed the
+        // scores are not marked final for this window; they reset at the next window's first slot
+        // if its leader is committed and otherwise keep accumulating. `LEADER_SCHEDULE_WINDOW` is
+        // prime so the last slot's leader changes from one window to the next (#472).
         reputation_score.final_of_schedule =
             ((sub_dag_index / 2) + 1).is_multiple_of(self.num_sub_dags_per_schedule as u64);
 

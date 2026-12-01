@@ -95,6 +95,12 @@ impl TestBinary {
     /// `adiri` binary (`make test-e2e-governance-safe`, see `tests/it/governance_safe_fork.rs`)
     /// pins the fork rather than inheriting the compiled-in constant, and so no other test on
     /// that binary can pick the fork up by accident.
+    ///
+    /// The leader-schedule-window pin (#472) also defaults to dormant `u32::MAX`, the 60-slot
+    /// reputation window: the mixed-binary lanes run a previous binary that predates the gate and
+    /// always uses 60 slots, and a committee whose nodes use different windows computes different
+    /// sub-DAG digests. `make test-e2e-forked` arms it with `0`, the 61-slot window a non-adiri
+    /// build uses from genesis.
     pub fn command(&self) -> std::process::Command {
         let mut command = match self {
             TestBinary::Prebuilt(path) => std::process::Command::new(path),
@@ -114,6 +120,7 @@ impl TestBinary {
             ("TN_LEADER_SEEDED_ORDERING_FORK_EPOCH", 0),
             ("TN_SUBSECOND_TIMESTAMP_FORK_EPOCH", 0),
             ("TN_GOVERNANCE_SAFE_FORK_EPOCH", u32::MAX),
+            ("TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH", u32::MAX),
         ]
         .into_iter()
         .for_each(|(var, default)| {

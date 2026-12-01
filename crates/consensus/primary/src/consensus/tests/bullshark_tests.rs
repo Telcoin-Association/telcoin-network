@@ -1916,3 +1916,115 @@ fn child_order_dag_wrapper_observes_dormant_gate() {
          tell which arm the wrapper took",
     );
 }
+
+/// The first `count` window-closing leader rounds of `epoch` under `window`: the even rounds whose
+/// leader slot, `(epoch << 32 | round) / 2`, is the last of a window, the condition
+/// `Bullshark::resolve_reputation_score` marks scores final on.
+fn window_closing_rounds(epoch: Epoch, window: u32, count: usize) -> Vec<Round> {
+    (2..)
+        .step_by(2)
+        .filter(|round: &Round| {
+            let nonce = (u64::from(epoch) << 32) | u64::from(*round);
+            (nonce / 2 + 1).is_multiple_of(u64::from(window))
+        })
+        .take(count)
+        .collect()
+}
+
+/// Run Bullshark with `window` over rounds `1..=rounds` of certificates from every validator except
+/// `absent`. Returns the leader round of the first commit that closed a window, if any, and the
+/// leader schedule as that run left it.
+fn run_with_absent_validators(
+    committee: &Committee,
+    window: u32,
+    absent: &[AuthorityIdentifier],
+    rounds: Round,
+) -> (Option<Round>, LeaderSchedule) {
+    let present: Vec<_> =
+        committee.authorities().iter().map(|a| a.id()).filter(|id| !absent.contains(id)).collect();
+    let genesis =
+        Certificate::genesis(committee).iter().map(|x| x.digest()).collect::<BTreeSet<_>>();
+    let (certificates, _) =
+        make_certificates_with_epoch(committee, 1..=rounds, committee.epoch(), &genesis, &present);
+    let schedule = LeaderSchedule::new(committee.clone(), LeaderSwapTable::default());
+    let mut bullshark = Bullshark::new(
+        committee.clone(),
+        window,
+        schedule.clone(),
+        DEFAULT_BAD_NODES_STAKE_THRESHOLD,
+    );
+    let mut state = ConsensusState::new(50);
+    let mut first_close = None;
+    for certificate in certificates {
+        let (_, committed) = bullshark
+            .process_certificate(&mut state, certificate)
+            .expect("a quorum of honest certificates processes cleanly");
+        for sub_dag in committed {
+            if sub_dag.reputation_scores().final_of_schedule {
+                first_close.get_or_insert(sub_dag.leader_round());
+            }
+        }
+    }
+    (first_close, schedule)
+}
+
+/// Regression test for #472: the scheduled leaders of an epoch's first window-closing slots are
+/// down from the start of the epoch.
+///
+/// With [`LEGACY_LEADER_SCHEDULE_WINDOW`] and a committee size that divides 60, every
+/// window-closing slot of the epoch has the same scheduled leader, so no window closes, the swap
+/// table is never built, and the down validator keeps its leader slots for the whole epoch. With
+/// the prime [`LEADER_SCHEDULE_WINDOW`] the closing slot moves to a different validator each
+/// window: `k` down validators block at most the first `k` closes, and the next close swaps all of
+/// them out. Epoch 1 covers the `epoch << 32` term of the slot index.
+#[tokio::test]
+async fn down_window_closing_leaders_are_swapped_out() {
+    // (committee size, down validators): the mainnet and adiri genesis sizes with one down, and a
+    // seven-validator committee with two down (its `f`)
+    for (size, down) in [(4, 1), (5, 1), (7, 2)] {
+        for epoch in [0, 1] {
+            let fixture = CommitteeFixture::builder(MemDatabase::default)
+                .committee_size(std::num::NonZeroUsize::new(size).expect("non-zero size"))
+                .epoch(epoch)
+                .build();
+            let committee = fixture.committee();
+            for window in [LEADER_SCHEDULE_WINDOW, LEGACY_LEADER_SCHEDULE_WINDOW] {
+                let legacy = window == LEGACY_LEADER_SCHEDULE_WINDOW;
+                if legacy && !(LEGACY_LEADER_SCHEDULE_WINDOW as usize).is_multiple_of(size) {
+                    // the legacy window only pins the closing slot when the size divides it
+                    continue;
+                }
+                // take down the leaders of the first `down` closing slots (no swap table yet);
+                // the slot after them has a live leader, so a window closes there at the latest
+                let closes = window_closing_rounds(epoch, window, down + 1);
+                let base = LeaderSchedule::new(committee.clone(), LeaderSwapTable::default());
+                let absent: Vec<_> = closes[..down].iter().map(|r| base.leader(*r).id()).collect();
+                let latest_close = closes[down];
+                // one more window after the latest close to observe the swap table
+                let rounds = latest_close + 2 * window;
+                let (first_close, schedule) =
+                    run_with_absent_validators(&committee, window, &absent, rounds);
+                let absent_slots = (latest_close + 2..rounds)
+                    .step_by(2)
+                    .filter(|r| absent.contains(&schedule.leader(*r).id()))
+                    .count();
+                let case = format!("size {size}, epoch {epoch}, window {window}, down {absent:?}");
+
+                if legacy {
+                    // the failure the fork removes, so this test can tell the two windows apart
+                    assert_eq!(first_close, None, "{case}: the legacy window never closes");
+                    assert!(absent_slots > 0, "{case}: the down validator keeps its slots");
+                } else {
+                    assert!(
+                        first_close.is_some_and(|round| round <= latest_close),
+                        "{case}: a window must close by round {latest_close}, got {first_close:?}",
+                    );
+                    assert_eq!(
+                        absent_slots, 0,
+                        "{case}: the swap table must replace every down validator",
+                    );
+                }
+            }
+        }
+    }
+}
