@@ -219,6 +219,12 @@ impl BatchValidator {
         }
     }
 
+    /// Create a validator for tests: worker 0, epoch 0 and the minimum protocol base fee.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_for_test(reth_env: RethEnv, tx_pool: Option<WorkerTxPool>) -> Self {
+        Self::new(reth_env, tx_pool, 0, tn_types::MIN_PROTOCOL_BASE_FEE, 0)
+    }
+
     /// Return the count of the signer recoveries that this validator performed.
     ///
     /// Clones share the count. Tests read it to prove the check order and the cache.
@@ -513,8 +519,7 @@ mod tests {
         let reth_env =
             RethEnv::new_for_temp_chain(chain.clone(), path, task_manager, None).unwrap();
         let tx_pool = reth_env.init_txn_pool(BaseFeeContainer::default()).unwrap();
-        let validator =
-            BatchValidator::new(reth_env, Some(tx_pool.clone()), 0, MIN_PROTOCOL_BASE_FEE, 0);
+        let validator = BatchValidator::new_for_test(reth_env, Some(tx_pool.clone()));
         let valid_batch = next_valid_sealed_batch(chain);
 
         // block validator
