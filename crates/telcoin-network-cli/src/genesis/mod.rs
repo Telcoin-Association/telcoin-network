@@ -621,13 +621,13 @@ mod tests {
         );
     }
 
-    /// The placeholder owner of the committed mainnet `ConsensusRegistry` and `WorkerConfigs`,
-    /// the `--consensus-registry-owner` that [`regenerate_mainnet_chain_configs`] passes (see
-    /// `etc/genesis.sh`).
+    /// The placeholder owner of the mainnet `ConsensusRegistry` and `WorkerConfigs`, the
+    /// `--consensus-registry-owner` that [`regenerate_mainnet_chain_configs`] passed until the
+    /// launch decision (see `etc/genesis.sh`).
     ///
-    /// The mainnet owner is a launch decision. The commit that installs the final mainnet data
-    /// passes it to the ceremony in place of this constant and keeps the constant, which
-    /// [`mainnet_final_data_is_complete`] refuses to find in either contract's storage.
+    /// The governance Safe ([`GOVERNANCE_SAFE_ADDRESS`]) owns both contracts now. The constant
+    /// stays so that [`mainnet_final_data_is_complete`] refuses to find it in either contract's
+    /// storage.
     const MAINNET_PLACEHOLDER_OWNER: Address = address!("3DCc9a6f3A71F0A6C8C659c65558321c374E917a");
 
     /// The placeholder dev-funded account of the mainnet genesis, the `--dev-funded-account` that
@@ -704,7 +704,8 @@ mod tests {
         b256!("0x13da86008ba1c6922daee3e07db95305ef49ebced9f5467a0b8613fcc6b343e6");
 
     /// How to regenerate the committed mainnet chain-config placeholders when
-    /// `mainnet_genesis_encodes_the_six_hour_epoch_target` fails.
+    /// `mainnet_genesis_encodes_the_six_hour_epoch_target` or
+    /// `mainnet_consensus_contracts_are_owned_by_the_governance_safe` fails.
     const MAINNET_REGENERATION_LEVER: &str =
         "regenerate chain-configs/mainnet with `cargo test -p telcoin-network-cli \
          regenerate_mainnet_chain_configs -- --ignored`";
@@ -746,6 +747,70 @@ mod tests {
             U256::from(MAINNET_EPOCH_ISSUANCE_TEL).checked_mul(U256::from(WEI_PER_TEL)),
             "mainnet genesis must encode {MAINNET_EPOCH_ISSUANCE_TEL} TEL for each epoch in the \
              registry StakeConfig.epochIssuance slot (issue #1512) - {MAINNET_REGENERATION_LEVER}"
+        );
+    }
+
+    /// The `ConsensusRegistry` storage slot that holds its owner, slot 13.
+    ///
+    /// The slot packs, from the low-order end, `stakeVersion` (uint8), `_paused` (bool), `_owner`
+    /// (address), `currentEpoch` (uint32), `epochPointer` (uint8) and `nextCommitteeSize`
+    /// (uint16), so the owner is the bytes [`CONSENSUS_REGISTRY_OWNER_BYTES`] of the big-endian
+    /// word.
+    const CONSENSUS_REGISTRY_OWNER_SLOT: B256 =
+        b256!("0x000000000000000000000000000000000000000000000000000000000000000d");
+
+    /// The bytes of the big-endian [`CONSENSUS_REGISTRY_OWNER_SLOT`] word that hold the
+    /// `ConsensusRegistry` owner: the 20 bytes above `stakeVersion` and `_paused`, below
+    /// `currentEpoch`, `epochPointer` and `nextCommitteeSize`.
+    const CONSENSUS_REGISTRY_OWNER_BYTES: std::ops::Range<usize> = 10..30;
+
+    /// The `WorkerConfigs` storage slot that holds its owner, slot 0.
+    ///
+    /// `WorkerConfigs` is `Ownable2Step`, whose `_owner` sits alone in this slot, in the low 20
+    /// bytes of the word. Slot 1 holds `_pendingOwner` and `numWorkers`.
+    const WORKER_CONFIGS_OWNER_SLOT: B256 =
+        b256!("0x0000000000000000000000000000000000000000000000000000000000000000");
+
+    /// The governance Safe owns the `ConsensusRegistry` and `WorkerConfigs` of the committed
+    /// mainnet genesis.
+    ///
+    /// The regeneration passes [`GOVERNANCE_SAFE_ADDRESS`] as `--consensus-registry-owner`, and
+    /// the ceremony gives both contracts that owner.
+    ///
+    /// The gate reads the two owner slots ([`CONSENSUS_REGISTRY_OWNER_SLOT`],
+    /// [`WORKER_CONFIGS_OWNER_SLOT`]) from the compiled-in genesis. It does not search the
+    /// contracts' storage for the Safe's bytes, as [`mainnet_final_data_is_complete`] does for
+    /// the placeholder owner: the validator Safes `0x…07a00005eedN` contain the governance Safe's
+    /// bytes, so many registry slots hold them and a search cannot tell the owner from the
+    /// validator Safes. If a tn-contracts storage layout change moves either owner, the gate
+    /// fails. Update the slot constants in that change.
+    #[test]
+    fn mainnet_consensus_contracts_are_owned_by_the_governance_safe() {
+        let genesis: Genesis = serde_yaml::from_str(MAINNET_GENESIS)
+            .expect("embedded mainnet genesis.yaml must deserialize");
+        let storage_word = |account: Address, slot: B256| {
+            genesis
+                .alloc
+                .get(&account)
+                .and_then(|account| account.storage.as_ref())
+                .and_then(|storage| storage.get(&slot))
+                .copied()
+        };
+        let registry_owner =
+            storage_word(CONSENSUS_REGISTRY_ADDRESS, CONSENSUS_REGISTRY_OWNER_SLOT)
+                .map(|word| Address::from_slice(&word[CONSENSUS_REGISTRY_OWNER_BYTES]));
+        let worker_configs_owner_word =
+            storage_word(WORKER_CONFIGS_ADDRESS, WORKER_CONFIGS_OWNER_SLOT);
+
+        // one comparison for both contracts, so a failure shows both owners
+        assert_eq!(
+            (registry_owner, worker_configs_owner_word),
+            (Some(GOVERNANCE_SAFE_ADDRESS), Some(GOVERNANCE_SAFE_ADDRESS.into_word())),
+            "mainnet genesis must make the governance Safe {GOVERNANCE_SAFE_ADDRESS} the owner of \
+             the ConsensusRegistry (first: bytes 10..30 of its storage slot 13) and of \
+             WorkerConfigs (second: its storage slot 0, the Safe left-padded), which \
+             regenerate_mainnet_chain_configs passes as `--consensus-registry-owner` - \
+             {MAINNET_REGENERATION_LEVER}"
         );
     }
 
@@ -1054,7 +1119,8 @@ mod tests {
     /// hold one file per genesis validator Safe, each staked under and signed over its Safe),
     /// then run the ceremony with flags mirroring the committed placeholder identity:
     /// - chain id 0x2db (731), unchanged from the committed genesis;
-    /// - owner [`MAINNET_PLACEHOLDER_OWNER`];
+    /// - owner [`GOVERNANCE_SAFE_ADDRESS`]: the governance Safe owns both the `ConsensusRegistry`
+    ///   and `WorkerConfigs`;
     /// - no `--dev-funded-account`, so the mainnet genesis has no dev-funded account;
     /// - basefee address [`MAINNET_PLACEHOLDER_BASEFEE_ADDRESS`], preserving the committed
     ///   parameters.yaml;
@@ -1101,7 +1167,7 @@ mod tests {
              Safe, staked under and signed over that Safe",
         );
 
-        let owner = MAINNET_PLACEHOLDER_OWNER.to_string();
+        let owner = GOVERNANCE_SAFE_ADDRESS.to_string();
         let basefee_address = MAINNET_PLACEHOLDER_BASEFEE_ADDRESS.to_string();
         let epoch_duration = MAINNET_EPOCH_DURATION_SECS.to_string();
         let epoch_issuance = MAINNET_EPOCH_ISSUANCE_TEL.to_string();
@@ -1523,11 +1589,14 @@ mod tests {
     /// the committed committee. They enter `committee_peers.yaml`, the peer map the genesis
     /// validators start with, so the gate refuses one that cannot be reached.
     ///
-    /// The owner and the basefee recipient are launch decisions, passed as arguments of
-    /// [`regenerate_mainnet_chain_configs`]. The gate compares them with the placeholder
-    /// constants that the regeneration passes today, so it cannot drift from what the
-    /// regeneration writes. Mainnet has no dev-funded account, and the regeneration passes no
-    /// `--dev-funded-account`. The gate refuses a balance on
+    /// The basefee recipient is a launch decision, passed as an argument of
+    /// [`regenerate_mainnet_chain_configs`]. The gate compares it with the placeholder constant
+    /// that the regeneration passes today, so it cannot drift from what the regeneration writes.
+    /// The governance Safe owns the `ConsensusRegistry` and `WorkerConfigs`, and the regeneration
+    /// passes it as `--consensus-registry-owner`. The gate refuses
+    /// [`MAINNET_PLACEHOLDER_OWNER`], the owner the regeneration passed before that decision, in
+    /// either contract's storage. Mainnet has no dev-funded account, and the regeneration passes
+    /// no `--dev-funded-account`. The gate refuses a balance on
     /// [`MAINNET_PLACEHOLDER_DEV_FUNDED_ACCOUNT`], the account the regeneration passed before
     /// that decision. The funding of the Issuance contract is decided: the regeneration
     /// passes [`MAINNET_ISSUANCE_FUNDING_TEL`], and

@@ -97,13 +97,14 @@ Steps 2 and 4 are done; the remaining steps land in one commit:
    The check happens outside the repository, and no commit records it.
 2. Done: `mainnet/validators/validator-NN.yaml` is the collected file of the operator assigned Safe NN, under the same file names.
    The regeneration refuses a directory that does not hold exactly the ten files.
-3. Set the launch values in the ceremony arguments of `regenerate_mainnet_chain_configs`: the owner of the ConsensusRegistry and WorkerConfigs (`--consensus-registry-owner`) and the basefee recipient (`--basefee-address`).
-   Today these arguments pass the constants `MAINNET_PLACEHOLDER_OWNER` and `MAINNET_PLACEHOLDER_BASEFEE_ADDRESS`.
-   Replace the arguments and keep the constants, which the final-data gate refuses to find in the genesis.
+3. Set the launch value in the ceremony arguments of `regenerate_mainnet_chain_configs`: the basefee recipient (`--basefee-address`).
+   Today this argument passes the constant `MAINNET_PLACEHOLDER_BASEFEE_ADDRESS`.
+   Replace the argument and keep the constant, which the final-data gate refuses to find in `parameters.yaml`.
+   The owner of the ConsensusRegistry and WorkerConfigs is decided: the governance Safe `0x00000000000000000000000000000000000007a0` (`GOVERNANCE_SAFE_ADDRESS`), which the regeneration passes as `--consensus-registry-owner`.
    The dev-funded account is decided: mainnet has none, and the regeneration passes no `--dev-funded-account`.
    Check the remaining arguments at the same time: the stake and minimum withdrawal stay on the CLI defaults, and the epoch duration, the epoch issuance, the Issuance contract's balance (`--issuance-balance`) and worker 0's fee config (`--worker-fee-config`) come from constants in the same file.
    These four are decided: 6-hour epochs, 136,986 TEL for each epoch, 10,000,000 TEL on the Issuance contract, and one worker with the EIP-1559 fee strategy and a gas target of 1,000,000 gas.
-   After genesis the owner of the ConsensusRegistry adds the rest of the first twelve months' issuance to the Issuance contract through `allocateIssuance()`.
+   After genesis the governance Safe, as the owner of the ConsensusRegistry, adds the rest of the first twelve months' issuance to the Issuance contract through `allocateIssuance()`.
    The header and batch delays are literals in the same argument list (`--max-header-delay-ms 1000`, `--min-header-delay-ms 350`, `--max-batch-delay-ms 250`), and the regeneration writes them to `parameters.yaml`.
    Check `mainnet/accounts.yaml` as well: the regeneration passes it as `--accounts`, and the genesis funds each account it lists with the balance it lists.
 4. Done: `mainnet/bootstrap_servers.yaml` lists the real bootstrap servers, the nodes that answer a new node's first contact, which need not be validators.
@@ -119,5 +120,5 @@ Steps 2 and 4 are done; the remaining steps land in one commit:
 9. Commit the regenerated `genesis.yaml`, `committee.yaml`, `parameters.yaml` and `committee_peers.yaml`, the ceremony arguments, the pinned constants and the gate together.
 
 Some of these steps cannot be done yet.
-The owner and basefee recipient of step 3 are launch decisions that have not been made yet, so the committed files keep their placeholders.
+The basefee recipient of step 3 is a launch decision that has not been made yet, so the committed `parameters.yaml` keeps its placeholder.
 Step 5 waits for a ceremony option that fixes the genesis timestamp: today the ceremony stamps the wall clock, so it is run with the fixed launch timestamp once that option is available.
