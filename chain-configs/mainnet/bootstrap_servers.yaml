@@ -1,6 +1,6 @@
 # Bootstrap servers for mainnet (chain id 731), built into the binary.
 #
-# These are the twelve observer nodes that serve as mainnet's bootstrap servers. They are not
+# These are the ten observer nodes that serve as mainnet's bootstrap servers. They are not
 # validators and hold no committee seat.
 #
 # A node started with `--chain mainnet` dials these to join the network. They serve only that
@@ -57,24 +57,6 @@ zYVYMrexfHxSpCr44pdpiiSrGVjnieLRVSJv9BjUigFWbfDvS4xmwZ5hDntU8XTSr9ko9nkxPSzFxo5B
   workers:
     - network_address: /ip4/34.7.151.9/udp/49594/quic-v1/p2p/12D3KooWNQFJMZSg6gAN1tXdZ3gZXTDsrHwNeT2DB4iYPQaucPft
       network_key: 4XTTMDivxChuki3J23Yz3g5aPg3sYKxvpmfdSuH8JReCSaASz
-      rpc: ~
-21w1WAPr6oMU6xEWxLbvqjyJyfKVLVnhtqrVBozEWmfnTFMqAiUFaxcXXmjozJ3H6Qahqbr7iYfwon82tPQDU856fygtvzKajnSa5GoYGZ9deL5AF2vCtrPJjgPqEpXejxEb:
-  primary:
-    network_address: /ip4/172.202.91.52/udp/49590/quic-v1/p2p/12D3KooWFrh3LXgqyc5HguhaH5tksrFKzsCD8gJByzNbwZ6LcY51
-    network_key: 4XTTM7BNhBg9vayCwia9zQ7nb2StzUYBfFtuRiCnMynhsaJr7
-    rpc: ~
-  workers:
-    - network_address: /ip4/172.202.91.52/udp/49594/quic-v1/p2p/12D3KooWFZWE2zXAM5bLugQU798xjr6Xr9gmyTqNWfVdnW2nDLmZ
-      network_key: 4XTTM6tBst8zExSizwLrtEB2ntSkCKpgE6gScEsuPpjeKB7Yf
-      rpc: ~
-23gnfLcrK1hg5iaP2rJHebjsEnPV4L9iqDoMdWM94HQn2aKHC4fL3wQe56XaxdtMtEteKW2mEsF2Jv8CNfq83w1Ab1eRkqvBAcqYW3wS9XjtkiXHonGm9MrSxA5yySsULgtV:
-  primary:
-    network_address: /ip4/20.9.67.253/udp/49590/quic-v1/p2p/12D3KooWJ7Ph1bGnYo7Ybs3P7jGwHGxEUMXkZvaeoMRJMZd5Shq8
-    network_key: 4XTTM9S5LrjjsAAFCdXVoEmAmRsbtx2XCh9BtXZq4PoEcQUcE
-    rpc: ~
-  workers:
-    - network_address: /ip4/20.9.67.253/udp/49594/quic-v1/p2p/12D3KooWQXGLma7PbWmS1xBPDNP5g7DxjzyM3ErYmKqekzLRZPnP
-      network_key: 4XTTMFqwzciaUCsu63cdoLQGuphsdDfxoATTnVYFQoDwxXAZV
       rpc: ~
 24BEc37BTTSEAY7QCxYWuT9hp9Aei3V4P2z6UoL5UMsJLxbRWx7H4cG6tDeDfY64TQQbcHbr1i5cUNAin9qZeWRhjAzM7SZf1NZFoCaFdu7X72wU5gas6niw5nLF6Sx1nfXb:
   primary:

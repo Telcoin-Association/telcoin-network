@@ -51,6 +51,26 @@ urp6iuwEGfdvic1WNRzmzd6fGQ5xZADxwSggwPXwGijmSRJk9pRxELkiuv2ZQmadQkXid5uJqXpRBipY
       network_address: /ip4/44.215.187.2/udp/49594/quic-v1/p2p/12D3KooWKB3ff6BEewa28rsusEDBQbmJ6CX3ebGSx4BQZWZrbZoo
       network_key: 4XTTMAVjKWEeKGJhgAXLKzG71ZCQxZsWVmosggGbAbkBPZLau
       rpc: ~
+21w1WAPr6oMU6xEWxLbvqjyJyfKVLVnhtqrVBozEWmfnTFMqAiUFaxcXXmjozJ3H6Qahqbr7iYfwon82tPQDU856fygtvzKajnSa5GoYGZ9deL5AF2vCtrPJjgPqEpXejxEb:
+  primary:
+    network_address: /ip4/172.202.91.52/udp/49590/quic-v1/p2p/12D3KooWFrh3LXgqyc5HguhaH5tksrFKzsCD8gJByzNbwZ6LcY51
+    network_key: 4XTTM7BNhBg9vayCwia9zQ7nb2StzUYBfFtuRiCnMynhsaJr7
+    rpc: ~
+  workers:
+    0:
+      network_address: /ip4/172.202.91.52/udp/49594/quic-v1/p2p/12D3KooWFZWE2zXAM5bLugQU798xjr6Xr9gmyTqNWfVdnW2nDLmZ
+      network_key: 4XTTM6tBst8zExSizwLrtEB2ntSkCKpgE6gScEsuPpjeKB7Yf
+      rpc: ~
+23gnfLcrK1hg5iaP2rJHebjsEnPV4L9iqDoMdWM94HQn2aKHC4fL3wQe56XaxdtMtEteKW2mEsF2Jv8CNfq83w1Ab1eRkqvBAcqYW3wS9XjtkiXHonGm9MrSxA5yySsULgtV:
+  primary:
+    network_address: /ip4/20.9.67.253/udp/49590/quic-v1/p2p/12D3KooWJ7Ph1bGnYo7Ybs3P7jGwHGxEUMXkZvaeoMRJMZd5Shq8
+    network_key: 4XTTM9S5LrjjsAAFCdXVoEmAmRsbtx2XCh9BtXZq4PoEcQUcE
+    rpc: ~
+  workers:
+    0:
+      network_address: /ip4/20.9.67.253/udp/49594/quic-v1/p2p/12D3KooWQXGLma7PbWmS1xBPDNP5g7DxjzyM3ErYmKqekzLRZPnP
+      network_key: 4XTTMFqwzciaUCsu63cdoLQGuphsdDfxoATTnVYFQoDwxXAZV
+      rpc: ~
 24f1pEWUiBNo6HoZhUKaSw2XAHc7gZwjAgqR7upfCchJEe3uTvhDWWCZXkeeN4MZgutDtEzeEZVdZaPLb1YocnK9pasL7xXxBPayS3xfV125GNCB8M1rtKpn7oaom2pvm4zz:
   primary:
     network_address: /ip4/54.225.214.212/udp/49590/quic-v1/p2p/12D3KooWBGboiq7keyAe6L7qb8FTfA4ijYCsu6e9CXJJg9NtXbyL
