@@ -13,12 +13,13 @@ use crate::{
 };
 use reth_evm::{block::BlockExecutor as _, ConfigureEvm as _};
 use reth_primitives_traits::proofs::calculate_withdrawals_root;
-use reth_provider::{HashedPostStateProvider as _, StateRootProvider as _};
+use reth_provider::{HashedPostStateProvider as _, ProviderError, StateRootProvider as _};
 use reth_revm::db::states::bundle_state::BundleRetention;
 use std::{collections::BTreeMap, sync::Arc};
 use tn_types::{
     gas_accumulator::GasAccumulator, Address, BlockHashOrNumber, ExecHeader, Withdrawals, B256,
 };
+use tracing::info_span;
 
 impl RethEnv {
     /// Re-execute the sealed epoch-closing block `closing` over its parent's state and return the
@@ -34,8 +35,10 @@ impl RethEnv {
     /// committed. The canonical chain, the execution cache, the node's metrics and the live
     /// `GasAccumulator` are not touched: the execution context gets a detached accumulator, and
     /// it runs as a replay, which publishes no epoch-close gas gauges and no registry event logs.
-    /// The executor's other log lines still fire: the `adiri` fork lines and the `error!` line of a
-    /// failed system call.
+    /// The executor's other log lines still fire (the `adiri` fork lines, the `error!` line of a
+    /// failed system call, reth's warning about a state root far from the tip), inside an
+    /// `epoch-close-replay` span that names the block, which tells them apart from the node's own
+    /// execution.
     ///
     /// # Inputs
     ///
@@ -51,14 +54,37 @@ impl RethEnv {
     ///
     /// # Errors
     ///
-    /// Fails closed. It errors when the block or its parent header is missing; when the block is
-    /// not epoch-closing (its `extra_data` is not 32 bytes); when the withdrawals are missing, do
-    /// not match the header's `withdrawals_root`, are not in strictly ascending address order, or
-    /// carry an `amount` above `u32::MAX`; when the parent is below this datadir's restored-state
-    /// floor; when the provider fails to read the `WorkerConfigs` rows at the closing block; when
-    /// the close records base fees but that read reverted or has no row for a worker it updates;
-    /// when any part of the execution fails; and when the replayed post-state root differs from
-    /// the header's `state_root`.
+    /// Fails closed: traces come back only when the replayed post-state root matches the
+    /// header's. The variant says whether the failure is this node's or the block's.
+    ///
+    /// [`TnRethError::Provider`] means this node could not read what the replay needs: a
+    /// provider or database fault reading the block, its parent, the parent's state, the
+    /// `WorkerConfigs` rows at the closing block, or the historical state root. It says nothing
+    /// about the block, and a later call, or the same call on another node, may succeed. Two
+    /// cases need more than a retry: [`database_failed`](crate::error::database_failed) reports a
+    /// database that has failed for good until the node restarts, and a parent below a restored
+    /// datadir's state floor is refused with a
+    /// [`RestoredStateFloorError`](crate::error::RestoredStateFloorError) (reachable through
+    /// `ProviderError::downcast_other_ref`), which no call on this datadir gets past.
+    ///
+    /// Every other variant is a refusal that repeats on each call for the same hash with this
+    /// build:
+    ///
+    /// - [`TnRethError::EpochCloseBlockNotFound`] and [`TnRethError::EpochCloseParentNotFound`]:
+    ///   this node has no block with that hash, or no header for its parent, until it imports one.
+    /// - [`TnRethError::NotEpochClosingBlock`]: the block's `extra_data` is not 32 bytes.
+    /// - [`TnRethError::InvalidEpochCloseWithdrawals`]: the withdrawals are missing, do not match
+    ///   the header's `withdrawals_root`, are not in strictly ascending address order, or carry an
+    ///   `amount` above `u32::MAX`.
+    /// - [`TnRethError::BlockExecution`]: the block failed to re-execute, for example a system call
+    ///   reverted or halted, or the close records base fees but the `WorkerConfigs` read at the
+    ///   closing block reverted or has no row for a worker the close updates.
+    /// - [`TnRethError::EpochCloseStateRootMismatch`]: the replayed post-state root differs from
+    ///   the header's `state_root`.
+    ///
+    /// One exception: a database fault met while the block executes also surfaces as
+    /// [`TnRethError::BlockExecution`], because the executor does not keep it apart from a failed
+    /// call. On a node whose database is failing, that variant can be node-local too.
     ///
     /// # Trace scope
     ///
@@ -81,11 +107,19 @@ impl RethEnv {
     ///
     /// # Cost
     ///
-    /// It re-executes the whole block, then computes a historical state root that loads every
-    /// changeset from the parent to the tip, so the cost grows with the block's distance from the
-    /// tip. One read transaction on the parent's state stays open from execution through the
-    /// root. It blocks the calling thread: async callers should run it under `spawn_blocking`.
+    /// It re-executes the whole block, then computes the post-state root over the parent's
+    /// historical state. That computation loads every account and storage revert from the parent
+    /// up to the tip into memory, so its time and memory grow with the block's distance from the
+    /// tip; reth logs a warning about it past 32 blocks. One read transaction on the parent's
+    /// state stays open from before execution through the root. It blocks the calling thread, so
+    /// async callers should run it on a blocking task (`tokio::task::spawn_blocking`). The
+    /// traces for a given hash never change under the same build, so callers should cache them
+    /// rather than replay a block again.
     pub fn replay_epoch_close(&self, closing: B256) -> TnRethResult<Vec<SystemCallTrace>> {
+        // the executor's log lines read like canonical execution; the span marks them as a replay's
+        let span = info_span!(target: "telcoin", "epoch-close-replay", block = %closing);
+        let _guard = span.enter();
+
         let block = self
             .sealed_block_with_senders(BlockHashOrNumber::Hash(closing))?
             .ok_or(TnRethError::EpochCloseBlockNotFound(closing))?;
@@ -108,17 +142,21 @@ impl RethEnv {
             TnRethError::EpochCloseParentNotFound { block: closing, parent: header.parent_hash },
         )?;
 
+        // opened before the fee read, so a parent below the restored-state floor is always
+        // refused here with the typed `RestoredStateFloorError`, even when the closing block is
+        // below the floor too
+        let mut db = self.read_only_state_db(&parent)?;
+
         // a chain-global read failure is kept for the executor: a pre-fork adiri close never
         // records base fees, so it errors only if the replay reaches that step
         let next_epoch_fee_words = match self.get_worker_fee_configs_at_block(closing) {
             Ok((_, entries)) => Ok(entries.into_iter().map(|entry| entry.data).collect()),
             Err(StateReadError::ChainGlobal(reason)) => Err(reason),
             Err(e @ StateReadError::Provider(_)) => {
-                return Err(TnRethError::EVMCustom(format!("epoch close replay: {e}")))
+                return Err(TnRethError::Provider(ProviderError::other(e)))
             }
         };
 
-        let mut db = self.read_only_state_db(&parent)?;
         let traces = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let evm_config = self.evm_config();
         let mut ctx = evm_config.context_for_block(block.sealed_block())?;

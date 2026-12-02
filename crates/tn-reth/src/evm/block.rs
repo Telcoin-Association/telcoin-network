@@ -186,13 +186,15 @@ pub struct TNBlockExecutionCtx {
     /// Difficulty- this contains the worker id and batch index:
     /// `U256::from(payload.batch_index << 16 | payload.worker_id as usize)`
     pub difficulty: U256,
-    /// Live shared accumulator for the current epoch: per-worker gas totals, current base fees,
+    /// Shared accumulator for the current epoch: per-worker gas totals, current base fees,
     /// worker count, and the leader counts used to allocate block rewards.
     ///
     /// Cloned from the EVM config by both context builders, so it is the same object every other
     /// component holds rather than a header-derived snapshot (see the `evm/config.rs` module docs
     /// for the replay caveat that follows from that). Execution reads only the rewards counter
     /// today — the gas and fee data is carried so the epoch-closing block executor can reach it.
+    /// `RethEnv::replay_epoch_close` replaces it with a detached `GasAccumulator::default()` and
+    /// sets [`Self::epoch_close_replay`], so a replayed close takes no value from it.
     pub gas_accumulator: GasAccumulator,
     /// Whether this context re-executes a sealed block (`context_for_block`), as the RPC's
     /// traces and `debug_executionWitness` do, rather than executing the block being produced

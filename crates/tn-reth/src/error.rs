@@ -179,7 +179,8 @@ pub enum TnRethError {
     /// An epoch-closing block stores the 32-byte committee-shuffle seed in `extra_data`; every
     /// other block leaves it empty.
     #[error(
-        "block {block} is not epoch-closing: extra_data is {extra_data_len} bytes, expected 32"
+        "epoch close replay: block {block} is not epoch-closing: extra_data is {extra_data_len} \
+         bytes, expected 32"
     )]
     NotEpochClosingBlock {
         /// The block that was given.
