@@ -17,7 +17,7 @@ pub enum ParseBlsPubkeyError {
     TooLong {
         /// The trimmed input length in bytes.
         len: usize,
-        /// [`MAX_INPUT_LEN`].
+        /// [`MAX_BLS_PUBKEY_INPUT_LEN`].
         max: usize,
     },
     /// The input had a `0x` prefix but the remainder was not hex.
@@ -48,7 +48,7 @@ pub enum ParseBlsPubkeyError {
 ///
 /// base58 decoding is quadratic in the input length, so anything longer is rejected before
 /// decoding. The longest base58 key (192 bytes) is 263 characters, well under this.
-pub const MAX_INPUT_LEN: usize = 2 + 2 * BlsPublicKey::UNCOMPRESSED_BYTES;
+pub const MAX_BLS_PUBKEY_INPUT_LEN: usize = 2 + 2 * BlsPublicKey::UNCOMPRESSED_BYTES;
 
 /// Parse a [`BlsPublicKey`] from either of its textual encodings.
 ///
@@ -60,8 +60,8 @@ pub const MAX_INPUT_LEN: usize = 2 + 2 * BlsPublicKey::UNCOMPRESSED_BYTES;
 /// 192-byte uncompressed G2 encodings are accepted; the returned key's
 /// `as_ref()` is always the 96 compressed bytes that form the kad record key.
 ///
-/// Surrounding whitespace is trimmed. Input longer than [`MAX_INPUT_LEN`] is rejected before
-/// decoding. Length is screened with
+/// Surrounding whitespace is trimmed. Input longer than [`MAX_BLS_PUBKEY_INPUT_LEN`] is rejected
+/// before decoding. Length is screened with
 /// [`BlsPublicKey::is_plausible_encoding`] before the curve check so a length
 /// mistake reports as a length error rather than an opaque `BLST_ERROR`.
 pub fn parse_bls_pubkey(input: &str) -> Result<BlsPublicKey, ParseBlsPubkeyError> {
@@ -69,8 +69,11 @@ pub fn parse_bls_pubkey(input: &str) -> Result<BlsPublicKey, ParseBlsPubkeyError
     if input.is_empty() {
         return Err(ParseBlsPubkeyError::Empty);
     }
-    if input.len() > MAX_INPUT_LEN {
-        return Err(ParseBlsPubkeyError::TooLong { len: input.len(), max: MAX_INPUT_LEN });
+    if input.len() > MAX_BLS_PUBKEY_INPUT_LEN {
+        return Err(ParseBlsPubkeyError::TooLong {
+            len: input.len(),
+            max: MAX_BLS_PUBKEY_INPUT_LEN,
+        });
     }
 
     let bytes = match input.strip_prefix("0x").or_else(|| input.strip_prefix("0X")) {
@@ -176,17 +179,17 @@ mod tests {
         // the longest valid inputs still parse
         let key = key();
         let uncompressed_hex = format!("0x{}", hex::encode((*key).serialize()));
-        assert_eq!(uncompressed_hex.len(), MAX_INPUT_LEN);
+        assert_eq!(uncompressed_hex.len(), MAX_BLS_PUBKEY_INPUT_LEN);
         assert_eq!(parse_bls_pubkey(&uncompressed_hex).expect("max-length hex"), key);
         let uncompressed_b58 = bs58::encode((*key).serialize()).into_string();
-        assert!(uncompressed_b58.len() <= MAX_INPUT_LEN);
+        assert!(uncompressed_b58.len() <= MAX_BLS_PUBKEY_INPUT_LEN);
         assert_eq!(parse_bls_pubkey(&uncompressed_b58).expect("max-length base58"), key);
 
         // one past the cap, and a request-path-sized input, are refused without decoding
-        for len in [MAX_INPUT_LEN + 1, 300_000] {
+        for len in [MAX_BLS_PUBKEY_INPUT_LEN + 1, 300_000] {
             assert_eq!(
                 parse_bls_pubkey(&"2".repeat(len)),
-                Err(ParseBlsPubkeyError::TooLong { len, max: MAX_INPUT_LEN })
+                Err(ParseBlsPubkeyError::TooLong { len, max: MAX_BLS_PUBKEY_INPUT_LEN })
             );
         }
     }
