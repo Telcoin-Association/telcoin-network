@@ -1732,6 +1732,19 @@ image_binary() {
     docker rm "$ctr" >/dev/null 2>&1 || true
 }
 
+# U-12 (#1734): the node binary at $1 must not read the test-only TN_*_FORK_EPOCH fork-epoch
+# overrides. Only tn-types' test-utils feature compiles them in, and a `-p telcoin-network`
+# build leaves it off; one of their names in the binary means test-utils reached it, for
+# example through a workspace-root build, which "Build Features" does not show. Other
+# components are not checked.
+check_no_fork_overrides() {
+    local bin=$1 found
+    if [ "$C_NAME" != node ]; then return 0; fi
+    found=$(LC_ALL=C grep -aoE 'TN_[A-Z_]+_FORK_EPOCH' "$bin" | LC_ALL=C sort -u | tr '\n' ' ') || true
+    [ -z "$found" ] ||
+        die 1 "$bin reads the test-only fork-epoch overrides ${found% }: tn-types' test-utils feature reached the release build"
+}
+
 # verify step (i): the image's long version names this release's version, commit and channel
 # (crates/telcoin-network-cli/src/version.rs). "Build Features" lists the cli crate's cargo
 # features: a mainnet release lists none; an Adiri release lists adiri, and may list faucet,
@@ -1831,6 +1844,7 @@ check_release_files() {
         check_tarball "$dir/$C_TARBALL" "$dir/x"
         docker pull --platform linux/amd64 "$C_IMAGE@$C_D" >&2 || die 3 "docker pull $C_IMAGE@$C_D failed"
         image_binary "$C_IMAGE@$C_D" "$dir/image-$C_BIN" "$advice"
+        check_no_fork_overrides "$dir/image-$C_BIN"
         image_bin_hex=$(sha256_hex "$dir/image-$C_BIN")
         tar_bin_hex=$(sha256_hex "$dir/x/$C_TARDIR/$C_TAR_BIN")
         [ "$image_bin_hex" = "$tar_bin_hex" ] ||
@@ -2751,6 +2765,7 @@ cmd_build() {
         build_image
         mkdir -p "$stage/$C_TARDIR"
         image_binary "$C_IMAGE:$TAG" "$stage/$C_TARDIR/$C_TAR_BIN"
+        check_no_fork_overrides "$stage/$C_TARDIR/$C_TAR_BIN"
         check_version_output "$C_IMAGE:$TAG"
         pack_tarball "$rd" "$stage"
     done
