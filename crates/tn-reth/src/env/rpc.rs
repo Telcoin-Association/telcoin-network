@@ -34,9 +34,14 @@ use std::sync::Arc;
 
 use jsonrpsee::Methods;
 use reth_provider::providers::BlockchainProvider;
-use reth_rpc::eth::{EthApi, EthApiBuilder};
+use reth_rpc::{
+    eth::{EthApi, EthApiBuilder},
+    RPCApi,
+};
+use reth_rpc_api::RpcApiServer as _;
 use reth_rpc_builder::{
-    config::RethRpcServerConfig as _, RethRpcModule, RpcModuleBuilder, RpcServerHandle,
+    config::RethRpcServerConfig as _, RethRpcModule, RpcModuleBuilder, RpcModuleSelection,
+    RpcServerHandle,
 };
 use reth_rpc_eth_api::RpcNodeCore;
 use reth_rpc_eth_types::{EthConfig, EthStateCache};
@@ -464,6 +469,21 @@ impl RethEnv {
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, simulation.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, bundle.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Debug, debug.into_rpc())?;
+        // Reth builds each namespace's handler once per registry, so the `rpc_modules` handler
+        // built for the first transport listed that transport's selection on all of them (#1588).
+        // Each transport that selects `rpc` gets one built from its own selection.
+        let http_rpc_modules = server.module_config().http().and_then(rpc_modules_for);
+        let ws_rpc_modules = server.module_config().ws().and_then(rpc_modules_for);
+        let ipc_rpc_modules = server.module_config().ipc().and_then(rpc_modules_for);
+        if let Some(methods) = http_rpc_modules {
+            server.add_or_replace_http(methods)?;
+        }
+        if let Some(methods) = ws_rpc_modules {
+            server.add_or_replace_ws(methods)?;
+        }
+        if let Some(methods) = ipc_rpc_modules {
+            server.add_or_replace_ipc(methods)?;
+        }
 
         Ok(server)
     }
@@ -495,6 +515,21 @@ impl RethEnv {
         );
         Ok(handle)
     }
+}
+
+/// The `rpc_modules` handler for a transport whose selection includes `rpc`: it lists that
+/// selection, each namespace at version "1.0", as reth's own handler does.
+fn rpc_modules_for(selection: &RpcModuleSelection) -> Option<Methods> {
+    selection.contains(&RethRpcModule::Rpc).then(|| {
+        RPCApi::new(
+            selection
+                .iter_selection()
+                .map(|module| (module.to_string(), "1.0".to_string()))
+                .collect(),
+        )
+        .into_rpc()
+        .into()
+    })
 }
 
 #[cfg(test)]

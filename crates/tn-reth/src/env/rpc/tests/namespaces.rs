@@ -170,6 +170,28 @@ async fn tn_selection_is_per_transport() -> eyre::Result<()> {
     Ok(())
 }
 
+/// `rpc_modules` answers on each transport with that transport's own selection. Reth builds the
+/// handler once, from the first transport's selection, and served it everywhere (#1588).
+#[tokio::test]
+async fn rpc_modules_lists_each_transports_selection() -> eyre::Result<()> {
+    let tmp_dir = TempDir::new()?;
+    let task_manager = TaskManager::default();
+    // IPC is left on: it serves the default set
+    let served = server_from_cli(
+        &["--http", "--http.api", "eth,rpc", "--ws", "--ws.api", "eth,net,rpc,tn"],
+        &task_manager,
+        &tmp_dir,
+    )?;
+    let http = served.server.http_methods(|_| true).expect("http is enabled");
+    let ws = served.server.ws_methods(|_| true).expect("ws is enabled");
+    let ipc = served.server.ipc_methods(|_| true).expect("ipc is enabled");
+
+    assert_eq!(rpc_module_names(&http).await?, name_set(&["eth", "rpc"]));
+    assert_eq!(rpc_module_names(&ws).await?, name_set(&["eth", "net", "rpc", "tn"]));
+    assert_eq!(rpc_module_names(&ipc).await?, name_set(&["eth", "net", "rpc", "tn", "web3"]));
+    Ok(())
+}
+
 /// Every namespace an operator can select answers on a chain with one transfer in block 1.
 ///
 /// Block 1 is mined because reth's `debug_traceBlock*` needs the parent's state and fails on
