@@ -67,6 +67,7 @@ mod layout;
 mod output_overlay;
 #[cfg(test)]
 mod persist_bench;
+mod replay;
 mod rpc;
 pub(crate) mod tx_bodies;
 #[cfg(test)]

@@ -37,7 +37,7 @@ use alloy::{
 };
 use tn_types::{
     gas_accumulator::{WorkerConfigEntry, WorkerFeeConfig},
-    Address, Epoch,
+    Address, Bytes, Epoch,
 };
 use tracing::info;
 
@@ -437,6 +437,27 @@ pub struct EpochState {
     /// This time plus the `EpochInfo::epochDuration` creates the timestamp for the next epoch
     /// boundary.
     pub epoch_start: u64,
+}
+
+/// One successful system call an epoch-closing block made, as `RethEnv::replay_epoch_close`
+/// re-executed it, in execution order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemCallTrace {
+    /// Stable call name, the same value as the epoch-close gas gauge's `call` label:
+    /// `apply_incentives`, `apply_slashes`, `conclude_epoch`, `record_base_fees`, or
+    /// `registry_migration` (the `adiri` registry fork block only).
+    pub label: &'static str,
+    /// Contract the call targeted ([`CONSENSUS_REGISTRY_ADDRESS`] or the `WorkerConfigs`
+    /// address).
+    pub target: Address,
+    /// ABI-encoded calldata, byte-identical to what the producing node sent.
+    pub calldata: Bytes,
+    /// Logs the call emitted. A system call builds no receipt, so these logs are in no receipt,
+    /// in neither the header's `logs_bloom` nor `eth_getLogs`.
+    pub logs: Vec<Log>,
+    /// Gas used after refunds, as revm reports it. This is not the epoch-close gas gauge's
+    /// value, which adds the refund back (`crate::metrics::gas_spent`).
+    pub gas_used: u64,
 }
 
 /// Decode a `getAllWorkerConfigs()` return payload into the on-chain worker count and one
