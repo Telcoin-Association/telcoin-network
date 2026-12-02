@@ -296,6 +296,11 @@ After such an answer the gateway sends its FIN and then reads and discards what 
 Between requests, a kept-alive connection has `--header-read-timeout` (10 s by default) for its next request head, as a new connection has for its first, so one left idle that long after its last answer is closed without a response; `--max-connection-duration` closes an idle one at once (see above).
 What a front that pools its connections to the gateway has to set for these closes is in [Behind a reverse proxy](#behind-a-reverse-proxy).
 
+The gateway is itself a pooling client of the worker and of the `--redirect-queries` URL.
+It sets only connect and read timeouts on those clients, so their pools keep reqwest's defaults: an idle connection is kept for up to 90 s, with TCP keepalive probes after 15 s idle and every 15 s after that.
+A firewall, NAT or conntrack table on the gateway-to-worker path that forgets an idle connection sooner, despite the probes, leaves the gateway sending its next request on a connection the worker no longer knows, and that request can wait out `--upstream-request-timeout` (35 s by default) before it fails; passive health does not count that failure (see [Passive health on the RPC path](#passive-health-on-the-rpc-path)).
+Keep idle timeouts on that path above 90 s.
+
 Every request forwarded to a worker carries the `X-TN-Gateway` hop marker (calls
 sent to the `--redirect-queries` URL carry `X-TN-Gateway-Redirect` instead, see
 [Query redirect](#query-redirect)), and an inbound
