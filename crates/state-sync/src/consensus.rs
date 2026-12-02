@@ -235,6 +235,9 @@ impl Drop for PartialPackFlight {
 /// case on every attempt, so a retry could only succeed after the epoch's pack arrives, and that
 /// arrival raises the stream target on its own. `attempt` counts the consecutive failed attempts
 /// at this height and only rate-limits the retry warning.
+///
+/// Returns [`ConsensusHeaderResult::Done`] for `number` 0: epoch 0 starts at output 1, so no node
+/// holds an output 0, and a walk that reaches it has already fetched the first output.
 async fn get_consensus_output<DB: TNDatabase>(
     number: u64,
     hash: ConsensusHeaderDigest,
@@ -244,6 +247,10 @@ async fn get_consensus_output<DB: TNDatabase>(
     consensus_chain: &ConsensusChain,
     attempt: u64,
 ) -> ConsensusHeaderResult {
+    // Output 1's parent is no output: asking peers for 0 is denied by every one, forever.
+    if number == 0 {
+        return ConsensusHeaderResult::Done;
+    }
     // Already in a pack file (chain/staging) -> done.
     if consensus_chain.consensus_header_by_number(number).await.ok().flatten().is_some() {
         return ConsensusHeaderResult::Done;
@@ -1091,6 +1098,38 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Err(TryRecvError::Empty)),
             "the walk must not issue a network command"
+        );
+    }
+
+    /// A walk that reaches consensus number 0 ends there without asking a peer. Epoch 0 starts at
+    /// output 1, so every peer denies output 0, and before #1909 the walk retried it for as long
+    /// as the process ran.
+    #[tokio::test]
+    async fn backward_walk_ends_below_the_first_output() {
+        let dir = TempDir::new().expect("temp dir");
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let chain = test_chain(&dir, &fixture).await;
+        // never answered: a network call would hang the walk
+        let (network, mut rx) = test_network();
+        let db = MemDatabase::default();
+        let consensus_bus = ConsensusBusApp::new();
+
+        // where a walk down to 0 stands once it has fetched output 1
+        let walk = get_consensus_header_range(
+            0,
+            ConsensusHeaderDigest::default(),
+            &db,
+            &consensus_bus,
+            &network,
+            &chain,
+            0,
+        );
+        tokio::time::timeout(Duration::from_secs(1), walk)
+            .await
+            .expect("a walk at consensus number 0 must return");
+        assert!(
+            matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+            "the walk must not ask a peer for output 0"
         );
     }
 
