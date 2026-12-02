@@ -22,6 +22,16 @@ Permissionless observers need public entry points. Provide those through sentrie
 
 The node has no default consensus ports: it takes them from the primary and worker addresses recorded in `node-info.yaml` at key generation. By convention, validators use UDP 49590 for the primary network and UDP 49594 for the worker network. RPC and metrics ports are TCP and should remain private unless a dedicated gateway protects them.
 
+A gateway in front of the node (see [Advertising an RPC endpoint](#advertising-an-rpc-endpoint)) needs two node ports: the RPC port, and the health listener, whose `/health/workers` route tells it whether the worker takes submissions. Bind the health listener to an address the gateway can reach, `--healthcheck <private-ip>:<port>`, and admit only the gateway hosts to it. A bare port (`--healthcheck <port>`) binds 127.0.0.1 (see [Bind forms](observability-listeners.md#bind-forms)): a gateway on another host then never sees the worker as ready and answers every submission with `503`, while its `/ready/any` probe, which passes on reads alone with `--redirect-queries`, keeps it in rotation.
+
+The gateway itself needs these outbound paths:
+
+- TCP to the node's RPC port and `--healthcheck` port;
+- TCP 443 to the `--redirect-queries` host, for an `https://` URL that names no port;
+- DNS on port 53, over UDP and TCP, unless every upstream URL is an IP literal.
+
+The gateway's [Firewalling](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/README.md#firewalling) rules and its [deployment notes](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/deploy/README.md#placeholders-to-replace) cover the same ports from the gateway's side.
+
 Apply these controls outside the node process:
 
 - allow core validator P2P ingress only from the current validator and sentry address set;
