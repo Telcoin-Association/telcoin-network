@@ -3,11 +3,12 @@
 Generated from commit messages by git-cliff when a release is cut (`make release-prep`); sections are never edited by hand.
 
 <!-- ANCHOR: releases -->
-## [v1.0.0] - 2026-12-01
-<!-- release-base: 294058a012b9ace7fff0ed8fd351853b7a713f91 -->
+## [v1.0.0] - 2026-12-02
+<!-- release-base: abcde01558d2b35fe7c43e9d18820e91fec87739 -->
 ### Features
 - **types**: A 10 gwei minimum base fee, 7 wei on adiri builds ([#1912](https://github.com/Telcoin-Association/telcoin-network/pull/1912))
 ### Bug fixes
+- **deps**: Bump curve25519-dalek to 5.1.0 for RUSTSEC-2026-0620 ([#1914](https://github.com/Telcoin-Association/telcoin-network/pull/1914))
 - **consensus**: Prime reputation window (61) behind a fork gate ([#472](https://github.com/Telcoin-Association/telcoin-network/pull/472)) ([#1907](https://github.com/Telcoin-Association/telcoin-network/pull/1907))
 - **worker**: Size the batch sync frame headroom for the batch encoding ([#1887](https://github.com/Telcoin-Association/telcoin-network/pull/1887))
 ### Other
