@@ -897,6 +897,11 @@ impl AllPeers {
         self.peers.get(&self.identity_for(peer_id))
     }
 
+    /// Resolve a [BlsPublicKey] to the libp2p [PeerId] of its confirmed record, if stored.
+    pub(super) fn peer_id_for_bls(&self, bls_public_key: &BlsPublicKey) -> Option<PeerId> {
+        self.peers.get(&PeerIdentity::Confirmed(*bls_public_key)).and_then(Peer::peer_id)
+    }
+
     /// Resolve a connected/known libp2p [PeerId] to its [BlsPublicKey], if confirmed.
     ///
     /// Backed by the `bls_by_peer_id` index, which is populated whenever a peer is stored under a

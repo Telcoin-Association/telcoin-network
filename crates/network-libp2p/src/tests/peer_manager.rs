@@ -4242,3 +4242,17 @@ async fn test_committee_expected_follows_local_membership() {
         vec![(Some(4.0), Some(3.0)), (Some(4.0), Some(0.0)), (Some(4.0), Some(3.0))]
     );
 }
+
+/// A peer outside `known_peers` (not committee, not an operator hint) with a verified binding must
+/// still resolve as a penalty target, or penalties reported for it are dropped.
+#[tokio::test]
+async fn penalty_target_resolves_verified_public_peer() {
+    let mut manager = create_test_peer_manager(None);
+    let (bls, endpoint) = configured_hub(40);
+    let id: PeerId = endpoint.network_key.clone().into();
+    manager.peers.upsert_peer(bls, endpoint.network_key, vec![endpoint.network_address]);
+
+    assert!(manager.auth_to_peer(bls).is_none());
+    assert_eq!(manager.penalty_target(bls), Some(id));
+    assert_eq!(manager.penalty_target(configured_hub(41).0), None);
+}

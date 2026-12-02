@@ -1771,7 +1771,7 @@ where
             }
             NetworkCommand::ReportPenalty { peer, penalty } => {
                 debug!(target: "network", "penalty reported for peer {peer}");
-                if let Some((peer, _)) = self.swarm.behaviour().peer_manager.auth_to_peer(peer) {
+                if let Some(peer) = self.swarm.behaviour().peer_manager.penalty_target(peer) {
                     self.swarm.behaviour_mut().peer_manager.process_penalty(peer, penalty);
                 } else {
                     bounded_warn!(Command, target: "peer-manager", ?peer, "unable to assess penalty for peer");

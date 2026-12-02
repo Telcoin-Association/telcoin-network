@@ -2687,6 +2687,16 @@ impl PeerManager {
         }
     }
 
+    /// Find the peer id to penalize for a [`BlsPublicKey`] reported by the application layer.
+    ///
+    /// `known_peers` only holds committee members and operator hints, so [`Self::auth_to_peer`]
+    /// alone misses every other peer; fall back to the peer's confirmed record.
+    pub(crate) fn penalty_target(&self, bls_key: BlsPublicKey) -> Option<PeerId> {
+        self.auth_to_peer(bls_key)
+            .map(|(peer_id, _)| peer_id)
+            .or_else(|| self.peers.peer_id_for_bls(&bls_key))
+    }
+
     /// Find the verified BlsPublicKey binding for a known PeerId.
     ///
     /// Configuration stubs remain dial hints until a verified signed record confirms the binding.
