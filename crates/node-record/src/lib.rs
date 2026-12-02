@@ -32,7 +32,7 @@ mod protocol;
 mod record;
 
 pub use addresses::{validate_advertised_addresses, AddressError, MAX_ADVERTISED_MULTIADDRS};
-pub use parse::{parse_bls_pubkey, ParseBlsPubkeyError};
+pub use parse::{parse_bls_pubkey, ParseBlsPubkeyError, MAX_INPUT_LEN};
 pub use protocol::{gossip_protocol_id_prefix, NetworkType};
 pub use record::{NetworkInfo, NodeRecord, RecordDomain, RecordError};
 
