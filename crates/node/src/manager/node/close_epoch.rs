@@ -863,23 +863,25 @@ where
     /// gap is inherent, not corruption.
     ///
     /// We still hold everything needed to regenerate the record: the executed closing block and
-    /// record N-2. Recover epoch N-1's boundary consensus header from the closing block (the same
-    /// `parent_beacon_block_root` + nonce decode `try_restore_state` uses) and re-run the exact
-    /// deterministic close-time path via [`Self::write_epoch_record`], so the re-derived record is
-    /// bit-identical to the one every other node sealed - no peer fetch, no certificate.
+    /// record N-2 (record 0 chains on no record). Recover epoch N-1's boundary consensus header
+    /// from the closing block (the same `parent_beacon_block_root` + nonce decode
+    /// `try_restore_state` uses) and re-run the exact deterministic close-time path via
+    /// [`Self::write_epoch_record`], so the re-derived record is bit-identical to the one every
+    /// other node sealed - no peer fetch, no certificate.
     ///
     /// The same kill also skipped the epoch tables clear, which every close path runs only after
     /// the record write, so once the re-derived record is persisted this clears them too
     /// ([`Self::clear_consensus_db_for_next_epoch`]). Without it the epoch N primary rebuilds its
     /// DAG and its parents from epoch N-1 certificates and proposes headers no peer will vote for.
     ///
-    /// Nothing is re-derived whenever the record is already present (the common case), including
-    /// epoch 0 and the epoch 0 -> 1 boundary (the dummy epoch-0 record keeps `contains_epoch(0)`
-    /// true). That path clears the epoch tables only when they still hold a row of an epoch older
-    /// than N ([`stale_epoch_table_row`], one row peeked per table), which a kill between an
-    /// epoch's record write and its tables clear leaves behind. A mid-epoch restart or a
-    /// mode-change re-entry into epoch N finds only epoch N's rows and keeps them, including the
-    /// `Votes` and `LastProposed` that guard against equivocation.
+    /// Nothing is re-derived whenever the record is already present (the common case). The
+    /// in-memory epoch-0 anchor (`save_dummy_epoch0`) does not count as record 0: a node that
+    /// starts in epoch 1 with only the anchor (issue #1856) rebuilds record 0 here like any other
+    /// record. With the record present, this path clears the epoch tables only when they still
+    /// hold a row of an epoch older than N ([`stale_epoch_table_row`], one row peeked per table),
+    /// which a kill between an epoch's record write and its tables clear leaves behind. A
+    /// mid-epoch restart or a mode-change re-entry into epoch N finds only epoch N's rows and
+    /// keeps them, including the `Votes` and `LastProposed` that guard against equivocation.
     ///
     /// A present record is also checked against `epoch_start_header`, the entry read's pin: epoch
     /// N-1's closing block, `getEpochInfo(N).blockHeight - 1` in this node's chain

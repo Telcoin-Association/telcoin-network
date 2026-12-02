@@ -25,7 +25,7 @@ use eyre::{eyre, WrapErr as _};
 use futures::TryStreamExt as _;
 use state_sync::{request_missing_packs, spawn_fetch_consensus, spawn_fetch_recent_consensus};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     future::ready,
     sync::Arc,
     time::Duration,
@@ -311,6 +311,11 @@ pub(crate) struct EpochManager<P, DB> {
     /// Handle to the epoch pack files that durably store consensus data. Persisted on startup and
     /// at shutdown; read by the fetch tasks that backfill missing epochs.
     consensus_chain: ConsensusChain,
+
+    /// The genesis committee's keys, from the committee file [`new`](Self::new) loads: the
+    /// committee of the in-memory epoch-0 record [`run`](Self::run) seeds when no record 0 is
+    /// stored ([`epoch_zero_anchor`]).
+    genesis_committee: BTreeSet<BlsPublicKey>,
 
     /// The running epoch's certificate pack while it is open (a proposing node only). Shared with
     /// the epoch's consensus task, which saves into it. Held here rather than by `run_epoch` so it
@@ -812,6 +817,7 @@ where
                  network-config to choose others)"
             );
         }
+        let genesis_committee = committee_zero.bls_keys();
         let epochs_db_path = tn_datadir.epochs_db_path();
         let _ = std::fs::create_dir_all(&epochs_db_path);
         // A peer's pack import keeps the execution database's next growth step free beside the
@@ -868,6 +874,7 @@ where
             last_consensus_header: None,
             last_forwarded_consensus_number: 0,
             consensus_chain,
+            genesis_committee,
             certificate_pack: None,
             reported_batches: ReportedBatchLedger::new(),
             primary_sync_ledgers: PrimarySyncLedgers::new(),
@@ -1355,17 +1362,15 @@ where
                 });
         }
         if !self.consensus_chain.epochs().contains_epoch(0).await {
-            eyre::ensure!(
-                committee.epoch() == 0,
-                "We have epoch 0 in our database if we are past epoch 0, on {}",
-                committee.epoch()
-            );
-            let committee: Vec<BlsPublicKey> = committee.bls_keys().iter().copied().collect();
-            let next_committee = committee.clone();
-            let epoch_rec =
-                EpochRecord { epoch: 0, committee, next_committee, ..Default::default() };
-            // This in-memory anchor is neither persisted nor signed and is replaced at epoch close.
-            self.consensus_chain.epochs().save_dummy_epoch0(epoch_rec).await?;
+            let anchor = epoch_zero_anchor(
+                &self.genesis_committee,
+                committee.epoch(),
+                &committee.bls_keys(),
+            )?;
+            // This in-memory anchor is neither persisted nor signed. It is replaced at epoch 0's
+            // close, by a peer's certified record 0, or, for a node that starts in epoch 1, by the
+            // record 0 that epoch's entry rebuilds from the closing block.
+            self.consensus_chain.epochs().save_dummy_epoch0(anchor).await?;
         }
 
         state_sync::sync_epoch_records_to_tip(
@@ -2118,6 +2123,45 @@ fn node_mode_from_epoch_record(
     }
 }
 
+/// The in-memory epoch-0 record a node seeds at startup when it stores no record 0, or the refusal
+/// to start without one.
+///
+/// `start_epoch` and `start_committee` are the epoch the node starts in and that epoch's committee,
+/// read at the epoch's start. The anchor's `committee` is `genesis_committee`: a peer's certified
+/// record 0 is validated against it (`EpochRecordDb::validate_downloaded_record`) and epoch 0's
+/// pack is checked against the same committee (`ConsensusChain::epoch_zero_previous`). Its
+/// `next_committee` is `start_committee`, which the startup role check reads
+/// (`seed_node_mode_on_startup`). Every other field is the default, so a close or a rebuild of
+/// record 0 never reuses the anchor as a stored record (`write_epoch_record`).
+///
+/// - Epoch 0: a new node, or one restarted before epoch 0 closed. Both committees are the genesis
+///   committee, since epoch 0's committee is read from the same committee file.
+/// - Epoch 1: a node stopped after it executed epoch 0's closing block and before it wrote record 0
+///   (issue #1856). `start_committee` is epoch 1's committee, the one record 0 hands over to. The
+///   entry into epoch 1 rebuilds record 0 from the closing block (`recover_previous_epoch_record`),
+///   unless the startup sync stored a peer's certified record 0 first. The rebuild reads nothing
+///   from the anchor.
+/// - Epoch 2 and later: refused. Opening epoch 1 requires the real record 0
+///   (`resolve_prior_epoch_record`), so a node past epoch 1 without it has an incomplete datadir.
+fn epoch_zero_anchor(
+    genesis_committee: &BTreeSet<BlsPublicKey>,
+    start_epoch: Epoch,
+    start_committee: &BTreeSet<BlsPublicKey>,
+) -> eyre::Result<EpochRecord> {
+    eyre::ensure!(
+        start_epoch <= 1,
+        "no epoch 0 record is stored, but this node starts in epoch {start_epoch}: every node \
+         stores record 0 before it opens epoch 1, so this datadir is incomplete (do NOT delete \
+         chain-data - investigate)"
+    );
+    Ok(EpochRecord {
+        epoch: 0,
+        committee: genesis_committee.iter().copied().collect(),
+        next_committee: start_committee.iter().copied().collect(),
+        ..Default::default()
+    })
+}
+
 /// The newest stored epoch record at or after `floor` that carries a certificate.
 ///
 /// The dummy epoch-0 anchor has none, and neither has this node's own record until its quorum is
@@ -2353,6 +2397,67 @@ mod tests {
                 "local epoch {epoch}: {mode:?}"
             );
         });
+    }
+
+    /// Reproducible BLS public keys, one per seed.
+    fn bls_keys(seeds: std::ops::Range<u64>) -> BTreeSet<BlsPublicKey> {
+        seeds.map(|seed| *BlsKeypair::generate(&mut StdRng::seed_from_u64(seed)).public()).collect()
+    }
+
+    /// A node that starts in epoch 0 without record 0 seeds an anchor with the genesis committee
+    /// as both of its committees.
+    #[test]
+    fn epoch_zero_anchor_in_epoch_zero_is_the_genesis_committee() -> eyre::Result<()> {
+        let genesis = bls_keys(0..4);
+        let anchor = epoch_zero_anchor(&genesis, 0, &genesis)?;
+        let keys: Vec<_> = genesis.into_iter().collect();
+        assert_eq!(
+            anchor,
+            EpochRecord {
+                epoch: 0,
+                committee: keys.clone(),
+                next_committee: keys,
+                ..Default::default()
+            }
+        );
+        Ok(())
+    }
+
+    /// A node stopped after it executed epoch 0's closing block and before it wrote record 0
+    /// starts in epoch 1 (issue #1856). Its anchor carries the genesis committee, which a peer's
+    /// record 0 is validated against, and hands over to epoch 1's committee, so a validator that
+    /// joined at the close of epoch 0 starts active.
+    #[test]
+    fn epoch_zero_anchor_in_epoch_one_hands_over_to_the_epoch_one_committee() -> eyre::Result<()> {
+        let genesis = bls_keys(0..4);
+        // one genesis member left at the close of epoch 0 and one joined
+        let epoch_one = bls_keys(1..5);
+        let joined = *epoch_one.difference(&genesis).next().expect("a member that joined");
+        let anchor = epoch_zero_anchor(&genesis, 1, &epoch_one)?;
+        assert_eq!(
+            anchor,
+            EpochRecord {
+                epoch: 0,
+                committee: genesis.iter().copied().collect(),
+                next_committee: epoch_one.iter().copied().collect(),
+                ..Default::default()
+            }
+        );
+        let mode =
+            node_mode_from_epoch_record(NodeMode::CvvActive, 1, &joined, Some(&anchor), None);
+        assert!(matches!(mode, NodeMode::CvvActive), "{mode:?}");
+        Ok(())
+    }
+
+    /// A node past epoch 1 without record 0 has an incomplete datadir and refuses to start.
+    #[test]
+    fn epoch_zero_anchor_refused_in_epoch_two_and_later() {
+        let genesis = bls_keys(0..4);
+        for epoch in [2, 3, Epoch::MAX] {
+            let refused = epoch_zero_anchor(&genesis, epoch, &genesis)
+                .expect_err("no anchor is seeded past epoch 1");
+            assert!(refused.to_string().contains(&format!("starts in epoch {epoch}")), "{refused}");
+        }
     }
 
     /// Reproducible keys for checking the identity assigned to each prepared swarm.
