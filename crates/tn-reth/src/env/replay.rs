@@ -230,6 +230,7 @@ fn rewards_from_withdrawals(
 mod tests {
     use super::*;
     use crate::{
+        error::RestoredStateFloorError,
         payload::TNPayload,
         system_calls::{
             ConsensusRegistry, RegistryEvents, WorkerConfigs, CONSENSUS_REGISTRY_ADDRESS,
@@ -242,19 +243,35 @@ mod tests {
         ExecutedBlock, NewCanonicalChain, OutputTrieOverlay, RethChainSpec,
     };
     use alloy::{
+        primitives::aliases::U184,
         rpc::types::Withdrawal,
         sol_types::{SolCall as _, SolEventInterface as _},
     };
     use tempfile::TempDir;
     use tn_config::WORKER_CONFIGS_ADDRESS;
     use tn_types::{
-        gas_accumulator::RewardsCounter, Committee, Genesis, RecoveredBlock, SealedHeader,
-        TaskManager, MIN_PROTOCOL_BASE_FEE, U256,
+        gas_accumulator::{next_base_fee_for_config, RewardsCounter, WorkerFeeConfig},
+        Block, Committee, Genesis, RecoveredBlock, SealedHeader, TaskManager, WorkerId,
+        MIN_PROTOCOL_BASE_FEE, U256,
     };
 
     /// The system calls of a post-fork close with an EIP-1559 worker, in execution order.
     const POST_FORK_CLOSE: [&str; 4] =
         ["apply_incentives", "apply_slashes", "conclude_epoch", "record_base_fees"];
+
+    /// Worker 0's gas target in `test_genesis_with_consensus_registry`.
+    const GENESIS_TARGET_GAS: u64 = 30_000_000;
+
+    /// Worker 0's live base fee in the closes that run with a live fee: 80 gwei, above a fresh
+    /// accumulator's `MIN_PROTOCOL_BASE_FEE` in both builds.
+    const LIVE_BASE_FEE: u64 = 80_000_000_000;
+
+    /// Worker 0's live epoch gas in those closes: 1.5 times its gas target.
+    const LIVE_GAS_USED: u64 = 45_000_000;
+
+    /// The next-epoch fee the EIP-1559 rule gives for those inputs. The worker used 15M gas over
+    /// its 30M target, which raises the fee by 15M / 30M / 8 = 1/16: 80 gwei + 5 gwei.
+    const LIVE_NEXT_BASE_FEE: u64 = 85_000_000_000;
 
     /// A temp chain and the handles that must outlive its env.
     struct TestChain {
@@ -271,6 +288,17 @@ mod tests {
             let task_manager = TaskManager::new("replay epoch close");
             let env =
                 RethEnv::new_for_temp_chain(spec.clone(), tmp.path(), &task_manager, accumulator)?;
+            Ok(Self { env, spec, _tmp: tmp, _task_manager: task_manager })
+        }
+
+        /// Close the env and open a new one over the same datadir, as a node restart does. The
+        /// new env reads the datadir's markers again and gets a fresh accumulator.
+        fn reopen(self) -> eyre::Result<Self> {
+            let Self { env, spec, _tmp: tmp, _task_manager: task_manager } = self;
+            drop(env);
+            drop(task_manager);
+            let task_manager = TaskManager::new("replay epoch close reopened");
+            let env = RethEnv::new_for_temp_chain(spec.clone(), tmp.path(), &task_manager, None)?;
             Ok(Self { env, spec, _tmp: tmp, _task_manager: task_manager })
         }
 
@@ -300,13 +328,22 @@ mod tests {
         payload: TNPayload,
         tamper: impl FnOnce(&mut ExecHeader),
     ) -> eyre::Result<(ExecutedBlock, ExecutedBlock)> {
+        commit_tampered_block(env, payload, |block| tamper(&mut block.header))
+    }
+
+    /// [`commit_tampered`] with `tamper` applied to the whole block, body included.
+    fn commit_tampered_block(
+        env: &RethEnv,
+        payload: TNPayload,
+        tamper: impl FnOnce(&mut Block),
+    ) -> eyre::Result<(ExecutedBlock, ExecutedBlock)> {
         let honest = env.build_block_from_batch_payload(
             payload,
             &Vec::new(),
             &mut OutputTrieOverlay::new(),
         )?;
         let mut block = honest.recovered_block.clone_block();
-        tamper(&mut block.header);
+        tamper(&mut block);
         let senders = honest.recovered_block.senders().to_vec();
         let tampered = ExecutedBlock {
             recovered_block: Arc::new(RecoveredBlock::new_unhashed(block, senders)),
@@ -322,7 +359,8 @@ mod tests {
         Ok((honest, tampered))
     }
 
-    /// Block 1 closed epoch 0 with two leaders' counts (3 and 5) in the live rewards counter.
+    /// Block 1 closed epoch 0 with two leaders' counts (3 and 5) in the live rewards counter, and
+    /// worker 0 at `LIVE_BASE_FEE` with `LIVE_GAS_USED` in the live accumulator.
     struct ClosedWithLeaders {
         chain: TestChain,
         accumulator: GasAccumulator,
@@ -333,8 +371,10 @@ mod tests {
         closing: ExecutedBlock,
     }
 
-    /// Seed the rewards counter as `run_epoch` does at epoch entry (the genesis committee, then
-    /// leader tallies) and close epoch 0 through the production path.
+    /// Fill the live accumulator as an epoch in progress holds it, then close epoch 0 through the
+    /// production path. The rewards counter is seeded as `run_epoch` seeds it at epoch entry (the
+    /// genesis committee, then leader tallies), and worker 0 holds `LIVE_BASE_FEE` and
+    /// `LIVE_GAS_USED`, so the close records a fee a fresh accumulator would not produce.
     async fn close_epoch_with_leaders() -> eyre::Result<ClosedWithLeaders> {
         let counter = RewardsCounter::default();
         let accumulator = GasAccumulator::new_with_rewards(1, counter.clone());
@@ -353,9 +393,38 @@ mod tests {
         }
         let seeded = counter.get_address_counts();
         assert_eq!(seeded.len(), 2, "two leaders seeded");
+        set_live_fee(&accumulator, 0, LIVE_BASE_FEE, LIVE_GAS_USED);
 
         let closing = chain.execute(chain.spec.sealed_genesis_header(), 0, 1, true)?;
         Ok(ClosedWithLeaders { chain, accumulator, counter, committee, seeded, closing })
+    }
+
+    /// Put `worker` at `base_fee` with `gas_used` gas this epoch in the live accumulator: the two
+    /// values canonical execution reads to price the worker's next-epoch fee. The gas limit is
+    /// not read.
+    fn set_live_fee(accumulator: &GasAccumulator, worker: WorkerId, base_fee: u64, gas_used: u64) {
+        accumulator.base_fee(worker).set_base_fee(base_fee);
+        accumulator.inc_block(worker, gas_used, gas_used);
+    }
+
+    /// Close epoch 0 over a genesis with `workers` (`(strategy, value)` rows, as
+    /// `test_genesis_with_consensus_registry_and_workers` takes them) while the live accumulator
+    /// holds each `(worker, base_fee, gas_used)` in `live`, and a fresh slot's values for every
+    /// other worker.
+    fn close_epoch_with_live_fees(
+        workers: Vec<(u8, u64)>,
+        live: &[(WorkerId, u64, u64)],
+    ) -> eyre::Result<(TestChain, ExecutedBlock)> {
+        let accumulator = GasAccumulator::new(workers.len());
+        let chain = TestChain::new(
+            test_genesis_with_consensus_registry_and_workers(5, workers),
+            Some(accumulator.clone()),
+        )?;
+        for &(worker, base_fee, gas_used) in live {
+            set_live_fee(&accumulator, worker, base_fee, gas_used);
+        }
+        let closing = chain.execute(chain.spec.sealed_genesis_header(), 0, 1, true)?;
+        Ok((chain, closing))
     }
 
     fn labels(traces: &[SystemCallTrace]) -> Vec<&'static str> {
@@ -562,8 +631,10 @@ mod tests {
         Ok(())
     }
 
-    /// The replay depends only on the block: moving the live accumulator's leader counts and gas
-    /// data away from the values the close used, and then executing a later block, leaves the
+    /// The replay depends only on the block. The close ran with live leader counts, fee and gas
+    /// that differ from a fresh accumulator's, so a replay that priced the fee from its detached
+    /// accumulator instead of the block would write another word and fail its root check. Moving
+    /// the live counts, fee and gas afterwards, and then executing a later block, leaves the
     /// traces unchanged.
     #[tokio::test]
     async fn test_replay_epoch_close_ignores_live_accumulator_and_later_blocks() -> eyre::Result<()>
@@ -621,6 +692,189 @@ mod tests {
             traces.iter().all(|trace| trace.target != WORKER_CONFIGS_ADDRESS),
             "no call reaches WorkerConfigs: {traces:#?}"
         );
+
+        Ok(())
+    }
+
+    /// Inside a replay the next-epoch fee word is the one the closing block stored, never one an
+    /// accumulator computes. The close ran with worker 0's live fee and gas away from a fresh
+    /// accumulator's (the protocol minimum and no gas), so the word it recorded is not the word a
+    /// fresh accumulator gives, and the replay must send the recorded one.
+    #[tokio::test]
+    async fn test_replay_epoch_close_sends_the_fee_word_the_block_stored() -> eyre::Result<()> {
+        let config = WorkerFeeConfig::Eip1559 { target_gas: GENESIS_TARGET_GAS };
+        assert_eq!(
+            next_base_fee_for_config(config, LIVE_BASE_FEE, LIVE_GAS_USED),
+            LIVE_NEXT_BASE_FEE,
+            "the constant is the fee rule's value for the live inputs"
+        );
+        assert_ne!(
+            next_base_fee_for_config(config, MIN_PROTOCOL_BASE_FEE, 0),
+            LIVE_NEXT_BASE_FEE,
+            "a fresh accumulator must price a different word"
+        );
+
+        let (chain, closing) = close_epoch_with_live_fees(
+            vec![(0, GENESIS_TARGET_GAS)],
+            &[(0, LIVE_BASE_FEE, LIVE_GAS_USED)],
+        )?;
+        let closing_hash = closing.recovered_block.hash();
+        let (_, stored) = read_worker_config_entries_at(&chain.env, closing_hash)?;
+        assert_eq!(
+            stored[0].data,
+            U184::from(LIVE_NEXT_BASE_FEE),
+            "canonical execution stored the fee rule's word"
+        );
+
+        let traces = chain.env.replay_epoch_close(closing_hash)?;
+        assert_eq!(labels(&traces), POST_FORK_CLOSE, "{traces:#?}");
+        let record = WorkerConfigs::setWorkerConfigsDataCall::abi_decode(&traces[3].calldata)?;
+        assert_eq!(record.workerIds, vec![0u16]);
+        assert_eq!(
+            record.datas,
+            vec![U184::from(LIVE_NEXT_BASE_FEE)],
+            "the replay sends the word the closing block stored"
+        );
+
+        Ok(())
+    }
+
+    /// A close over a mixed worker set: static workers 0 and 2, and EIP-1559 workers 1 and 3,
+    /// each with its own live fee, gas and target. The replay makes one base-fee write, and it
+    /// carries exactly the rows canonical execution rewrote, in row order, each with the word the
+    /// fee rule gives that row.
+    #[tokio::test]
+    async fn test_replay_epoch_close_mixed_static_and_eip1559_workers() -> eyre::Result<()> {
+        // worker 1: 40 gwei, with gas at twice its 30M target (the most the rule counts), rises
+        // by 1/8 to 45 gwei. worker 3: 64 gwei, with 5M gas against its 10M target, falls by
+        // 5M / 10M / 8 = 1/16 to 60 gwei.
+        const WORKER_1_NEXT: u64 = 45_000_000_000;
+        const WORKER_3_NEXT: u64 = 60_000_000_000;
+        let workers = vec![(1u8, 500), (0u8, 30_000_000), (1u8, 900), (0u8, 10_000_000)];
+        let live = [(1, 40_000_000_000, 60_000_000), (3, 64_000_000_000, 5_000_000)];
+        assert_eq!(
+            next_base_fee_for_config(
+                WorkerFeeConfig::Eip1559 { target_gas: 30_000_000 },
+                40_000_000_000,
+                60_000_000
+            ),
+            WORKER_1_NEXT
+        );
+        assert_eq!(
+            next_base_fee_for_config(
+                WorkerFeeConfig::Eip1559 { target_gas: 10_000_000 },
+                64_000_000_000,
+                5_000_000
+            ),
+            WORKER_3_NEXT
+        );
+
+        let (chain, closing) = close_epoch_with_live_fees(workers, &live)?;
+        let closing_hash = closing.recovered_block.hash();
+
+        // the rows the close rewrote, against the parent's rows
+        let parent_hash = chain.spec.sealed_genesis_header().hash();
+        let (_, before) = read_worker_config_entries_at(&chain.env, parent_hash)?;
+        let (_, after) = read_worker_config_entries_at(&chain.env, closing_hash)?;
+        let rewritten: Vec<(u16, U184)> = before
+            .iter()
+            .zip(&after)
+            .enumerate()
+            .filter(|(_, (before, after))| before.data != after.data)
+            .map(|(worker_id, (_, after))| (worker_id as u16, after.data))
+            .collect();
+        assert_eq!(
+            rewritten,
+            [(1, U184::from(WORKER_1_NEXT)), (3, U184::from(WORKER_3_NEXT))],
+            "canonical execution rewrote only the EIP-1559 rows, each to the rule's fee"
+        );
+
+        let traces = chain.env.replay_epoch_close(closing_hash)?;
+        assert_eq!(labels(&traces), POST_FORK_CLOSE, "{traces:#?}");
+        let fee_writes: Vec<&SystemCallTrace> =
+            traces.iter().filter(|trace| trace.target == WORKER_CONFIGS_ADDRESS).collect();
+        assert_eq!(fee_writes.len(), 1, "one base-fee write: {traces:#?}");
+        let record = WorkerConfigs::setWorkerConfigsDataCall::abi_decode(&fee_writes[0].calldata)?;
+        let sent: Vec<(u16, U184)> = record.workerIds.into_iter().zip(record.datas).collect();
+        assert_eq!(sent, rewritten, "the replay writes exactly the canonical updates, in order");
+
+        Ok(())
+    }
+
+    /// A parent whose state this datadir cannot serve is this node's failure, not the block's. On
+    /// a datadir restored with its state floor above the parent, the replay is refused with the
+    /// provider variant carrying the typed floor error, both with the closing block at the floor
+    /// and with the closing block below it too, where the closing block's own state is also
+    /// unreadable.
+    #[tokio::test]
+    async fn test_replay_epoch_close_parent_below_restored_floor_is_a_provider_error(
+    ) -> eyre::Result<()> {
+        let mut chain = TestChain::new(test_genesis_with_consensus_registry(5), None)?;
+        let closing = chain.execute(chain.spec.sealed_genesis_header(), 0, 1, true)?;
+        let closing_hash = closing.recovered_block.hash();
+        let parent = closing.recovered_block.number - 1;
+
+        for floor in [1, 2] {
+            chain.env.write_restored_state_floor(floor)?;
+            chain = chain.reopen()?;
+            assert_eq!(chain.env.restored_state_floor(), Some(floor), "the marker was read");
+
+            match chain.env.replay_epoch_close(closing_hash) {
+                Err(TnRethError::Provider(err)) => {
+                    let refusal =
+                        err.downcast_other_ref::<RestoredStateFloorError>().ok_or_else(|| {
+                            eyre::eyre!("floor {floor}: not a floor refusal: {err:?}")
+                        })?;
+                    assert_eq!(
+                        refusal.to_string(),
+                        RestoredStateFloorError::new(parent, floor).to_string(),
+                        "floor {floor}: refused at the parent"
+                    );
+                }
+                other => panic!("floor {floor}: expected a provider error, got {other:?}"),
+            }
+        }
+
+        Ok(())
+    }
+
+    /// A replay whose system call fails returns the error, so no traces. The closing block is
+    /// committed with a withdrawals list, and a header `withdrawals_root` to match, far longer
+    /// than any committee. Each entry names another address with one leader count, which costs
+    /// the registry at least one cold storage read (2,100 gas, EIP-2929), so the
+    /// `applyIncentives` call the replay builds from the list exhausts the system-call gas limit.
+    #[tokio::test]
+    async fn test_replay_epoch_close_failed_system_call_returns_err() -> eyre::Result<()> {
+        let entries = crate::evm::SYSTEM_CALL_GAS_LIMIT / 2_100 + 1;
+        let withdrawals = Withdrawals::new(
+            (0..entries)
+                .map(|i| Withdrawal {
+                    index: 0,
+                    validator_index: 0,
+                    address: Address::left_padding_from(&(0xdead_0000_0000 + i).to_be_bytes()),
+                    amount: 1,
+                })
+                .collect(),
+        );
+        let chain = TestChain::new(test_genesis_with_consensus_registry(5), None)?;
+        let output = consensus_output_for_tests(2, 0, 1, true);
+        let payload = TNPayload::new_for_test(chain.spec.sealed_genesis_header(), &output);
+        let (_, tampered) = commit_tampered_block(&chain.env, payload, move |block| {
+            block.header.withdrawals_root = Some(calculate_withdrawals_root(withdrawals.as_ref()));
+            block.body.withdrawals = Some(withdrawals);
+        })?;
+
+        match chain.env.replay_epoch_close(tampered.recovered_block.hash()) {
+            Err(TnRethError::BlockExecution(err)) => {
+                let err = err.to_string();
+                assert!(
+                    err.contains("failed applying incentives: halted: OutOfGas"),
+                    "the incentives call ran out of gas: {err}"
+                );
+            }
+            Err(other) => panic!("expected the incentives call to fail, got {other:?}"),
+            Ok(traces) => panic!("expected an error, got traces {:?}", labels(&traces)),
+        }
 
         Ok(())
     }
