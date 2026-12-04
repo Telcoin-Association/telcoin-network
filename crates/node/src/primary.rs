@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tn_config::ConsensusConfig;
 use tn_executor::SubscriberResult;
 use tn_primary::{
-    consensus::{Bullshark, Consensus, LeaderSchedule},
+    consensus::{leader_schedule_window, Bullshark, Consensus, LeaderSchedule},
     network::PrimaryNetworkHandle,
     ConsensusBus, Primary, StateSynchronizer,
 };
@@ -25,13 +25,6 @@ struct PrimaryNodeInner<CDB> {
 }
 
 impl<CDB: ConsensusDatabase> PrimaryNodeInner<CDB> {
-    /// The window where the schedule change takes place in consensus. It represents number
-    /// of committed sub dags.
-    /// 60 should rotate the reputations about every 10 minutes with 10 second commits (based on 5
-    /// second round times).
-    /// NOTE: Changing this value WILL REQUIRE A FORK.  All nodes must agree on the schedule change.
-    const CONSENSUS_SCHEDULE_CHANGE_SUB_DAGS: u32 = 60;
-
     /// Starts the primary node with the provided info. If the node is already running then this
     /// method will return an error instead.
     async fn start(
@@ -85,9 +78,12 @@ impl<CDB: ConsensusDatabase> PrimaryNodeInner<CDB> {
         .await?;
 
         // Spawn the consensus core who only sequences transactions.
+        // The reputation window is fork-gated on the epoch this instance orders (#472): every
+        // node must use the same window for an epoch, so it is never a local setting.
+        let committee = self.consensus_config.committee();
         let ordering_engine = Bullshark::new(
-            self.consensus_config.committee().clone(),
-            Self::CONSENSUS_SCHEDULE_CHANGE_SUB_DAGS,
+            committee.clone(),
+            leader_schedule_window(committee.epoch()),
             leader_schedule.clone(),
             DEFAULT_BAD_NODES_STAKE_THRESHOLD,
         );

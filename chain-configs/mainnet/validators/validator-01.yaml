@@ -1,0 +1,14 @@
+---
+name: node-RZGrwDosw6X
+bls_public_key: saGHykT7YcDtYkjtBTKn6vFCzh9jxNoKrbZg3e8HEanXftFoTWKsFdsmwfF3rxNhbYtWEdYoxn32oJeqnZgULQS4mXuLEoj9dyAhE2HbBdu1GtMhjTiYTMjYzNcGD2Do4EP
+p2p_info:
+  primary:
+    network_address: /ip4/54.198.61.120/udp/49590/quic-v1/p2p/12D3KooWJdSKWFhHvqaMbAkj4tGAnTsi8KQR5WTTZkyLAwvy5fMH
+    network_key: 4XTTM9x7yMQANYCi1cqD9Bv9zw4XNbzPsCj4hHyP6DBYW3S8P
+    rpc: ~
+  workers:
+    - network_address: /ip4/54.198.61.120/udp/49594/quic-v1/p2p/12D3KooWMoizxyVxUfdABBmapSvzu9tNMRmatMpNeS3bctn1J4GK
+      network_key: 4XTTMD8Qep7y362kpCrDzwUpq3kY2q6m31aRcNeTMf8PYFq3R
+      rpc: ~
+execution_address: "0x000000000000000000000000000007a00005eed1"
+proof_of_possession: 7Y4p67DcUmWAmQyQBBSGPVRCbLi8EPaCAf4dSEtguy6xD4PiccHhqFEAd93kAcZUDW

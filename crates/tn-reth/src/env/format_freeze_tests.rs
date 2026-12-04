@@ -173,6 +173,17 @@ const GENESIS_TIME: u64 = 1_767_225_600;
 /// The highest block the plan executes.
 const TIP: u64 = 9;
 
+/// The fee every plan transaction offers: a legacy or EIP-2930 transaction's gas price, an
+/// EIP-1559 or EIP-7702 transaction's fee cap (with a priority fee of 0). 10 gwei, the default
+/// build's [`MIN_PROTOCOL_BASE_FEE`](tn_types::MIN_PROTOCOL_BASE_FEE), so a default-build pool
+/// would admit each one; the blocks run at the checked-in genesis's 7 wei base fee (a test payload
+/// takes its parent's), which it covers on both builds. A fixed number, not the constant: the
+/// fixtures pin these transactions' bytes, so a later change of the constant must not re-sign the
+/// plan. Such a change still moves block 3, whose epoch close records the next epoch's base fee in
+/// worker 0's `WorkerConfigs` word, so the writer test fails and the fixtures are regenerated on
+/// purpose. No read-back test needs the number.
+const PLAN_FEE: u128 = 10_000_000_000;
+
 /// A contract that stores its second calldata word at the slot its first word names:
 /// `SSTORE(calldataload(0), calldataload(32))`.
 const STORE_CODE: &[u8] = &[0x60, 0x20, 0x35, 0x60, 0x00, 0x35, 0x55, 0x00];
@@ -315,7 +326,14 @@ impl Plan {
         let mut owner = TransactionFactory::new_random_from_seed(&mut StdRng::seed_from_u64(33));
         let created = owner.address().create(4);
         let mut call = |to: Option<Address>, value: u64, input: Bytes| {
-            owner.create_eip1559_encoded(chain.clone(), None, 100, to, U256::from(value), input)
+            owner.create_eip1559_encoded(
+                chain.clone(),
+                None,
+                PLAN_FEE,
+                to,
+                U256::from(value),
+                input,
+            )
         };
 
         let block1 = vec![
@@ -340,7 +358,7 @@ impl Plan {
                 .create_explicit_legacy_tx(
                     Some(chain_id),
                     None,
-                    Some(100),
+                    Some(PLAN_FEE),
                     None,
                     Some(FRESH[0]),
                     Some(U256::from(2)),
@@ -348,8 +366,8 @@ impl Plan {
                 )
                 .encoded_2718(),
         );
-        block6.push(owner.create_eip2930(chain_id, None, 100, STORE).encoded_2718());
-        block6.push(owner.create_eip7702(chain_id, None, 100).encoded_2718());
+        block6.push(owner.create_eip2930(chain_id, None, PLAN_FEE, STORE).encoded_2718());
+        block6.push(owner.create_eip7702(chain_id, None, PLAN_FEE).encoded_2718());
 
         // block 6's authorization is the owner's own, and applying it bumped the owner's nonce
         owner.inc_nonce();
@@ -373,7 +391,7 @@ impl Plan {
             owner.create_eip1559_encoded(
                 chain.clone(),
                 None,
-                100,
+                PLAN_FEE,
                 None,
                 U256::ZERO,
                 init_code(LOG_CODE),
@@ -382,7 +400,7 @@ impl Plan {
                 .sign_transaction(TxEip2930 {
                     chain_id,
                     nonce: owner.nonce(),
-                    gas_price: 100,
+                    gas_price: PLAN_FEE,
                     gas_limit: 1_000_000,
                     to: TxKind::Call(STORE),
                     value: U256::ZERO,
@@ -398,7 +416,7 @@ impl Plan {
                     chain_id,
                     nonce: owner.nonce(),
                     gas_limit: 1_000_000,
-                    max_fee_per_gas: 100,
+                    max_fee_per_gas: PLAN_FEE,
                     max_priority_fee_per_gas: 0,
                     to: STORE,
                     value: U256::ZERO,
@@ -411,7 +429,7 @@ impl Plan {
             owner.create_eip1559_encoded(
                 chain.clone(),
                 None,
-                100,
+                PLAN_FEE,
                 Some(delegated[0]),
                 U256::ZERO,
                 data(40),
@@ -419,7 +437,7 @@ impl Plan {
             owner.create_eip1559_encoded(
                 chain.clone(),
                 None,
-                100,
+                PLAN_FEE,
                 Some(logger),
                 U256::ZERO,
                 data(100),
@@ -431,7 +449,7 @@ impl Plan {
                 chain_id,
                 nonce: owner.nonce(),
                 gas_limit: 1_000_000,
-                max_fee_per_gas: 100,
+                max_fee_per_gas: PLAN_FEE,
                 max_priority_fee_per_gas: 0,
                 to: delegated[1],
                 value: U256::ZERO,
@@ -1309,7 +1327,7 @@ fn next_output(
     let tx = factory.create_eip1559_encoded(
         plan.chain.clone(),
         None,
-        100,
+        PLAN_FEE,
         Some(FRESH[1]),
         U256::from(1),
         Bytes::new(),

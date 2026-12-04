@@ -4,6 +4,7 @@
 //! via `eth_sendRawTransaction`. The contract mints TEL via the precompile at 0x7e1
 //! and stablecoins via ERC20 mint. Rate limiting is handled by the contract's `_checkDrip()`.
 
+use crate::common::TEST_GAS_PRICE;
 use alloy::{network::EthereumWallet, providers::ProviderBuilder, sol_types::SolCall};
 use e2e_tests::{ensure_account_balance_infinite_loop, spawn_local_testnet, verify_all_transports};
 use futures::{stream::FuturesUnordered, StreamExt};
@@ -202,7 +203,7 @@ async fn test_faucet_drip_tel_and_xyz_e2e() -> eyre::Result<()> {
 
     // assemble eip1559 transactions using constructed datas
     let pre_genesis_chain: Arc<RethChainSpec> = Arc::new(tmp_genesis.into());
-    let gas_price = 100;
+    let gas_price = TEST_GAS_PRICE;
     let faucet_tx_raw = tx_factory.create_eip1559_encoded(
         pre_genesis_chain.clone(),
         None,
@@ -393,7 +394,7 @@ async fn test_faucet_drip_tel_and_xyz_e2e() -> eyre::Result<()> {
     let drip_tx = caller.create_eip1559(
         chain.clone(),
         None,
-        1_000_000_000,
+        TEST_GAS_PRICE,
         Some(faucet_proxy_address),
         U256::ZERO,
         drip_calldata.into(),
@@ -421,7 +422,7 @@ async fn test_faucet_drip_tel_and_xyz_e2e() -> eyre::Result<()> {
     let xyz_drip_tx = caller.create_eip1559(
         chain.clone(),
         None,
-        1_000_000_000,
+        TEST_GAS_PRICE,
         Some(faucet_proxy_address),
         U256::ZERO,
         xyz_drip_calldata.into(),
@@ -456,7 +457,7 @@ async fn test_faucet_drip_tel_and_xyz_e2e() -> eyre::Result<()> {
             let tx = caller.create_eip1559(
                 chain.clone(),
                 None,
-                1_000_000_000,
+                TEST_GAS_PRICE,
                 Some(faucet_proxy_address),
                 U256::ZERO,
                 drip_calldata.into(),

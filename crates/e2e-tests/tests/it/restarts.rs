@@ -10,7 +10,8 @@ use crate::common::{
     node_log_lines, node_log_path, plain_log_lines, scrape_metric_value, scrape_metrics,
     send_and_confirm, send_tel, start_observer, start_validator, start_validator_with_args,
     start_validator_with_env, wait_for_epoch_at_least, wait_for_node_log_line, wait_for_node_mode,
-    wait_for_rpc, walk_block_commit_times, EVM_TIMESTAMP_CLAMPED_SERIES, WEI_PER_TEL,
+    wait_for_rpc, walk_block_commit_times, EVM_TIMESTAMP_CLAMPED_SERIES, TEST_GAS_PRICE,
+    WEI_PER_TEL,
 };
 use alloy::{primitives::utils::parse_ether, providers::ProviderBuilder};
 use e2e_tests::{
@@ -245,7 +246,7 @@ fn run_restart_tests_lagged1(
     let current = get_balance(&client_urls[0], &to_account.to_string(), 1)?;
     let amount = 10 * WEI_PER_TEL; // 10 TEL
     let expected = current + amount;
-    send_tel(&client_urls[0], &key, to_account, amount, 250, 21000, 1)?;
+    send_tel(&client_urls[0], &key, to_account, amount, TEST_GAS_PRICE, 21000, 1)?;
     // Wait for the transfer to settle on the live network before restarting the lagged
     // node, so it must catch the balance up via sync. Event-driven (polls a live peer
     // until the balance lands) instead of a fixed 5s sleep.
@@ -1806,7 +1807,7 @@ fn spawn_load(
         let sink = address_from_word("load-sink");
         std::iter::successors(Some(0u128), |&nonce| {
             (!stop.load(Ordering::Relaxed)).then(|| {
-                send_tel(&node, &key, sink, 1, 250, 21000, nonce).map_or_else(
+                send_tel(&node, &key, sink, 1, TEST_GAS_PRICE, 21000, nonce).map_or_else(
                     |_| {
                         std::thread::sleep(Duration::from_millis(100));
                         pending_nonce(&node, source).unwrap_or(nonce)

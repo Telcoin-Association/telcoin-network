@@ -64,8 +64,11 @@ const HISTORY_BUFFER_LENGTH: u64 = 8191;
 const TOTAL_GAS_PER_TX: u64 = 21_000;
 /// Arbitrary value used for priority fee calcs in tests.
 const MAX_PRIORITY_FEE_PER_GAS: u64 = 100;
-/// Arbitrary value used for priority fee calcs in tests.
-const MAX_FEE_PER_GAS: u64 = 100;
+/// Fee cap used for priority fee calcs in tests: 93 wei above [`MIN_PROTOCOL_BASE_FEE`], which is
+/// 100 wei in an `adiri` build. It stays below the floor plus [`MAX_PRIORITY_FEE_PER_GAS`], so near
+/// the floor the cap, not the full tip, sets the effective price, and above the floor plus a 10 wei
+/// tip, so such a tip is paid in full.
+const MAX_FEE_PER_GAS: u64 = MIN_PROTOCOL_BASE_FEE + 93;
 /// Engine counter of blocks whose EVM `timestamp` was raised above the output's `committed_at`.
 const EVM_TIMESTAMP_CLAMPED_TOTAL: &str = "tn_engine.evm_timestamp_clamped_total";
 /// Engine counter of executed blocks. Clamp tests read it as a positive control: a non-zero count
@@ -2162,7 +2165,7 @@ async fn test_simple_basefee_penalty() -> eyre::Result<()> {
             Some(genesis.config.chain_id),
             None,
             Some(PRIORITY_FEE as u128),    // priority at 10
-            Some(MAX_FEE_PER_GAS as u128), // max fee at 100 (100 > 17)
+            Some(MAX_FEE_PER_GAS as u128), // max fee above floor + tip (MIN + 93 > MIN + 10)
             Some(TX_GAS_LIMIT),            // specify gas limit
             Some(Address::random()),
             None,
@@ -2557,7 +2560,7 @@ async fn test_priority_fee_credits_batch_producer_not_header_author() -> eyre::R
             Some(genesis.config.chain_id),
             None,
             Some(PRIORITY_FEE as u128),    // priority at 10
-            Some(MAX_FEE_PER_GAS as u128), // max fee at 100 (100 > 17)
+            Some(MAX_FEE_PER_GAS as u128), // max fee above floor + tip (MIN + 93 > MIN + 10)
             Some(TX_GAS_LIMIT),            // specify gas limit
             Some(Address::random()),
             None,

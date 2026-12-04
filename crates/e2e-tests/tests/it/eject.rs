@@ -31,7 +31,7 @@ use crate::common::{
     generate_new_validator_txs, get_block_number, get_latest_consensus_header_number,
     get_tx_receipt_block, kill_child, loop_epochs, send_owner_tx, start_nodes,
     wait_for_epoch_at_least, wait_for_head_at_least, wait_for_mid_epoch, wait_for_rpc,
-    ProcessGuard, EPOCH_DURATION, INITIAL_STAKE_AMOUNT, NEW_VALIDATOR,
+    ProcessGuard, EPOCH_DURATION, INITIAL_STAKE_AMOUNT, NEW_VALIDATOR, TEST_GAS_PRICE,
 };
 use alloy::{
     primitives::{utils::parse_ether, Bytes},
@@ -702,7 +702,7 @@ async fn test_validator_ejected_from_current_committee_mid_epoch() -> eyre::Resu
     let transfer = governance_wallet.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(recipient),
         parse_ether("1")?,
         Bytes::default(),
@@ -717,7 +717,7 @@ async fn test_validator_ejected_from_current_committee_mid_epoch() -> eyre::Resu
     let follow_up = governance_wallet.create_eip1559_encoded(
         chain,
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(recipient),
         parse_ether("1")?,
         Bytes::default(),
@@ -1084,7 +1084,7 @@ async fn test_committee_member_restarted_mid_epoch_after_ejection() -> eyre::Res
     let transfer = governance_wallet.create_eip1559_encoded(
         chain,
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(recipient),
         parse_ether("1")?,
         Bytes::default(),

@@ -96,10 +96,11 @@ pub struct Cli<Ext: clap::Args + fmt::Debug = NoArgs> {
 impl<Ext: clap::Args + fmt::Debug> Cli<Ext> {
     /// Parsers only the default CLI arguments
     ///
-    /// Seeds reth's process-global defaults first: the clap default for
-    /// `--txpool.max-account-slots` is resolved while the command is built, so seeding after the
-    /// parse would be too late. Prefer this over [`clap::Parser::parse`] for that reason, and note
-    /// that it is generic over `Ext` so an extended binary gets the same defaults as `tn` itself.
+    /// Seeds reth's process-global defaults first: the clap defaults for
+    /// `--txpool.max-account-slots` and `--txpool.minimal-protocol-fee` are resolved while the
+    /// command is built, so seeding after the parse would be too late. Prefer this over
+    /// [`clap::Parser::parse`] for that reason, and note that it is generic over `Ext` so an
+    /// extended binary gets the same defaults as `tn` itself.
     pub fn parse_args() -> Self {
         init_reth_defaults();
         Self::parse()

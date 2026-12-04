@@ -857,7 +857,8 @@ mod tests {
             );
 
             // Make the same transaction affordable before the loop consumes the empty result.
-            // This also proves that an empty build did not remove it from the pool.
+            // This also proves that an empty build did not remove it from the pool. The balance
+            // covers the factory's default 1_000_000 gas at the floor price a thousand times over.
             txpool
                 .update_canonical_state(
                     &batch_builder.last_canonical_update,
@@ -866,7 +867,7 @@ mod tests {
                     vec![ChangedAccount {
                         address: tx_factory.address(),
                         nonce: 0,
-                        balance: U256::from(1_000_000_000_u64),
+                        balance: U256::from(MIN_PROTOCOL_BASE_FEE) * U256::from(1_000_000_000_u64),
                     }],
                 )
                 .await
@@ -1472,7 +1473,7 @@ mod tests {
         )
         .expect("batch builder");
 
-        // expected to be 7 wei for first block
+        // expected to be MIN_PROTOCOL_BASE_FEE for first block
         let gas_price = reth_env.get_gas_price().unwrap();
         let value = U256::from(10).checked_pow(U256::from(18)).expect("1e18 doesn't overflow U256");
 
@@ -1646,7 +1647,7 @@ mod tests {
         )
         .expect("batch builder");
 
-        // expected to be 7 wei for first block
+        // expected to be MIN_PROTOCOL_BASE_FEE for first block
         let gas_price = reth_env.get_gas_price().unwrap();
         let value = U256::from(10).checked_pow(U256::from(18)).expect("1e18 doesn't overflow U256");
 

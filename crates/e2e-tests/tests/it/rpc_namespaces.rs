@@ -7,7 +7,7 @@
 use crate::common::{
     address_from_word, call_rpc, decode_key, get_balance, get_balance_above_with_retry, get_key,
     get_node_info, get_tx_receipt_block, network_advancing, send_tel, start_validator_with_args,
-    ProcessGuard, WEI_PER_TEL,
+    ProcessGuard, TEST_GAS_PRICE, WEI_PER_TEL,
 };
 use jsonrpsee::{
     core::{client::Error as ClientError, traits::ToRpcParams},
@@ -91,7 +91,7 @@ fn test_rpc_namespaces_on_running_validators() -> eyre::Result<()> {
     let recipient = address_from_word("rpc-namespaces");
     let amount = 10 * WEI_PER_TEL;
     let before = get_balance(tracing_node, &recipient.to_string(), RETRIES)?;
-    let tx_hash = send_tel(tracing_node, &key, recipient, amount, 250, 21_000, 0)?;
+    let tx_hash = send_tel(tracing_node, &key, recipient, amount, TEST_GAS_PRICE, 21_000, 0)?;
     get_balance_above_with_retry(tracing_node, &recipient.to_string(), before)?;
     let block = get_tx_receipt_block(tracing_node, &tx_hash)?;
     info!(target: "e2e-test", %tx_hash, block, "transfer landed");

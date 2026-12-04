@@ -35,7 +35,7 @@ use crate::common::{
     acquire_test_permit, assert_epoch_reached, assert_epoch_records_verify, current_epoch,
     drive_light_tx_load, epoch_seconds_remaining, get_block_number, kill_child, node_log_path,
     start_named_observer, start_validator, strip_ansi, wait_for_head_at_least, wait_for_node_mode,
-    ProcessGuard, RPC_REQUEST_TIMEOUT, WEI_PER_TEL,
+    ProcessGuard, RPC_REQUEST_TIMEOUT, TEST_GAS_PRICE, WEI_PER_TEL,
 };
 use alloy::{
     eips::BlockNumberOrTag,
@@ -106,10 +106,6 @@ const EPOCH_RECORD_TIMEOUT_SECS: u64 = 60;
 
 /// Bound on one transaction's receipt.
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Max fee per gas of every transaction the test signs. These networks keep the base fee at the
-/// protocol minimum.
-const GAS_PRICE: u128 = 100;
 
 /// Gas limit of the two contract creations.
 const DEPLOY_GAS: u64 = 5_000_000;
@@ -719,7 +715,7 @@ impl Workload {
                 self.deployer.create_eip1559_encoded(
                     chain.clone(),
                     Some(DEPLOY_GAS),
-                    GAS_PRICE,
+                    TEST_GAS_PRICE,
                     None,
                     U256::ZERO,
                     artifact_bytecode("Stablecoin.json")?.into(),
@@ -730,7 +726,7 @@ impl Workload {
                 self.deployer.create_eip1559_encoded(
                     chain.clone(),
                     Some(DEPLOY_GAS),
-                    GAS_PRICE,
+                    TEST_GAS_PRICE,
                     None,
                     U256::ZERO,
                     proxy_create.into(),
@@ -741,7 +737,7 @@ impl Workload {
                 self.deployer.create_eip1559_encoded(
                     chain.clone(),
                     None,
-                    GAS_PRICE,
+                    TEST_GAS_PRICE,
                     Some(proxy),
                     U256::ZERO,
                     grant.into(),
@@ -796,7 +792,7 @@ impl Workload {
                 self.ring[k].create_eip1559_encoded(
                     chain.clone(),
                     None,
-                    GAS_PRICE,
+                    TEST_GAS_PRICE,
                     Some(to),
                     value,
                     Bytes::new(),
@@ -818,7 +814,7 @@ impl Workload {
                 self.deployer.create_eip1559_encoded(
                     chain.clone(),
                     None,
-                    GAS_PRICE,
+                    TEST_GAS_PRICE,
                     Some(token),
                     U256::ZERO,
                     calldata.into(),
