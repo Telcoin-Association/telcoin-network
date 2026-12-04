@@ -97,8 +97,29 @@ impl NamedChain {
     }
 }
 
+/// Closing section of `node --help` naming the reth transaction-pool flags that parse but do
+/// nothing on Telcoin Network (issue #1384).
+///
+/// A doc comment on the flattened `txpool` field cannot carry this: clap shows no help for a
+/// `#[clap(flatten)]` field. `test_inert_txpool_flags_named_in_long_help` checks that every flag
+/// named here is still registered, so a reth upgrade that renames one fails the test.
+const INERT_TXPOOL_FLAGS_HELP: &str = "\
+Transaction-pool flags with no effect on Telcoin Network:
+  Blob pool: --txpool.blobpool-max-count, --txpool.blobpool-max-size,
+    --txpool.blob-cache-size, --txpool.max-cached-entries, --blobpool.pricebump and
+    --txpool.disable-blobs-support. The pool rejects blob (EIP-4844) transactions, so blob
+    support is always off. As in reth, --txpool.disable-blobs-support cannot be passed with
+    the first three or with --blobpool.pricebump.
+  Local transaction backup: --txpool.transactions-backup (alias --txpool.journal) and
+    --txpool.disable-transactions-backup (alias --txpool.disable-journal), which cannot be
+    passed together. The pool is held in memory only; nothing is saved or restored across a
+    restart.
+  --txpool.no-local-transactions-propagation: no transaction enters the pool with local
+    origin, and the node does not gossip transactions over devp2p.";
+
 /// Start the node
 #[derive(Debug, Parser)]
+#[command(after_long_help = INERT_TXPOOL_FLAGS_HELP)]
 pub struct NodeCommand<Ext: clap::Args + fmt::Debug = NoArgs> {
     /// Join a named telcoin network (for instance test or main net).
     #[arg(long, value_name = "NAMED_TN_NETWORK", verbatim_doc_comment)]
@@ -1150,6 +1171,42 @@ mod tests {
         assert!(!command.render_help().to_string().contains("--allow-faucet-on-chain"));
         assert!(command.render_long_help().to_string().contains("--allow-faucet-on-chain"));
         Ok(())
+    }
+
+    /// `node --help` names every inert transaction-pool flag (issue #1384), and each name is
+    /// still a flag the command registers, so the text cannot go stale on a reth upgrade.
+    #[test]
+    fn test_inert_txpool_flags_named_in_long_help() {
+        use clap::CommandFactory as _;
+
+        const INERT: [&str; 11] = [
+            "txpool.blobpool-max-count",
+            "txpool.blobpool-max-size",
+            "txpool.blob-cache-size",
+            "txpool.max-cached-entries",
+            "blobpool.pricebump",
+            "txpool.disable-blobs-support",
+            "txpool.transactions-backup",
+            "txpool.journal",
+            "txpool.disable-transactions-backup",
+            "txpool.disable-journal",
+            "txpool.no-local-transactions-propagation",
+        ];
+        let mut command = NodeCommand::<NoArgs>::command();
+        let registered: Vec<&str> = command
+            .get_arguments()
+            .flat_map(|arg| {
+                arg.get_long().into_iter().chain(arg.get_all_aliases().into_iter().flatten())
+            })
+            .collect();
+        for flag in INERT {
+            assert!(registered.contains(&flag), "--{flag} is no longer a node flag");
+        }
+        let help = command.render_long_help().to_string();
+        for flag in INERT {
+            assert!(help.contains(&format!("--{flag}")), "--{flag} missing from node --help");
+        }
+        assert!(!command.render_help().to_string().contains("no effect on Telcoin Network"));
     }
 
     /// An empty value reads as unset; booleans parse as clap's boolish parser does, in any case;
