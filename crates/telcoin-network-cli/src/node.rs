@@ -108,12 +108,14 @@ Transaction-pool flags with no effect on Telcoin Network:
   Blob pool: --txpool.blobpool-max-count, --txpool.blobpool-max-size,
     --txpool.blob-cache-size, --txpool.max-cached-entries, --blobpool.pricebump and
     --txpool.disable-blobs-support. The pool rejects blob (EIP-4844) transactions, so blob
-    support is always off.
+    support is always off. As in reth, --txpool.disable-blobs-support cannot be passed with
+    the first three or with --blobpool.pricebump.
   Local transaction backup: --txpool.transactions-backup (alias --txpool.journal) and
-    --txpool.disable-transactions-backup. The pool is held in memory only; nothing is saved
-    or restored across a restart.
-  --txpool.no-local-transactions-propagation: the node never gossips transactions over
-    devp2p, so the flag changes nothing.";
+    --txpool.disable-transactions-backup (alias --txpool.disable-journal), which cannot be
+    passed together. The pool is held in memory only; nothing is saved or restored across a
+    restart.
+  --txpool.no-local-transactions-propagation: no transaction enters the pool with local
+    origin, and the node does not gossip transactions over devp2p.";
 
 /// Start the node
 #[derive(Debug, Parser)]
@@ -1148,7 +1150,7 @@ mod tests {
     fn test_inert_txpool_flags_named_in_long_help() {
         use clap::CommandFactory as _;
 
-        const INERT: [&str; 10] = [
+        const INERT: [&str; 11] = [
             "txpool.blobpool-max-count",
             "txpool.blobpool-max-size",
             "txpool.blob-cache-size",
@@ -1158,6 +1160,7 @@ mod tests {
             "txpool.transactions-backup",
             "txpool.journal",
             "txpool.disable-transactions-backup",
+            "txpool.disable-journal",
             "txpool.no-local-transactions-propagation",
         ];
         let mut command = NodeCommand::<NoArgs>::command();

@@ -593,13 +593,13 @@ namespace, the limits, and how to check what a node serves.
 | `--txpool.max-account-slots` | `256`   | Max pending transactions per sender. Telcoin Network raises Reth's default of 16 to 256; any explicit value is honored, including 16 |
 | `--txpool.minimal-protocol-fee` | `10000000000` | Lowest fee cap, in wei, of a transaction the pool admits. Telcoin Network raises Reth's default of 7 wei to the protocol's minimum base fee: 10 gwei, or 7 wei in an `adiri` build. Any explicit value is honored with no clamp; a value below the minimum base fee admits transactions that a worker on the EIP-1559 fee strategy never includes |
 
-`tn node --help` lists every Reth transaction-pool flag, but these parse and have no effect:
+`tn node --help` lists every Reth transaction-pool flag, but each of these parses and has no effect:
 
 | Flags | Why they do nothing |
 | ----- | ------------------- |
-| `--txpool.blobpool-max-count`, `--txpool.blobpool-max-size`, `--txpool.blob-cache-size`, `--txpool.max-cached-entries`, `--blobpool.pricebump`, `--txpool.disable-blobs-support` | The pool rejects blob (EIP-4844) transactions, so blob support is always off |
-| `--txpool.transactions-backup` (alias `--txpool.journal`), `--txpool.disable-transactions-backup` | The pool is held in memory only; nothing is saved or restored across a restart (#415) |
-| `--txpool.no-local-transactions-propagation` | The node never gossips transactions over devp2p |
+| `--txpool.blobpool-max-count`, `--txpool.blobpool-max-size`, `--txpool.blob-cache-size`, `--txpool.max-cached-entries`, `--blobpool.pricebump`, `--txpool.disable-blobs-support` | The pool rejects blob (EIP-4844) transactions, so blob support is always off. As in Reth, `--txpool.disable-blobs-support` cannot be passed with the first three or with `--blobpool.pricebump` |
+| `--txpool.transactions-backup` (alias `--txpool.journal`), `--txpool.disable-transactions-backup` (alias `--txpool.disable-journal`) | The pool is held in memory only; nothing is saved or restored across a restart (#415). The two flags cannot be passed together |
+| `--txpool.no-local-transactions-propagation` | No transaction enters the pool with local origin, and the node does not gossip transactions over devp2p |
 
 ## Networking
 
