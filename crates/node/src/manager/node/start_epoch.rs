@@ -727,8 +727,8 @@ where
     ///
     /// Each also drops its batch topic (#1459). A swarm subscribed while its id was active would
     /// otherwise keep that epoch's publisher allowlist and relay batches from validators who have
-    /// since left the committee, with no worker node to deliver them to. Dropping a topic the
-    /// swarm never joined does nothing.
+    /// since left the committee, with no worker node to deliver them to. A dropped topic is
+    /// logged at debug; dropping a topic the swarm never joined does nothing and logs nothing.
     async fn publish_inactive_worker_windows(
         &self,
         consensus_config: &ConsensusConfig<DB>,
@@ -757,13 +757,20 @@ where
                         epoch_task_spawner,
                         consensus_config.network_config().admission().refresh_interval(),
                     );
+                    let worker_id = handle.worker_id();
                     let batch_topic = tn_config::LibP2pConfig::worker_batch_topic(
                         consensus_config.chain_id(),
-                        handle.worker_id(),
+                        worker_id,
                     );
                     async move {
                         window.await?;
-                        handle.inner_handle().unsubscribe(batch_topic).await?;
+                        if handle.inner_handle().unsubscribe(batch_topic).await? {
+                            debug!(
+                                target: "epoch-manager",
+                                worker_id,
+                                "dropped the batch topic of a worker outside the committee's worker range"
+                            );
+                        }
                         Ok::<_, eyre::Report>(())
                     }
                 }),
