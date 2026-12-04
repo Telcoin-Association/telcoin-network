@@ -1738,11 +1738,16 @@ image_binary() {
 # example through a workspace-root build, which "Build Features" does not show. Other
 # components are not checked.
 check_no_fork_overrides() {
-    local bin=$1 found
+    local bin=$1 matches found rc=0
     if [ "$C_NAME" != node ]; then return 0; fi
-    found=$(LC_ALL=C grep -aoE 'TN_[A-Z_]+_FORK_EPOCH' "$bin" | LC_ALL=C sort -u | tr '\n' ' ') || true
-    [ -z "$found" ] ||
-        die 1 "$bin reads the test-only fork-epoch overrides ${found% }: tn-types' test-utils feature reached the release build"
+    # grep exits 1 when nothing matches, the passing case; any other failure (2 when the binary
+    # cannot be read) refuses, so the check never passes a binary it did not read.
+    matches=$(LC_ALL=C grep -aoE 'TN_[A-Z_]+_FORK_EPOCH' "$bin") || rc=$?
+    [ "$rc" -le 1 ] ||
+        die 1 "cannot check $bin for the test-only fork-epoch overrides: grep exited $rc"
+    if [ -z "$matches" ]; then return 0; fi
+    found=$(printf '%s\n' "$matches" | LC_ALL=C sort -u | tr '\n' ' ')
+    die 1 "$bin reads the test-only fork-epoch overrides ${found% }: tn-types' test-utils feature reached the release build"
 }
 
 # verify step (i): the image's long version names this release's version, commit and channel
