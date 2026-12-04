@@ -31,18 +31,9 @@ Example values are illustrative; field names and types match what the node retur
 
 ## Not supported
 
-The node registers more `debug_*` method names than the ones above, and none of the others does useful work on Telcoin Network. [debug\_getBadBlocks](debug_getbadblocks.md) is served but always returns `[]`, because the execution engine never reports a bad block (tracked in [#1590](https://github.com/Telcoin-Association/telcoin-network/issues/1590)).
+The node serves only the methods above. [debug\_getBadBlocks](debug_getbadblocks.md) is served but always returns `[]`, because the execution engine never reports a bad block (tracked in [#1590](https://github.com/Telcoin-Association/telcoin-network/issues/1590)).
 
-### Methods that return an error
-
-| Method | Response |
-| --- | --- |
-| `debug_getBlockAccessList` | Error `-32603` `unimplemented` |
-| `debug_traceChain` | Error `-32603` `unimplemented` |
-
-### Methods registered as no-ops
-
-These 41 methods accept their parameters and return success without doing anything. Each returns `null`, except `debug_seedHash`, which returns the zero hash `0x0000000000000000000000000000000000000000000000000000000000000000`. A success response does not mean the action happened. `debug_setHead` in particular returns `null` and leaves the chain head where it was, so a script that calls it to rewind the node reports success while the node keeps its chain.
+Every other `debug_*` method answers error `-32601` "Method not found". That includes the 43 methods below, which reth implements but which do nothing on Telcoin Network: 41 of them accept their parameters and return success without acting, and `debug_getBlockAccessList` and `debug_traceChain` return `unimplemented`. The node removes them so that a client cannot read a no-op's `null` as success. Earlier releases served them, so a script that called `debug_setHead` to rewind the node got `null` while the node kept its chain. `debug_executePayload` also answers "Method not found": reth declares it in a separate API that the node never registers.
 
 | Method | What geth does with it |
 | --- | --- |
@@ -59,6 +50,7 @@ These 41 methods accept their parameters and return success without doing anythi
 | `debug_freezeClient` | Freezes the client temporarily |
 | `debug_gcStats` | Returns garbage-collection statistics |
 | `debug_getAccessibleState` | Finds the first block with state on disk |
+| `debug_getBlockAccessList` | Returns the block-level access list of a block (EIP-7928) |
 | `debug_getModifiedAccountsByHash` | Lists the accounts changed between two blocks, by hash |
 | `debug_getModifiedAccountsByNumber` | Lists the accounts changed between two blocks, by number |
 | `debug_goTrace` | Writes a Go runtime trace to disk |
@@ -82,16 +74,9 @@ These 41 methods accept their parameters and return success without doing anythi
 | `debug_stopGoTrace` | Stops the Go runtime trace |
 | `debug_storageRangeAt` | Pages through a contract's storage at a transaction |
 | `debug_traceBadBlock` | Traces a block from the bad-block list |
+| `debug_traceChain` | Traces every block in a range |
 | `debug_verbosity` | Sets the log level |
 | `debug_vmodule` | Sets a per-module log pattern |
 | `debug_writeBlockProfile` | Writes a goroutine blocking profile to a file |
 | `debug_writeMemProfile` | Writes an allocation profile to a file |
 | `debug_writeMutexProfile` | Writes a mutex profile to a file |
-
-### Not registered
-
-| Method | Response |
-| --- | --- |
-| `debug_executePayload` | Error `-32601` "Method not found": reth declares it in a separate API that the node never registers |
-
-Tracked in [#1591](https://github.com/Telcoin-Association/telcoin-network/issues/1591).
