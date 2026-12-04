@@ -328,6 +328,7 @@ docker logout ghcr.io
 - `IMAGE_DIGEST` names an image in the tag's package, `tn-testnet` for an Adiri tag and `tn-mainnet` for a mainnet tag, each `IMAGE_DIGEST-<service>` names an image in that service's package, each matches what its package serves for the tag, and its manifest lists it before any signature is counted;
 - each tarball holds exactly the four expected files in its directory;
 - the binary in each tarball is byte-identical to the one in its image pulled by digest;
+- the node's binary holds none of the test-only `TN_*_FORK_EPOCH` fork-epoch override names, which only a build with `tn-types/test-utils` compiles in; `release-build` runs the same check before it pushes the image;
 - `--version` in the node's image shows the version and the tagged commit, and its `Build Features` line is empty for a mainnet tag and, for an Adiri tag, lists `adiri` and at most `faucet` besides, which `adiri` implies;
 - `--version` in each edge service's image prints exactly two lines and nothing else, `tn-worker-gateway Version: 0.17.0` (`tn-node-record-api Version: 0.17.0` for the node-record API) and `Commit SHA:` with the full tagged commit, so no `Build Features` line; `release-build` runs the same `--version` checks before it pushes the images.
 
