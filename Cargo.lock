@@ -10366,6 +10366,7 @@ dependencies = [
  "eyre",
  "fdlimit",
  "futures",
+ "http-body-util",
  "humantime",
  "hyper",
  "hyper-util",
