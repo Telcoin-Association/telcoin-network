@@ -19,6 +19,10 @@ ENV CARGO_PROFILE_RELEASE_STRIP=true
 # linker on the node binary's final link. Set through RUSTFLAGS rather than a per-target linker
 # so it applies to amd64 and arm64 builds alike; gcc 12 on bookworm accepts -fuse-ld=mold for
 # both. mold emits standard ELF, so the binary behaves the same. Docker builds only.
+# RUSTFLAGS from the environment replaces, rather than extends, any build.rustflags or
+# target.<triple>.rustflags in .cargo/config.toml, for every crate and build script in this
+# build. That config sets only profiles today; a rustflags entry added there must be repeated
+# here or Docker builds silently drop it.
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 
 WORKDIR /usr/src/telcoin-network
