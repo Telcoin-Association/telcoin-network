@@ -367,7 +367,8 @@ where
         } else if exec_epoch + 1 == epoch {
             // This check is a little hand-wavy, basically if we don't have the number (i.e.
             // checking a cert) then we let the next epoch early rounds through. Having the
-            // number is better.  Note we will seen 1/3 + 1 (min) certs to here.
+            // number is better: a consensus result passes one only after f + 1 distinct
+            // committee members signed it.
             // Also, these checks for certs are probably not 100% needed anyway...
             // observation only: how far this node trails the committee in an epoch it has not
             // executed any of yet
@@ -767,9 +768,12 @@ where
                         // The signature is valid: report Accept before downstream work (#1772).
                         pending.accept().await;
                         // f + 1 distinct committee signers guarantee at least one honest one under
-                        // `n >= 3f + 1`. `n.div_ceil(3)` is `(n - 1) / 3 + 1`, the same value as
-                        // `Committee::validity_threshold` with one vote per member. `n / 3 + 1`
-                        // asked for f + 2 when `n` is a multiple of 3 (issue #646).
+                        // `n >= 3f + 1`. For a non-empty set, `n.div_ceil(3)` is `(n - 1) / 3 + 1`,
+                        // the same value as `Committee::validity_threshold` with one vote per
+                        // member. An empty set gives 0 where `validity_threshold` floors at 1, but
+                        // the membership check above refuses every signer then, so this line is
+                        // never reached. `n / 3 + 1` asked for f + 2 when `n` is a multiple of 3
+                        // (issue #646).
                         enough_sigs = committee.len().div_ceil(3);
                         // The tally map is hard-capped so a flood of validly-signed but non-quorum
                         // results cannot grow it without bound. The cap SCALES with committee size

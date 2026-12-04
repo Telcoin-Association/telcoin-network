@@ -3688,10 +3688,10 @@ fn signed_consensus_gossip(
     GossipMessage { source: None, data, sequence_number: None, topic }
 }
 
-/// A quorum (`f + 1`) of distinct validators signing the same consensus result must cause
-/// the handler to publish it, and not before. This also pins the entry-creation path: the
-/// very first signature must be recorded (a regression here would mean a quorum is never
-/// reached and the result is never published).
+/// The validity threshold (`f + 1`) of distinct validators signing the same consensus result
+/// must cause the handler to publish it, and not before. This also pins the entry-creation
+/// path: the very first signature must be recorded (a regression here would mean the threshold
+/// is never reached and the result is never published).
 #[tokio::test]
 async fn test_consensus_result_publishes_on_quorum() -> eyre::Result<()> {
     let temp_dir = TempDir::new().unwrap();
@@ -3779,8 +3779,8 @@ async fn test_consensus_result_publishes_at_f_plus_one_when_size_is_multiple_of_
     Ok(())
 }
 
-/// Feed a quorum (`f + 1`) of distinct fixture signers of one consensus result through the
-/// handler, in committee order.
+/// Feed the validity threshold (`f + 1`) of distinct fixture signers of one consensus result
+/// through the handler, in committee order.
 async fn gossip_consensus_result_quorum(
     handler: &RequestHandler<MemDatabase>,
     committee: &CommitteeFixture<MemDatabase>,
