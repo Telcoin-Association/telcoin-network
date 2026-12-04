@@ -96,18 +96,19 @@ async fn test_multi_worker_proposed_header_payload() -> eyre::Result<()> {
 /// A header off the REAL proposer path carries a seed signature that verifies against THAT header's
 /// own `(epoch, round)`.
 ///
-/// [`EpochSeedMessage::new(epoch, round, ..)`](tn_types::EpochSeedMessage::new) and
-/// [`Header::new(author, round, epoch, ..)`](tn_types::Header::new) sit three lines apart in
-/// [`Proposer::propose_header`] and take the same two `u32`s in OPPOSITE order, so transposing
-/// either pair compiles clean. The consequence is severe and silent locally: every honest voter
-/// would reject every header this node authors, while the node itself sees nothing wrong.
+/// [`EpochSeedMessage::new(epoch, round, ..)`](tn_types::EpochSeedMessage::new) in
+/// [`Proposer::propose_header`] takes epoch and round as two positional `u32`s, so transposing
+/// them compiles clean. ([`Header::new`](tn_types::Header::new) takes them by name through
+/// [`HeaderParams`](tn_types::HeaderParams), so its half of the hazard is gone.) The consequence
+/// is severe and silent locally: every honest voter would reject every header this node authors,
+/// while the node itself sees nothing wrong.
 ///
-/// Catches: transposing either argument pair, and signing any round other than the one being
-/// proposed (a hard-coded round, or a round cached once per epoch as the pre-round-binding code
-/// did). Every other seed test in the tree drives the fixture header builder, which stamps its own
-/// signature and never reaches `propose_header`, so nothing else covers this. The expectation is
-/// rebuilt from the values the PROPOSED header reports, so a transposition at either call site
-/// leaves the signature verifying against nothing.
+/// Catches: transposing the seed-message arguments, and signing any round other than the one
+/// being proposed (a hard-coded round, or a round cached once per epoch as the pre-round-binding
+/// code did). Every other seed test in the tree drives the fixture header builder, which stamps
+/// its own signature and never reaches `propose_header`, so nothing else covers this. The
+/// expectation is rebuilt from the values the PROPOSED header reports, so a transposition leaves
+/// the signature verifying against nothing.
 #[tokio::test]
 async fn test_proposed_header_seed_signature_binds_its_own_epoch_and_round() {
     use futures::StreamExt as _;

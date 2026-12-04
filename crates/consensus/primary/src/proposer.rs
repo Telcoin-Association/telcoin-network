@@ -37,8 +37,8 @@ use tn_storage::{tables::LastProposed, ProposerStore};
 use tn_types::{
     forks::{seed_signature_active, subsecond_timestamp_active},
     now_ms, AuthorityIdentifier, BlockHash, BlockNumHash, BlockNumber, Certificate, Committee,
-    Database, Epoch, EpochDigest, EpochSeedMessage, Hash as _, Header, HeaderDigest, Noticer,
-    Round, TaskManager, TaskSpawner, TnReceiver, TnSender, VotingPower, WorkerId,
+    Database, Epoch, EpochDigest, EpochSeedMessage, Hash as _, Header, HeaderDigest, HeaderParams,
+    Noticer, Round, TaskManager, TaskSpawner, TnReceiver, TnSender, VotingPower, WorkerId,
 };
 use tokio::{
     sync::oneshot,
@@ -465,16 +465,16 @@ impl<DB: Database> Proposer<DB> {
         // synchronous: the ring's read guard is released before the next await
         let exec = exec_inputs.choose(consensus_bus);
 
-        let header = Header::new(
+        let header = Header::new(HeaderParams {
             author,
-            current_round,
-            current_epoch,
-            digests.iter().map(|m| (m.digest, m.worker_id)).collect(),
-            parents.iter().map(|x| x.header().digest()).collect(),
-            exec.block,
+            round: current_round,
+            epoch: current_epoch,
+            payload: digests.iter().map(|m| (m.digest, m.worker_id)).collect(),
+            parents: parents.iter().map(|x| x.header().digest()).collect(),
+            latest_execution_block: exec.block,
             seed_signature,
             created_at,
-        );
+        });
 
         // a digest's wait ends here, once the header carrying it exists, and one clock read keeps
         // the waits below comparable; a header without digests has no wait to report and records
