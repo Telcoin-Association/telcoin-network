@@ -948,6 +948,11 @@ impl hyper::body::Body for HeldAnswer {
 /// the cap before this runs, and hyper never yields more than the declared
 /// length. A chunked body's buffer grows as it arrives, and the body limit
 /// refuses it once it passes `--max-request-bytes`.
+///
+/// The buffer's spare capacity is released before it becomes `Bytes`. A
+/// chunked body's buffer grows by doubling, and `Bytes::from(Vec)` keeps the
+/// whole allocation when the length is short of the capacity, so the body,
+/// held until the upstream answers, could otherwise pin up to twice its length.
 async fn read_body(request: Request) -> Result<Bytes, Response> {
     let declared = request.body().size_hint().exact().and_then(|len| usize::try_from(len).ok());
     let mut body = Vec::with_capacity(declared.unwrap_or_default());
@@ -955,7 +960,7 @@ async fn read_body(request: Request) -> Result<Bytes, Response> {
     while let Some(chunk) = chunks.next().await {
         body.extend_from_slice(&chunk.map_err(reject_body)?);
     }
-    Ok(Bytes::from(body))
+    Ok(Bytes::from(body.into_boxed_slice()))
 }
 
 /// Answer a body that could not be read whole: `413` when it passed the body
