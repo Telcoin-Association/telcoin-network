@@ -762,12 +762,13 @@ const BOUNDARY_WINDOW_RECOVERY_SECS: u64 = 120;
 
 /// Epoch duration (seconds) for [`test_restarts_cohort_exits_in_epoch_zero_boundary_window`]. The
 /// hook stops every validator at epoch 0's close, so epoch 0 must last until all four serve RPC
-/// and the test has seen epoch 0 on validator-1.
-const EPOCH_ZERO_WINDOW_SECS: u32 = 30;
+/// and the test has seen epoch 0 on validator-1, both from a cold boot. 40 s leaves room for a
+/// loaded runner, and a slower boot fails loudly on the `already in epoch` check.
+const EPOCH_ZERO_WINDOW_SECS: u32 = 40;
 
 /// How long the cohort restarted from epoch 0's boundary window gets to reach epoch 2: six epochs'
 /// worth for two closes.
-const EPOCH_ZERO_WINDOW_RECOVERY_SECS: u64 = 180;
+const EPOCH_ZERO_WINDOW_RECOVERY_SECS: u64 = 240;
 
 /// The test-utils hook that stops a node at the live close of the named epoch, after the closing
 /// block is executed and before the epoch record is written (`tn_types::test_hooks`).
@@ -1271,7 +1272,9 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
         wait_for_node_mode(url, NodeMode::CvvActive)?;
     }
     assert_epoch_records_verify(&endpoints, 0..=e + 1, BOUNDARY_WINDOW_RECORD_SECS).await?;
-    // a rebuilt record is the one the network certified: every node serves one record per epoch
+    // a rebuilt record is the one the network certified: every node serves one record per epoch.
+    // The check above already waited for each of these records on each node, so every fetch here
+    // returns at once.
     for epoch in 0..=e + 1 {
         let mut digests = BTreeSet::new();
         for url in &rpc_urls {
