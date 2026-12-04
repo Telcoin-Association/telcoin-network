@@ -1,0 +1,14 @@
+---
+name: node-Qz6YhgHTCLe
+bls_public_key: rPwCrtD2DfgTm3wk8SrbXkHF14ovQwc7cANDW5Yg47qPWQZFqfaunyzp8APDPyxUxosx6TXKMkGVN7MjqYJUyVeNq4BamJxz8QAMgSRgqRy8dyb9p8LirohGiVcHrvCS7QC
+p2p_info:
+  primary:
+    network_address: /ip4/18.214.146.113/udp/49590/quic-v1/p2p/12D3KooWS2pYGNeguLGy4zAAYRxyjrZGKf8PXNEjTy2Nh7JzJtxB
+    network_key: 4XTTMHMWC7X7mWhQd6ecafTrotTCvoL7qeaqyCBS8jLvXGfjH
+    rpc: ~
+  workers:
+    - network_address: /ip4/18.214.146.113/udp/49594/quic-v1/p2p/12D3KooWBkJVCXXrD5JpcM4YQkk97a6mc7qZvLKYusLsAAUy5MC1
+      network_key: 4XTTM34z93fzvpSSUe1WxXndyGAkS5nq23Yvne5kdCQ6W37y7
+      rpc: ~
+execution_address: "0x000000000000000000000000000007a00005eed0"
+proof_of_possession: 5idCg3RRGAG192KtqM7ykweUJTUZjoubTSNR8K5ooDWzAx2iAkNGrNHtFgeqoBzHBv

@@ -321,6 +321,7 @@ mod tests {
     use crate::evm::precompile_test_utils::*;
     use alloy::sol_types::{SolCall, SolEvent};
     use tn_config::GOVERNANCE_SAFE_ADDRESS;
+    use tn_types::{Genesis, B256, MAINNET_GENESIS};
 
     #[test]
     fn test_input_too_short() {
@@ -664,6 +665,37 @@ mod tests {
         let (before, flag, after) = decode_gas_probe(&result);
         assert_eq!(flag, U256::from(1));
         assert!(after > before / 2, "a served sub-call keeps its unspent gas: {after} of {before}");
+    }
+
+    /// The committed mainnet genesis records the 100,000,000,000 TEL total supply in the slot
+    /// `totalSupply()` reads, [`TOTAL_SUPPLY_SLOT`] of [`TELCOIN_PRECOMPILE_ADDRESS`].
+    ///
+    /// tn-contracts' generator writes the value into slot 100 of the account's entry in
+    /// `precompile-config.yaml`. `mainnet_genesis_balances_sum_to_the_tel_total_supply` in
+    /// `telcoin-network-cli` holds the genesis balances to that slot under a restated slot number,
+    /// so it cannot see a change to this module's private constant. This is the test that fails
+    /// if [`TOTAL_SUPPLY_SLOT`] moves without the generator and the genesis following.
+    #[test]
+    fn mainnet_genesis_holds_the_total_supply_in_the_total_supply_slot() {
+        let genesis: Genesis = serde_yaml::from_str(MAINNET_GENESIS)
+            .expect("embedded mainnet genesis.yaml must deserialize");
+        let total_supply_word = genesis
+            .alloc
+            .get(&TELCOIN_PRECOMPILE_ADDRESS)
+            .and_then(|account| account.storage.as_ref())
+            .and_then(|storage| storage.get(&B256::from(TOTAL_SUPPLY_SLOT)))
+            .map(|word| U256::from_be_bytes(word.0));
+
+        let expected = U256::from(100_000_000_000u128) * U256::from(10).pow(U256::from(18));
+        assert_eq!(
+            total_supply_word,
+            Some(expected),
+            "mainnet genesis must hold the 100,000,000,000 TEL total supply in wei in slot \
+             {TOTAL_SUPPLY_SLOT} of the TEL precompile account {TELCOIN_PRECOMPILE_ADDRESS}, the \
+             slot totalSupply() reads (left: what it holds). A move of TOTAL_SUPPLY_SLOT needs the \
+             same move in tn-contracts' generator and in TEL_TOTAL_SUPPLY_SLOT of \
+             telcoin-network-cli's genesis tests, then a regeneration of chain-configs/mainnet"
+        );
     }
 
     /// Assert a gas probe recorded a refused sub-call: a zero success flag, and a caller left
