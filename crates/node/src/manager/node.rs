@@ -1369,7 +1369,10 @@ where
             )?;
             // This in-memory anchor is neither persisted nor signed. It is replaced at epoch 0's
             // close, by a peer's certified record 0, or, for a node that starts in epoch 1, by the
-            // record 0 that epoch's entry rebuilds from the closing block.
+            // record 0 that epoch's entry rebuilds from the closing block. Until then a downloaded
+            // record 1 is checked against the anchor's digest and refused. That is harmless: the
+            // startup sync stores records in order, so record 0 replaces the anchor before
+            // record 1 is checked.
             self.consensus_chain.epochs().save_dummy_epoch0(anchor).await?;
         }
 
