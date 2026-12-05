@@ -77,8 +77,9 @@ const RESTART_EPOCH_DURATION: u64 = 40;
 
 /// Genesis epoch duration (seconds) for the mid-epoch restart regression's warmup epochs.
 ///
-/// The warmup epochs before the sequence epoch have one job: produce and certify epoch record 0,
-/// which the kill gate requires the kill target to serve. Genesis seeds ONE duration for every
+/// The warmup epochs before the sequence epoch have one job: carry the chain past epoch 0, whose
+/// committee comes from the genesis committee file rather than from a closing block, so the
+/// sequence runs in an epoch whose entry reads are pinned. Genesis seeds ONE duration for every
 /// epoch, so without a second lever the warmup would pay the 40s that only the sequence epoch
 /// needs; instead genesis seeds this short duration and the test's startup `upgradeStakeVersion`
 /// restores [`RESTART_EPOCH_DURATION`] from the next epoch opening on. 8s sits above the
@@ -523,14 +524,6 @@ async fn test_validator_ejected_from_current_committee_mid_epoch() -> eyre::Resu
     assert_eq!(registry.getEligibleValidatorCount().call().await?, U256::from(5));
     info!(target: "eject-test", epoch = baseline_snap.epoch_id, "victim baseline verified");
 
-    // Before killing the observer, require ITS datadir to hold the certified epoch-0 record.
-    // `save_dummy_epoch0` is in-memory only, so a node killed after executing the epoch-0
-    // closing block but before persisting the real record 0 cannot restart (`run_epoch` exits:
-    // "We have epoch 0 in our database if we are past epoch 0"). That crash window is a
-    // pre-existing product issue orthogonal to the ejection fix under test; gating the kill on
-    // the observer serving certified record 0 keeps this test deterministic.
-    fetch_verified_epoch_record(&endpoints[5].http_url, 0, EPOCH_DURATION * 6).await?;
-
     // ---- Kill the observer (datadir preserved for the later restart) ----
     let mut observer_child = guard.take(5).ok_or_else(|| eyre::eyre!("no observer process"))?;
     kill_child(&mut observer_child);
@@ -772,10 +765,10 @@ async fn test_validator_ejected_from_current_committee_mid_epoch() -> eyre::Resu
 ///   the next epoch), and every wait re-checks that epoch E is still current, failing loudly as
 ///   "premise broken" if the sequence straddles a boundary.
 /// - TWO-DURATION SCHEDULE: genesis seeds the short [`RESTART_WARMUP_EPOCH_DURATION`] (warmup
-///   epochs exist only to get record 0 certified for the kill gate); a governance
-///   `upgradeStakeVersion` submitted at startup restores the 40s sequence duration, and the test
-///   enters the first epoch observed running it. Only the sequence epoch pays for the ~29s
-///   sequence. Bonus coverage: no other e2e test exercises `upgradeStakeVersion` end to end.
+///   epochs exist only to carry the chain past epoch 0); a governance `upgradeStakeVersion`
+///   submitted at startup restores the 40s sequence duration, and the test enters the first epoch
+///   observed running it. Only the sequence epoch pays for the ~29s sequence. Bonus coverage: no
+///   other e2e test exercises `upgradeStakeVersion` end to end.
 ///
 /// The detectors, in order: (a) the restarted node's consensus height re-advances past
 /// everything it could have held at death — commits it can only acquire by verifying the
@@ -832,22 +825,6 @@ async fn test_committee_member_restarted_mid_epoch_after_ejection() -> eyre::Res
     wait_for_rpc(&provider).await?;
     let registry = ConsensusRegistry::new(CONSENSUS_REGISTRY_ADDRESS, &provider);
 
-    // ---- Kill gate, spawned concurrently: certified record 0 on the kill target ----
-    // Before killing validator-2, require ITS datadir to hold the certified epoch-0 record.
-    // `save_dummy_epoch0` is in-memory only, so a node killed after executing the epoch-0
-    // closing block but before persisting the real record 0 cannot restart (`run_epoch` exits:
-    // "We have epoch 0 in our database if we are past epoch 0"). That crash window is a
-    // pre-existing product issue orthogonal to the pinning fix under test; gating the kill on
-    // the kill target serving certified record 0 keeps this test deterministic. Spawned here and
-    // awaited before the sequence epoch is entered, so certification overlaps the warmup work
-    // below and its latency can never land inside the measured sequence budget. The ceiling is
-    // 3x the sequence duration because its clock starts at process launch, so it must cover
-    // multi-process cold boot as well as warmup-epoch certification.
-    let record0_url = endpoints[1].http_url.clone();
-    let record0_gate = tokio::spawn(async move {
-        fetch_verified_epoch_record(&record0_url, 0, RESTART_EPOCH_DURATION * 3).await
-    });
-
     // ---- Restore the sequence duration on chain, concurrently with warmup ----
     // Genesis seeded every epoch with the short warmup duration; store the 40s sequence config
     // now. Each epoch opened after the receipt stamps the new duration, so the entry wait below
@@ -865,12 +842,6 @@ async fn test_committee_member_restarted_mid_epoch_after_ejection() -> eyre::Res
         epoch = upgrade_epoch,
         "sequence duration stored on chain"
     );
-
-    // ---- Kill gate due: the record-0 fetch spawned above must deliver before the sequence ----
-    // Awaited here rather than at the kill site: any gate latency lands in the warmup phase
-    // (or eats runway the budget guard below still observes and falls back on), and a gate
-    // failure aborts the test before the irreversible governance burn.
-    record0_gate.await??;
 
     // ---- Enter epoch E: the first epoch running the restored sequence duration ----
     // The poll observes the boundary within its cadence, so entry is fresh; the budget guard

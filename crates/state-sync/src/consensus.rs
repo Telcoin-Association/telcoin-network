@@ -298,11 +298,19 @@ async fn get_consensus_output<DB: TNDatabase>(
 /// the highest complete epoch seen here, as a fetcher does after a download, so the stream task
 /// replays those packs locally. The stream stops at the first missing output and drains the rest
 /// once a requested pack below fills it.
+///
+/// Epoch 0 is not requested while its only record is the in-memory dummy. The dummy names no
+/// final header, so no peer can serve a pack for it. `current_fetch_epoch` stays at 0, and a later
+/// call requests the pack once the real record 0 is stored: a peer's certified copy, epoch 0's
+/// close, or the rebuild when the node enters epoch 1 (#1856).
 async fn request_epochs(
     current_fetch_epoch: &mut Epoch,
     consensus_chain: &ConsensusChain,
     consensus_bus: &ConsensusBusApp,
 ) {
+    if *current_fetch_epoch == 0 && consensus_chain.epochs().contains_dummy_epoch0().await {
+        return;
+    }
     // If we still have epochs to fetch then add to the queue until we are out of epoch records.
     // For epoch 0: `saturating_sub(1)` yields 0, so record_by_epoch(0) would return the
     // *real* epoch-0 record- use a synthetic epoch record instead.
@@ -580,9 +588,10 @@ pub async fn spawn_fetch_consensus(
                         }
                         break;
                     }
-                    // The epoch record may have been a dummy (final_consensus.number=0)
-                    // when first queued at startup. Refresh from DB so subsequent
-                    // retries use the real signed cert if it has since arrived.
+                    // Producers do not queue epoch 0 while only the dummy record is stored
+                    // (see `request_epochs`), so the queued record is normally the stored one.
+                    // Refresh from DB anyway, so a retry never uses a record that ends before the
+                    // stored one.
                     // The previous epoch's record is never refreshed: epoch records are
                     // checkpoints, final on this node once stored. A stored record could only
                     // differ from its peers' copies through malicious nodes or a
@@ -1309,6 +1318,55 @@ mod tests {
             .is_err(),
             "exactly one request is queued"
         );
+    }
+
+    /// The epoch-0 dummy names no final header, so no peer can serve a pack for it. Before the
+    /// fix, startup queued one anyway, and the fetcher logged a failed attempt every few seconds
+    /// through a cold start in epoch 0 and after a restart from epoch 0's boundary window (#1856),
+    /// until the real record 0 was stored. Neither producer queues it now, and the next call
+    /// requests the pack once the real record is stored.
+    #[tokio::test]
+    async fn epoch_zero_pack_is_requested_once_the_real_record_is_stored() {
+        let dir = TempDir::new().expect("temp dir");
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let chain = test_chain(&dir, &fixture).await;
+        save_chained_outputs(&chain, &fixture, 3).await;
+        chain
+            .epochs()
+            .save_dummy_epoch0(EpochRecord { epoch: 0, ..EpochRecord::default() })
+            .await
+            .expect("save the dummy record 0");
+        let consensus_bus = ConsensusBusApp::new();
+        let mut current_fetch_epoch = chain.latest_consensus_epoch();
+
+        request_epochs(&mut current_fetch_epoch, &chain, &consensus_bus).await;
+        consensus_bus.request_epoch_pack_file_by_epoch(0, &chain).await;
+
+        assert_eq!(current_fetch_epoch, 0, "epoch 0 is left for a later call");
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                consensus_bus.get_next_epoch_pack_file_request()
+            )
+            .await
+            .is_err(),
+            "no pack is requested for the dummy"
+        );
+
+        // the record ends the epoch at 5, past the last local output
+        save_epoch0_record(&chain, 5, ConsensusHeaderDigest::default()).await;
+        request_epochs(&mut current_fetch_epoch, &chain, &consensus_bus).await;
+
+        assert_eq!(current_fetch_epoch, 1, "the real record 0 was visited");
+        let request = tokio::time::timeout(
+            Duration::from_millis(100),
+            consensus_bus.get_next_epoch_pack_file_request(),
+        )
+        .await
+        .expect("the real record's pack is requested")
+        .expect("request queue open");
+        assert_eq!(request.epoch(), 0);
+        assert_eq!(request.epoch_record().final_consensus.number, 5);
     }
 
     /// A fetch worker that gives up on an epoch while the request queue is full must keep taking
