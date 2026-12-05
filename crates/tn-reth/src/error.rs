@@ -162,6 +162,55 @@ pub enum TnRethError {
     /// the first one stays.
     #[error("a persisted-batch sink is already installed")]
     PersistedBatchSinkAlreadySet,
+    /// `RethEnv::replay_epoch_close` was given a block hash this node does not have.
+    #[error("epoch close replay: block {0} not found")]
+    EpochCloseBlockNotFound(B256),
+    /// `RethEnv::replay_epoch_close` found the block but not its parent header, so there is no
+    /// state to re-execute it over.
+    #[error("epoch close replay: parent {parent} of block {block} not found")]
+    EpochCloseParentNotFound {
+        /// The block being replayed.
+        block: B256,
+        /// The parent hash its header names.
+        parent: B256,
+    },
+    /// `RethEnv::replay_epoch_close` was given a block that does not close an epoch.
+    ///
+    /// An epoch-closing block stores the 32-byte committee-shuffle seed in `extra_data`; every
+    /// other block leaves it empty.
+    #[error(
+        "epoch close replay: block {block} is not epoch-closing: extra_data is {extra_data_len} \
+         bytes, expected 32"
+    )]
+    NotEpochClosingBlock {
+        /// The block that was given.
+        block: B256,
+        /// The length of its `extra_data`.
+        extra_data_len: usize,
+    },
+    /// The withdrawals of an epoch-closing block cannot be the leader counts the block was built
+    /// from: missing, not matching the header's `withdrawals_root`, not in strictly ascending
+    /// address order, or an `amount` above `u32::MAX`.
+    #[error("epoch close replay: invalid withdrawals in block {block}: {reason}")]
+    InvalidEpochCloseWithdrawals {
+        /// The block being replayed.
+        block: B256,
+        /// Which check failed.
+        reason: String,
+    },
+    /// Re-executing an epoch-closing block over its parent's state produced a different state
+    /// root than the one its header commits to.
+    #[error(
+        "epoch close replay: state root mismatch for block {block}: header {expected}, replay {got}"
+    )]
+    EpochCloseStateRootMismatch {
+        /// The block being replayed.
+        block: B256,
+        /// The header's `state_root`.
+        expected: B256,
+        /// The state root the replay computed.
+        got: B256,
+    },
 }
 
 impl From<TnRethError> for EthApiError {
