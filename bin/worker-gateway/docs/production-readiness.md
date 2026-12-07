@@ -73,7 +73,7 @@ Trust boundaries:
   Batches carry many calls for one token (WG-03), and expensive reads including `tn_*` reach the worker (WG-11) and drive WG-01.
   Slow-loris is bounded by the 10 s header-read timeout and the whole-request deadline (40 s at the base commit; 45 s at the current defaults, `--upstream-request-timeout` 35 s + `--header-read-timeout` 10 s), and slow readers by `TCP_USER_TIMEOUT` and the 10-minute connection lifetime.
 - **T3, amplification toward the validator.**
-  One token per batch (WG-03), N replicas times the global budget (WG-17), the HPA growing N with upstream latency (WG-16), the shared permit pool (WG-01), and N gateways polling a listener that serves one connection at a time (WG-13).
+  One token per batch (WG-03), N replicas times the global budget (WG-17), the HPA growing N with upstream latency (WG-16), the shared permit pool (WG-01), and N gateways polling the node's health listener (WG-13).
   The gateway never retries a forward; HTTP redirect-following was the only replay path (WG-10).
 - **T4, getting around the shield.**
   At the base commit a `307`/`308` from the query upstream would replay a read onto the worker (WG-10); this PR's proxy client follows no redirects.
@@ -386,6 +386,7 @@ Status refers to the rows of the [plan](#plan-to-address-medium-and-above) (P1-P
 - **Recommendation:** firewall the port to the gateway hosts; on the node side, consider serving it concurrently.
 - **Effort:** S (docs).
 - **Status:** documented in this PR by `docs(worker-gateway): document query redirect topology and record post-change review` (P14).
+  The node side is fixed by #1729: the listener serves up to 64 connections at a time and gives a client that sends nothing at most 2 s, so idle connections hold up a poll only once they hold all 64.
 
 ### WG-14 Readiness gates reads as well as submissions — Medium
 
@@ -915,7 +916,7 @@ Point it at an `https` public RPC that serves the same chain.
 **Firewalling.**
 
 - The worker RPC port accepts connections from the gateway hosts only.
-- The node's `--healthcheck` port accepts connections from the gateway hosts only: it is unauthenticated and serves one connection at a time, so four idle connections from anyone make every gateway unready (WG-13).
+- The node's `--healthcheck` port accepts connections from the gateway hosts only: it is unauthenticated and serves at most 64 connections at a time, so 64 idle connections from anyone can still make every gateway unready (WG-13).
 - The gateway's metrics port is unauthenticated; keep it inside the monitoring network.
 - When the gateway-to-worker hop leaves a network you control, use an `https` worker URL, with `--upstream-ca-cert` for a private CA and `--upstream-client-cert` / `--upstream-client-key` for mutual TLS (WG-04, P11, fixed by #1629, merged into this branch).
 

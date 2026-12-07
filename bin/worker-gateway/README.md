@@ -1103,7 +1103,7 @@ Point it at an address that survives one read node's restart, such as a front ov
 
 - The worker's RPC port: reachable from the gateway hosts only.
 - The node's `--healthcheck` port: reachable from the gateway hosts only.
-  It is unauthenticated and serves one connection at a time, so a few idle connections from anyone else make every gateway report not ready.
+  It is unauthenticated. It serves up to 64 connections at a time and gives a client that sends nothing at most 2 s, so a few idle connections no longer hold up a gateway's readiness poll, but 64 held open from anyone else still can.
 - The gateway's metrics port: inside the monitoring network only.
 - The gateway's probe port (`--probe-addr`): reachable from the orchestrator only; it has no connection cap.
 - When the gateway-to-worker hop leaves a network you control, use `https` worker URLs, ideally with a client certificate (see [TLS to workers](#tls-to-workers)), or run it through a tunnel; plain `http` to a public address logs a warning at startup.

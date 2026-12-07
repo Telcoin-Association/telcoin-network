@@ -213,8 +213,9 @@ pub struct NodeCommand<Ext: clap::Args + fmt::Debug = NoArgs> {
     /// liveness, `/health/workers` and `/health/network`. Unset starts no listener. A bind
     /// failure stops startup; an unparsable value is rejected here.
     ///
-    /// Each connection is handled synchronously in the accept loop with a read timeout; no
-    /// connection limits or rate limiting, so keep the bind private.
+    /// Connections are served concurrently, up to 64 at a time, and a client that sends no
+    /// request holds its connection for at most 2 s, so idle clients do not hold up a probe.
+    /// There is no authentication or rate limiting, so keep the bind private.
     #[arg(long, value_name = "PORT|ADDR", global = true, env = "HEALTHCHECK_TCP_PORT")]
     pub healthcheck: Option<HealthcheckBind>,
 

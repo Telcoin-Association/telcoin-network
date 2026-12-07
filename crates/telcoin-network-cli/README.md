@@ -841,9 +841,9 @@ A Grafana dashboard covering both namespaces ships at
 If the address cannot be bound, node startup fails — the flag is an explicit request for
 the endpoint, not best-effort.
 
-Warning: like the health check, the endpoint answers any connection without limits or
-authentication. Bind to loopback and relay with a local collector (Prometheus, Grafana
-Alloy), or place the port behind a firewall.
+Warning: the endpoint answers any connection without limits or authentication. Bind to
+loopback and relay with a local collector (Prometheus, Grafana Alloy), or place the port
+behind a firewall.
 
 ### OpenTelemetry tracing
 
@@ -876,7 +876,9 @@ A bare port binds `127.0.0.1`; a socket address binds that interface; `0.0.0.0:<
 Network reachability is sampled every five seconds with bounded probes and served from a cache; it can recover after peers become reachable without restarting the node.
 It does not certify consensus or synchronization readiness, and is separate from transaction acceptance.
 
-Warning: This endpoint has no connection limits or rate limiting and exposes established-peer counts. Keep the bind private (loopback or an operator-selected interface); a firewall is defense in depth.
+The endpoint serves up to 64 connections at a time, and a client that sends no request holds its connection for at most 2 s, so idle clients do not hold up a probe.
+
+Warning: This endpoint has no authentication or rate limiting and exposes established-peer counts. Keep the bind private (loopback or an operator-selected interface); a firewall is defense in depth.
 
 Migration from the port-only flag:
 

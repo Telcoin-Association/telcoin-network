@@ -41,7 +41,7 @@ A Grafana dashboard for the metrics these expose lives at
   A bare port (`--healthcheck 8080`) binds `127.0.0.1` only, so a gateway in another pod never reaches it and never turns ready: give the node an address instead, `--healthcheck 0.0.0.0:<port>` in a pod, whose own address is not known in advance (`etc/compose.yaml` gives each validator its bridge address, `--healthcheck 10.10.0.21:8080`).
   Replace `<HEALTHCHECK_TCP_PORT>` in `http://<node>:<HEALTHCHECK_TCP_PORT>/health/workers` with that port and make sure the node's Service exposes it to the gateway pods.
   Until you do, the URL does not parse and the gateway exits at startup.
-  The listener is unauthenticated and serves one connection at a time, so admit only the gateways to it, with a NetworkPolicy on the node's pods since `0.0.0.0` lets every pod in the cluster reach it.
+  The listener is unauthenticated and serves at most 64 connections at a time, so admit only the gateways to it, with a NetworkPolicy on the node's pods since `0.0.0.0` lets every pod in the cluster reach it.
 - **Query upstream** (`deployment.yaml`): `WORKER_GATEWAY_REDIRECT_QUERIES` (equivalently `--redirect-queries`) sends every call except `eth_sendRawTransaction` and `eth_sendRawTransactionSync` to a public JSON-RPC endpoint for the same chain, so the validator's worker receives only submissions (see the README's "Query redirect" section).
   Replace `<PUBLIC_RPC_HOST>` with that endpoint, preferably over `https`; until you do, the URL does not parse and the gateway exits at startup.
   Remove the variable only for a gateway that should send every call to its worker, never in front of a validator.
