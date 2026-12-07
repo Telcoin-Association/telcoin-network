@@ -101,7 +101,8 @@ pub struct EpochMeta {
     /// reconstructed from the pack. Only the BLS key set is authenticated (by `verify_epoch_meta`
     /// on import, and re-checked by `open_append` on reopen). In a pack imported from a peer every
     /// other field is the serving peer's copy, may differ from the local committee for the same
-    /// epoch, and must not feed consensus-critical logic.
+    /// epoch, and must not feed consensus-critical logic. An import bounds the size of its
+    /// bootstrap servers (`check_imported_bootstrap_servers`); a reopen does not.
     pub committee: Committee,
     /// The first consensus block number of this epoch.
     pub start_consensus_number: u64,
@@ -4733,6 +4734,7 @@ impl Inner {
             _ => return Err(PackError::NotEpoch),
         };
         verify_epoch_meta(epoch, previous_epoch, &epoch_meta)?;
+        check_imported_bootstrap_servers(&epoch_meta)?;
         let mut data = Pack::open(
             base_dir.join(Self::DATA_NAME),
             epoch as u64,
@@ -6166,6 +6168,76 @@ pub(crate) fn verify_epoch_meta(
             epoch,
             "epoch meta has unexpected committee".to_string(),
         ));
+    }
+    Ok(())
+}
+
+/// The most bootstrap servers an imported [`EpochMeta`]'s committee may list.
+///
+/// Bootstrap servers are dial hints nothing authenticates, and the one part of a meta whose size
+/// the epoch does not fix: the authorities are the authenticated key set, each of a fixed size.
+/// The limits here are constants rather than multiples of `committee.size()`, because an honest
+/// list need not follow the committee. Only an epoch-0 committee lists servers today, copied from
+/// the genesis committee file: the built-in `chain-configs/*/committee.yaml` files list none, and
+/// `telcoin-network genesis` writes one per genesis validator. A hand-edited genesis file may list
+/// servers that hold no seat. Builds before #1359 also copied the genesis committee's list (5
+/// servers on testnet) into every later epoch's committee, whatever that epoch's size, and packs
+/// they wrote are still served.
+const MAX_IMPORTED_BOOTSTRAP_SERVERS: usize = 256;
+
+/// The most workers one bootstrap server of an imported [`EpochMeta`] may list.
+///
+/// An honest entry lists one node per worker of its genesis validator (exactly one under the
+/// pre-multi-worker layout). `number_of_workers()` cannot bound it: in an imported meta it is the
+/// serving peer's value too, and the [`EpochRecord`] the meta is checked against carries no
+/// worker count.
+const MAX_IMPORTED_BOOTSTRAP_WORKERS: usize = 32;
+
+/// The most bytes the bootstrap servers of an imported [`EpochMeta`] may take, bcs-encoded.
+///
+/// The counts above keep the list's shape sane; this is what bounds the record, since every node
+/// carries a multiaddr and an optional RPC endpoint of variable length. An honest node encodes to
+/// about 90 bytes (a quic multiaddr with its `/p2p` peer id, an ed25519 key, no RPC endpoint), so
+/// the counts' extreme, 256 servers of 33 nodes each, takes about 0.8 MiB; the mainnet and testnet
+/// lists (one worker per server) take about 3 KiB and 1.5 KiB.
+const MAX_IMPORTED_BOOTSTRAP_BYTES: usize = 1024 * 1024;
+
+/// Refuse an imported [`EpochMeta`] whose bootstrap servers are larger than any honest pack's.
+///
+/// [`verify_epoch_meta`] authenticates every field of the meta but the committee's non-key
+/// fields, and of those only the bootstrap servers can grow. Left unbounded, a pack responder
+/// could send a meta of up to the 16 MiB record cap that imports cleanly (stored as raw zstd
+/// blocks it fits `stored_bound`), counts toward its own rate budget, and is decoded again, key
+/// by key, on every later open of the pack (#1798). A refusal is
+/// [`PackError::UndecodableRecord`]: the sender's bytes.
+///
+/// Runs on import only. A pack this node already holds opens whatever its meta lists, so a pack
+/// imported before the check existed still opens.
+fn check_imported_bootstrap_servers(epoch_meta: &EpochMeta) -> Result<(), PackError> {
+    let servers = epoch_meta.committee.bootstrap_servers();
+    if servers.len() > MAX_IMPORTED_BOOTSTRAP_SERVERS {
+        return Err(PackError::UndecodableRecord(format!(
+            "epoch meta lists {} bootstrap servers, more than the {MAX_IMPORTED_BOOTSTRAP_SERVERS} \
+             an import accepts",
+            servers.len()
+        )));
+    }
+    if let Some(server) =
+        servers.values().find(|server| server.workers.len() > MAX_IMPORTED_BOOTSTRAP_WORKERS)
+    {
+        return Err(PackError::UndecodableRecord(format!(
+            "epoch meta lists a bootstrap server with {} workers, more than the \
+             {MAX_IMPORTED_BOOTSTRAP_WORKERS} an import accepts",
+            server.workers.len()
+        )));
+    }
+    let bytes = tn_types::encoded_size(&servers)
+        .map_err(|e| PackError::UndecodableRecord(format!("epoch meta bootstrap servers: {e}")))?;
+    if bytes > MAX_IMPORTED_BOOTSTRAP_BYTES {
+        return Err(PackError::UndecodableRecord(format!(
+            "epoch meta bootstrap servers take {bytes} bytes, more than the \
+             {MAX_IMPORTED_BOOTSTRAP_BYTES} an import accepts"
+        )));
     }
     Ok(())
 }
@@ -16248,19 +16320,43 @@ pub(crate) mod test {
         records: &[PackRecord],
         compression: PackCompression,
     ) -> Vec<u8> {
-        let path = dir.join("peer_stream");
-        // A fresh file each time: `Pack::open` appends to an existing one.
-        let _ = std::fs::remove_file(&path);
-        let mut pack: Pack<PackRecord> =
-            Pack::open(&path, 0, false, compression, PACK_VERSION).expect("open peer stream");
-        pack.append(&PackRecord::EpochMeta(EpochMeta {
+        let meta = peer_stream_meta(committee, previous_epoch);
+        peer_stream_bytes_with_meta(dir, &meta, records, compression, false)
+    }
+
+    /// The epoch-0 meta for `committee`, linked to `previous_epoch`, that a peer stream leads with.
+    fn peer_stream_meta(committee: &Committee, previous_epoch: &EpochRecord) -> EpochMeta {
+        EpochMeta {
             epoch: 0,
             committee: committee.clone(),
             start_consensus_number: 1,
             genesis_exec_state: previous_epoch.final_state,
             genesis_consensus: previous_epoch.final_consensus,
-        }))
-        .expect("append meta");
+        }
+    }
+
+    /// The logical bytes of an epoch-0 pack holding `meta` and then `records`, stored with
+    /// `compression`, as a peer streams them. Written under `dir`. With `raw_meta` (and zstd) the
+    /// meta is stored as one zstd frame of raw blocks ([`zstd_raw_frame`]), the way a peer can
+    /// store any record at about one byte per decoded byte.
+    fn peer_stream_bytes_with_meta(
+        dir: &Path,
+        meta: &EpochMeta,
+        records: &[PackRecord],
+        compression: PackCompression,
+        raw_meta: bool,
+    ) -> Vec<u8> {
+        let path = dir.join("peer_stream");
+        // A fresh file each time: `Pack::open` appends to an existing one.
+        let _ = std::fs::remove_file(&path);
+        let mut pack: Pack<PackRecord> =
+            Pack::open(&path, 0, false, compression, PACK_VERSION).expect("open peer stream");
+        let meta = PackRecord::EpochMeta(meta.clone());
+        if raw_meta && matches!(compression, PackCompression::ZStd) {
+            pack.append_stored(&zstd_raw_frame(&tn_types::encode(&meta))).expect("append raw meta");
+        } else {
+            pack.append(&meta).expect("append meta");
+        }
         for record in records {
             pack.append(record).expect("append record");
         }
@@ -16420,6 +16516,285 @@ pub(crate) mod test {
         let bytes = peer_stream_bytes(dir.path(), &committee, &previous_epoch, &records);
         let (res, _target) = import_peer_stream(bytes, &previous_epoch, last).await;
         res.expect("a zstd stream of the chain imports").close().await;
+    }
+
+    /// `content` as one zstd frame of raw blocks: stored, not compressed, so the frame is about as
+    /// long as its content whatever that content is, and within `stored_bound`.
+    fn zstd_raw_frame(content: &[u8]) -> Vec<u8> {
+        // the block maximum for the 2^17-byte window declared below
+        const BLOCK: usize = 128 * 1024;
+        // the magic number, a frame header descriptor with no content size, checksum or
+        // dictionary, and a window descriptor of 2^17 bytes (exponent 7, mantissa 0)
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 7 << 3];
+        let blocks: Vec<&[u8]> = content.chunks(BLOCK).collect();
+        for (index, block) in blocks.iter().enumerate() {
+            let last = u32::from(index + 1 == blocks.len());
+            // a block header: the last-block flag, block type 0 (raw), and the block's size
+            let size = u32::try_from(block.len()).expect("a block fits a u32");
+            frame.extend_from_slice(&(last | size << 3).to_le_bytes()[..3]);
+            frame.extend_from_slice(block);
+        }
+        frame
+    }
+
+    /// A bootstrap node the way an honest list carries one: a quic multiaddr ending in the `/p2p`
+    /// peer id of its ed25519 key, and no RPC endpoint. `seed` makes its key distinct.
+    fn honest_bootstrap_node(seed: u32) -> tn_types::P2pNode {
+        let mut secret = [0x5A_u8; 32];
+        secret[..4].copy_from_slice(&seed.to_le_bytes());
+        let network_key: tn_types::NetworkPublicKey =
+            tn_types::NetworkKeypair::ed25519_from_bytes(secret)
+                .expect("a 32-byte array is a valid ed25519 secret seed")
+                .public()
+                .clone()
+                .into();
+        let network_address = tn_types::Multiaddr::empty()
+            .with(tn_types::Protocol::Ip4([10, 0, 0, 1].into()))
+            .with(tn_types::Protocol::Udp(49_590))
+            .with(tn_types::Protocol::QuicV1)
+            .with(tn_types::Protocol::P2p(network_key.clone().into()));
+        tn_types::P2pNode { network_address, network_key, rpc: None }
+    }
+
+    /// A bootstrap node whose multiaddr is one `/dns` name of `name_len` bytes: content of any
+    /// size in a single entry, to reach the byte bound without the count bounds.
+    fn padded_bootstrap_node(name_len: usize) -> tn_types::P2pNode {
+        let name = std::borrow::Cow::Owned("a".repeat(name_len));
+        tn_types::P2pNode {
+            network_address: tn_types::Multiaddr::empty().with(tn_types::Protocol::Dns(name)),
+            ..honest_bootstrap_node(0)
+        }
+    }
+
+    /// `servers` honest bootstrap servers keyed by fresh BLS keys (no committee seat), each with a
+    /// primary and `workers` worker nodes.
+    fn honest_bootstrap_servers(
+        servers: usize,
+        workers: usize,
+    ) -> BTreeMap<tn_types::BlsPublicKey, tn_types::BootstrapServer> {
+        use rand::{rngs::StdRng, SeedableRng as _};
+        let mut rng = StdRng::seed_from_u64(1798);
+        let mut seed = 0;
+        let mut node = || {
+            seed += 1;
+            honest_bootstrap_node(seed)
+        };
+        (0..servers)
+            .map(|_| {
+                let key = *tn_types::BlsKeypair::generate(&mut rng).public();
+                let primary = node();
+                (
+                    key,
+                    tn_types::BootstrapServer::new(primary, (0..workers).map(|_| node()).collect()),
+                )
+            })
+            .collect()
+    }
+
+    /// `committee` listing `servers` as its bootstrap servers. The authorities are the same, so
+    /// the authenticated key set is too.
+    fn with_bootstrap_servers(
+        committee: &Committee,
+        servers: BTreeMap<tn_types::BlsPublicKey, tn_types::BootstrapServer>,
+    ) -> Committee {
+        let authorities = committee
+            .authorities()
+            .into_iter()
+            .map(|authority| (*authority.protocol_key(), authority))
+            .collect();
+        Committee::new_for_test(authorities, committee.epoch(), servers)
+    }
+
+    /// Import a one-output chain led by `committee`'s meta (stored as a pack writer stores it),
+    /// returning the result.
+    async fn import_with_committee(
+        committee: &Committee,
+    ) -> (Result<ConsensusPack, super::PackError>, TempDir) {
+        let previous_epoch = test_previous_epoch(committee);
+        let (records, last) = fabricated_chain(committee, 1, 1, |_, _| vec![7_u8; 32]);
+        let dir = TempDir::with_prefix("test_import_bootstrap").expect("temp dir");
+        let meta = peer_stream_meta(committee, &previous_epoch);
+        let bytes =
+            peer_stream_bytes_with_meta(dir.path(), &meta, &records, PackCompression::ZStd, false);
+        import_peer_stream(bytes, &previous_epoch, last).await
+    }
+
+    /// A pack responder can send an `EpochMeta` of up to the 16 MiB record cap, padded through
+    /// its committee's bootstrap servers, the one part of the meta nothing authenticates (#1798).
+    /// Stored as raw zstd blocks it fits `stored_bound`, so before the bound on the bootstrap
+    /// servers it imported, every byte counting toward the responder's rate budget, and every
+    /// later open of the pack decoded it again. It is refused before anything is written, as the
+    /// sender's bytes, and so is the same meta under a stream declared uncompressed.
+    #[tokio::test]
+    async fn test_stream_import_refuses_a_16_mib_epoch_meta() {
+        use crate::archive::pack_iter::{decompress_checked, stored_bound, MAX_RECORD_SIZE};
+
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let committee = fixture.committee();
+        let previous_epoch = test_previous_epoch(&committee);
+        let (records, last) = fabricated_chain(&committee, 1, 1, |_, _| vec![7_u8; 32]);
+        // one server with one node: only the byte bound can refuse it
+        let first = *committee.authorities()[0].protocol_key();
+        let server = tn_types::BootstrapServer::new(
+            padded_bootstrap_node(MAX_RECORD_SIZE as usize - 512 * 1024),
+            vec![honest_bootstrap_node(1)],
+        );
+        let bloated = with_bootstrap_servers(&committee, BTreeMap::from([(first, server)]));
+        let meta = peer_stream_meta(&bloated, &previous_epoch);
+
+        // The meta is ~15.5 MiB decoded, stored in about as many bytes, and within the bound
+        // that refuses a padded frame.
+        let content = tn_types::encode(&PackRecord::EpochMeta(meta.clone()));
+        assert!(content.len() > 15 * 1024 * 1024, "a ~16 MiB meta: {}", content.len());
+        let frame = zstd_raw_frame(&content);
+        assert!(frame.len() > content.len(), "raw blocks store every decoded byte");
+        assert!(frame.len() <= stored_bound(content.len()), "raw blocks fit the stored bound");
+        let mut decoded = Vec::new();
+        assert_eq!(decompress_checked(&frame, &mut decoded).expect("the frame decodes"), content);
+
+        let dir = TempDir::with_prefix("test_import_16_mib_meta").expect("temp dir");
+        for (compression, raw_meta) in
+            [(PackCompression::ZStd, true), (PackCompression::None, false)]
+        {
+            let bytes =
+                peer_stream_bytes_with_meta(dir.path(), &meta, &records, compression, raw_meta);
+            assert!(bytes.len() > content.len(), "the stream carries the whole meta");
+            let (res, target) = import_peer_stream(bytes, &previous_epoch, last).await;
+            // not `expect_err`: the debug print of an imported pack carries the whole meta
+            let Err(err) = res else { panic!("{compression:?}: a ~16 MiB meta imported") };
+            assert!(
+                matches!(err, super::PackError::UndecodableRecord(_)),
+                "{compression:?}: got {err:?}"
+            );
+            assert_nothing_imported(&target);
+        }
+
+        // The same chain behind the committee's own meta imports.
+        let bytes = peer_stream_bytes(dir.path(), &committee, &previous_epoch, &records);
+        let (res, _target) = import_peer_stream(bytes, &previous_epoch, last).await;
+        res.expect("the chain imports behind an honest meta").close().await;
+    }
+
+    /// An honest meta at the bounds imports: the most bootstrap servers, each with the most
+    /// workers the layout lets an epoch-0 committee carry, and a list of exactly the most bytes.
+    /// The count bounds at their extreme also fit the byte bound with honest nodes.
+    #[tokio::test]
+    async fn test_stream_import_accepts_bootstrap_servers_at_the_bounds() {
+        use crate::consensus_pack::{
+            MAX_IMPORTED_BOOTSTRAP_BYTES, MAX_IMPORTED_BOOTSTRAP_SERVERS,
+            MAX_IMPORTED_BOOTSTRAP_WORKERS,
+        };
+
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let committee = fixture.committee();
+        // the pre-multi-worker layout holds exactly one worker per bootstrap server
+        let workers = if tn_types::forks::multi_workers_fork_active(committee.epoch()) {
+            MAX_IMPORTED_BOOTSTRAP_WORKERS
+        } else {
+            1
+        };
+        let servers = honest_bootstrap_servers(MAX_IMPORTED_BOOTSTRAP_SERVERS, workers);
+        let bytes = tn_types::encoded_size(&servers).expect("encodes");
+        assert!(bytes <= MAX_IMPORTED_BOOTSTRAP_BYTES, "the counts' extreme takes {bytes} bytes");
+        let (res, _target) =
+            import_with_committee(&with_bootstrap_servers(&committee, servers)).await;
+        let pack = res.expect("the most servers, with the most workers, import");
+        assert_eq!(pack.committee().bootstrap_servers().len(), MAX_IMPORTED_BOOTSTRAP_SERVERS);
+        pack.close().await;
+
+        // one server padded to exactly the byte bound
+        let first = *committee.authorities()[0].protocol_key();
+        let padded = |name_len| {
+            let server = tn_types::BootstrapServer::new(
+                padded_bootstrap_node(name_len),
+                vec![honest_bootstrap_node(1)],
+            );
+            BTreeMap::from([(first, server)])
+        };
+        let base_len = MAX_IMPORTED_BOOTSTRAP_BYTES - 4096;
+        let base = tn_types::encoded_size(&padded(base_len)).expect("encodes");
+        let at_bound = padded(base_len + MAX_IMPORTED_BOOTSTRAP_BYTES - base);
+        assert_eq!(
+            tn_types::encoded_size(&at_bound).expect("encodes"),
+            MAX_IMPORTED_BOOTSTRAP_BYTES
+        );
+        let (res, _target) =
+            import_with_committee(&with_bootstrap_servers(&committee, at_bound)).await;
+        res.expect("a list of exactly the most bytes imports").close().await;
+    }
+
+    /// Past any one bound, an import refuses the meta as the sender's bytes, before anything is
+    /// written: one server too many, one worker too many on a server (where the layout can list
+    /// more than one), and one byte too many.
+    #[tokio::test]
+    async fn test_stream_import_refuses_bootstrap_servers_past_the_bounds() {
+        use crate::consensus_pack::{
+            MAX_IMPORTED_BOOTSTRAP_BYTES, MAX_IMPORTED_BOOTSTRAP_SERVERS,
+            MAX_IMPORTED_BOOTSTRAP_WORKERS,
+        };
+
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let committee = fixture.committee();
+        let first = *committee.authorities()[0].protocol_key();
+        let mut past =
+            vec![("servers", honest_bootstrap_servers(MAX_IMPORTED_BOOTSTRAP_SERVERS + 1, 1))];
+        if tn_types::forks::multi_workers_fork_active(committee.epoch()) {
+            past.push(("workers", honest_bootstrap_servers(1, MAX_IMPORTED_BOOTSTRAP_WORKERS + 1)));
+        }
+        let padded = |name_len| {
+            let server = tn_types::BootstrapServer::new(
+                padded_bootstrap_node(name_len),
+                vec![honest_bootstrap_node(1)],
+            );
+            BTreeMap::from([(first, server)])
+        };
+        let base_len = MAX_IMPORTED_BOOTSTRAP_BYTES - 4096;
+        let base = tn_types::encoded_size(&padded(base_len)).expect("encodes");
+        let over = padded(base_len + MAX_IMPORTED_BOOTSTRAP_BYTES - base + 1);
+        assert_eq!(
+            tn_types::encoded_size(&over).expect("encodes"),
+            MAX_IMPORTED_BOOTSTRAP_BYTES + 1
+        );
+        past.push(("bytes", over));
+
+        for (bound, servers) in past {
+            let (res, target) =
+                import_with_committee(&with_bootstrap_servers(&committee, servers)).await;
+            let Err(err) = res else { panic!("{bound}: a meta past the bound imported") };
+            assert!(matches!(err, super::PackError::UndecodableRecord(_)), "{bound}: got {err:?}");
+            assert_nothing_imported(&target);
+        }
+    }
+
+    /// The bound is an import's alone: a pack this node already holds opens whatever its meta's
+    /// bootstrap servers list, so a pack imported before the bound existed still opens, read only
+    /// and for append.
+    #[tokio::test]
+    async fn test_local_reopen_keeps_a_meta_past_the_bootstrap_bounds() {
+        use crate::consensus_pack::MAX_IMPORTED_BOOTSTRAP_SERVERS;
+
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let committee = fixture.committee();
+        let previous_epoch = test_previous_epoch(&committee);
+        let servers = honest_bootstrap_servers(MAX_IMPORTED_BOOTSTRAP_SERVERS + 1, 1);
+        let bloated = with_bootstrap_servers(&committee, servers.clone());
+        let temp_dir = TempDir::with_prefix("test_reopen_bootstrap").expect("temp dir");
+
+        // A pack whose meta is past the bound, as an import before it could leave one.
+        let pack = ConsensusPack::open_append(temp_dir.path(), previous_epoch.clone(), bloated)
+            .expect("open the pack");
+        pack.persist().await.expect("persist");
+        pack.close().await;
+
+        let pack = ConsensusPack::open_static(temp_dir.path(), 0).expect("opens read only");
+        assert_eq!(pack.committee().bootstrap_servers(), servers);
+        pack.close().await;
+        let pack = ConsensusPack::open_append_exists(temp_dir.path(), 0).expect("opens for append");
+        assert_eq!(pack.committee().bootstrap_servers(), servers);
+        pack.close().await;
+        let pack = ConsensusPack::open_append(temp_dir.path(), previous_epoch, committee)
+            .expect("reopens against the chain-derived committee");
+        pack.close().await;
     }
 
     /// The free-space floor keeps one growth step of the execution database free beside a growth
