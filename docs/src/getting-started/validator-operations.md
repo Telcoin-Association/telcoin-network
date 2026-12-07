@@ -145,6 +145,61 @@ For an emergency patch, name an incident owner, a release owner, and an independ
 Freeze unrelated rollout changes, state the affected versions and activation deadline, use the same signature and digest checks, and record each validator's completion.
 A protocol fork needs a separately approved activation plan and explicit readiness evidence from enough validator stake.
 
+## Worker-count changes
+
+Governance sets how many workers every node runs, with `setNumWorkers` on the `WorkerConfigs` contract.
+A change made during an epoch takes effect when the next epoch starts: a node entering an epoch reads the count at the closing block of the epoch before it.
+To enter an epoch, a node needs an entry in `node_info.p2p_info.workers` of its `node-info.yaml` for every worker id below that count.
+
+Entries beyond the count are allowed, and they stay inert until governance raises the count to include them.
+The node opens a swarm for every entry when it starts, but builds batches and accepts transactions for a worker only while its id is below the count.
+`/health/network` counts every configured swarm, so it reports not ready while a surplus swarm has no peer.
+A decrease needs no action: the entries above the new count go inert at the next boundary.
+
+### Before an increase
+
+Provision every validator and observer by the end of the epoch in which the governance transaction lands, and preferably before it is sent.
+
+1. Add the new entries to `node-info.yaml`.
+   For a new node, `telcoin-network keytool generate validator --workers N` writes entries for worker ids 0 to N - 1, with `--external-worker-addrs` giving one address per worker.
+   Never run `keytool generate` for an existing node: it creates new keys, which is a new identity.
+   Add the entries by hand instead, one per new worker id, after the existing ones:
+
+   ```yaml
+   p2p_info:
+     workers:
+       - network_address: "/ip4/203.0.113.10/udp/49594/quic-v1/p2p/12D3KooW..." # worker 0, unchanged
+         network_key: "4XTTMD3rST8E7..."
+         rpc: ~
+       - network_address: "/ip4/203.0.113.10/udp/49595/quic-v1" # worker 1
+         network_key: "<the key this node derives for worker 1>"
+         rpc: ~
+   ```
+
+2. Give each new worker a UDP port of its own in `network_address`, reachable from the other validators like worker 0's port (see [Firewall configuration](#firewall-configuration)).
+   The `/p2p/` suffix is optional.
+3. Set `network_key` to the key the node derives for that worker id from its BLS key; the node refuses to start with any other.
+   The node prints it in three places: the pre-flight error and the shortfall error below list it for each missing worker id, and startup with a wrong key fails with `does not match the key derived for worker <id> (expected <key>, ...)`.
+   Before governance acts, only the last one applies: add the entry with worker 0's `network_key` as a placeholder, start the node, and paste the expected key from the error.
+4. To let the worker receive forwarded transactions, advertise its RPC endpoint with `telcoin-network keytool set-rpc --worker-id <id> --http <URL>`.
+5. Restart the node. It runs with more entries than the count, and the new ones stay inert until the count includes them.
+
+### The pre-flight warning
+
+Every 30 seconds during an epoch, the node reads the worker count at the canonical tip, which is the count the next epoch will need, and compares it with its `node-info.yaml`.
+
+- `tn_epoch_worker_count_shortfall` is the number of entries missing for that count, and 0 when the config covers it. Alert on any value above 0.
+- While it is above 0, the node logs an error under the `epoch-manager` target that starts with `ACTION REQUIRED`. It names the count, each missing worker id and the `network_key` that entry needs, and repeats every 10 minutes while the shortfall lasts.
+- Before the multi-workers fork (adiri builds before epoch 570), every node stops at a boundary whose count is above 1, whatever its config lists. The error then says so and that the count has to be set back to 1, not which entries to add.
+- The check never stops the node. A failed read is logged at debug and leaves the gauge unchanged.
+
+### A node short at the boundary
+
+A node whose `node-info.yaml` lists fewer workers than the entered epoch needs stops at the boundary, with an error that names each missing worker id and its `network_key`.
+It cannot restart into the network until its config covers the count: startup runs the same check against the same count and stops again.
+Add the entries as described above and start the node.
+Every under-provisioned node stops at the same boundary, so enough of them to break quorum halt consensus until they are fixed.
+
 ## Capacity monitoring
 
 Resource use rises with network load, and some limits are fixed in the release.

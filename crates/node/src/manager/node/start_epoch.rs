@@ -41,7 +41,8 @@ use std::{
     time::Duration,
 };
 use tn_config::{
-    Config, ConfigFmt, ConfigTrait as _, ConsensusConfig, NetworkConfig, PriorEpoch, TelcoinDirs,
+    Config, ConfigFmt, ConfigTrait as _, ConsensusConfig, KeyConfig, NetworkConfig, PriorEpoch,
+    TelcoinDirs,
 };
 use tn_network_libp2p::{error::NetworkError, types::NetworkHandle, EpochPosition, TNMessage};
 use tn_primary::{
@@ -531,6 +532,7 @@ where
             epoch,
             num_workers,
             self.builder.tn_config.node_info.p2p_info.num_workers(),
+            &self.key_config,
         )?;
 
         // the network must be live
@@ -1574,14 +1576,16 @@ fn should_subscribe_batch_topic(mode: NodeMode) -> bool {
 /// Whether `epoch` may be entered with an on-chain worker count of `num_workers`.
 ///
 /// Governance may activate any prefix of the locally configured swarms. A shortfall fails
-/// before consensus starts, using the same fork and capacity checks as process startup.
-/// Operators can provision surplus swarms before an increase without activating them early.
+/// before consensus starts, using the same fork and capacity checks as process startup, and its
+/// error names the missing worker ids with the keys their entries need. Operators can provision
+/// surplus swarms before an increase without activating them early.
 fn check_committee_worker_count(
     epoch: Epoch,
     num_workers: NonZeroUsize,
     configured_workers: usize,
+    key_config: &KeyConfig,
 ) -> eyre::Result<()> {
-    super::check_configured_worker_count(epoch, num_workers.get(), configured_workers)
+    super::check_configured_worker_count(epoch, num_workers.get(), configured_workers, key_config)
 }
 
 /// Queue one swarm's tracked keys, waiting at most [`TRACKED_KEYS_SEND_TIMEOUT`] for room in its
@@ -1608,9 +1612,9 @@ mod tests {
     use super::{
         check_committee_worker_count, node_mode_is_syncing, should_subscribe_batch_topic, NodeMode,
     };
-    use crate::manager::node::tests::reth_config_and_db;
     #[cfg(not(feature = "adiri"))]
     use crate::manager::node::tests::reth_config_and_db_with_rpc_port;
+    use crate::manager::node::tests::{reth_config_and_db, worker_key_config};
     use std::num::NonZeroUsize;
 
     /// Observer epoch entry joins worker peer waits concurrently and reuses worker pools across
@@ -2632,9 +2636,9 @@ mod tests {
     /// One worker is representable in both committee layouts, so entry never blocks on it.
     #[test]
     fn single_worker_epoch_entry_is_always_allowed() -> eyre::Result<()> {
-        [0, 1, 407, u32::MAX]
-            .into_iter()
-            .try_for_each(|epoch| check_committee_worker_count(epoch, NonZeroUsize::MIN, 1))
+        [0, 1, 407, u32::MAX].into_iter().try_for_each(|epoch| {
+            check_committee_worker_count(epoch, NonZeroUsize::MIN, 1, &worker_key_config())
+        })
     }
 
     /// Pre-fork the legacy committee layout cannot carry a worker count, so entry halts rather than
@@ -2650,13 +2654,18 @@ mod tests {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
         [(count, 2), (count, 1), (NonZeroUsize::MIN, 2)].into_iter().try_for_each(
             |(on_chain, configured)| -> eyre::Result<()> {
-                let err = check_committee_worker_count(0, on_chain, configured)
+                let keys = worker_key_config();
+                let err = check_committee_worker_count(0, on_chain, configured, &keys)
                     .err()
                     .ok_or_else(|| eyre::eyre!("expected pre-fork multi-worker rejection"))?;
-                let startup_err =
-                    super::super::check_configured_worker_count(0, on_chain.get(), configured)
-                        .err()
-                        .ok_or_else(|| eyre::eyre!("expected pre-fork startup rejection"))?;
+                let startup_err = super::super::check_configured_worker_count(
+                    0,
+                    on_chain.get(),
+                    configured,
+                    &keys,
+                )
+                .err()
+                .ok_or_else(|| eyre::eyre!("expected pre-fork startup rejection"))?;
                 assert!(err.to_string().contains("multi-workers fork is not active"), "{err}");
                 assert_eq!(err.to_string(), startup_err.to_string());
                 Ok(())
@@ -2670,38 +2679,43 @@ mod tests {
     #[test]
     fn post_fork_epoch_entry_allows_multiple_workers() -> eyre::Result<()> {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
-        check_committee_worker_count(0, count, 2)
+        check_committee_worker_count(0, count, 2, &worker_key_config())
     }
 
     /// A governance decrease to one worker leaves surplus swarms without blocking epoch entry.
     #[test]
     fn single_worker_epoch_entry_allows_extra_configured_workers() -> eyre::Result<()> {
-        check_committee_worker_count(u32::MAX, NonZeroUsize::MIN, 3)
+        check_committee_worker_count(u32::MAX, NonZeroUsize::MIN, 3, &worker_key_config())
     }
 
     /// Post-fork governance can activate any configured prefix without restarting the process.
     #[test]
     fn epoch_entry_allows_changed_worker_count() -> eyre::Result<()> {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
-        [2, 3]
-            .into_iter()
-            .try_for_each(|configured| check_committee_worker_count(u32::MAX, count, configured))
+        let keys = worker_key_config();
+        [2, 3].into_iter().try_for_each(|configured| {
+            check_committee_worker_count(u32::MAX, count, configured, &keys)
+        })
     }
 
     /// A chain count above local capacity must fail before starting partial consensus machinery.
     #[test]
     fn epoch_entry_rejects_worker_capacity_shortfall() -> eyre::Result<()> {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
-        let error = check_committee_worker_count(u32::MAX, count, 1)
+        let keys = worker_key_config();
+        let error = check_committee_worker_count(u32::MAX, count, 1, &keys)
             .err()
             .ok_or_else(|| eyre::eyre!("two active workers require two configured swarms"))?;
-        assert!(error.to_string().contains("configure at least the worker count"));
+        let entry = format!("worker 1 `network_key: {}`", keys.worker_network_public_key(1));
+        assert!(error.to_string().contains(&entry), "{error}");
         Ok(())
     }
 
     /// Epoch entry never permits an empty local worker configuration.
     #[test]
     fn epoch_entry_rejects_missing_worker_zero() {
-        assert!(check_committee_worker_count(0, NonZeroUsize::MIN, 0).is_err());
+        assert!(
+            check_committee_worker_count(0, NonZeroUsize::MIN, 0, &worker_key_config()).is_err()
+        );
     }
 }
