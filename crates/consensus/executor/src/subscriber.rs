@@ -22,8 +22,8 @@ use tn_types::{
     encode, to_intent_message, Address, AuthorityIdentifier, Batch, BlockHash, BlsSigner as _,
     CertifiedBatch, CommittedSubDag, Committee, ConsensusHeader, ConsensusHeaderDigest,
     ConsensusOutput, ConsensusResult, Database, Epoch, EpochRecord, Hash as _, Noticer, Round,
-    TaskManager, TaskSpawner, Timestamp, TimestampSec, TnReceiver, TnSender, WorkerId,
-    MAX_REJOIN_ATTEMPTS_PER_EPOCH,
+    TaskManager, TaskSpawner, Timestamp, TimestampSec, TnReceiver, TnSender, TrySendOutcome,
+    WorkerId, MAX_REJOIN_ATTEMPTS_PER_EPOCH,
 };
 use tracing::{debug, error, info, instrument, warn};
 
@@ -861,15 +861,23 @@ impl<DB: Database> Subscriber<DB> {
         Ok(result)
     }
 
-    /// Save consensus output and publish or signature.
+    /// Save consensus output, publish our signature over it, and send it to the epoch manager.
     ///
     /// Once the output is durable it logs `output saved` with the time the pack's sync and the
     /// slot files' sync took, and records the pack's in `consensus_pack_persist_seconds`.
+    ///
+    /// The send waits while the bounded `consensus_output` queue is full, and races `rx_shutdown`:
+    /// nothing reads the queue once the epoch is torn down, so a send still waiting then would
+    /// wait until the epoch's tasks are aborted. If shutdown fires first the send is dropped and
+    /// this returns [`Forward::Interrupted`]. The output is saved by then, so the epoch manager's
+    /// leftover drain forwards it from the consensus DB, and the caller must queue no later output
+    /// (see [`drain_pending_on_shutdown`]).
     async fn handle_consensus_output(
         &self,
         consensus_chain: &mut ConsensusChain,
         output: ConsensusOutput,
-    ) -> SubscriberResult<()> {
+        rx_shutdown: &Noticer,
+    ) -> SubscriberResult<Forward> {
         debug!(target: "subscriber", output=?output.digest(), "saving next output");
         let saved =
             save_consensus(output.clone(), consensus_chain, self.consensus_bus.metrics()).await?;
@@ -912,14 +920,24 @@ impl<DB: Database> Subscriber<DB> {
         {
             error!(target: "subscriber", "error publishing latest consensus to network {:?}: {}", self.inner.authority_id, e);
         }
-        if let Err(e) = self.consensus_bus.consensus_output().send(output).await {
+        let sent = tokio::select! {
+            // the send first: an output the queue has room for is queued even once shutdown fired
+            biased;
+            sent = self.consensus_bus.consensus_output().send(output) => sent,
+            // dropping the waiting send leaves the output unsent (the queue's send is cancel safe)
+            _ = rx_shutdown => {
+                info!(target: "subscriber", number, "shutdown while the consensus_output queue was full: output saved but not sent");
+                return Ok(Forward::Interrupted);
+            }
+        };
+        if let Err(e) = sent {
             error!(target: "subscriber", "error broadcasting consensus output for authority {:?}: {}", self.inner.authority_id, e);
             return Err(SubscriberError::ClosedChannel(
                 "failed to broadcast consensus output".to_string(),
             ));
         }
         debug!(target: "subscriber", "output broadcast successfully");
-        Ok(())
+        Ok(Forward::Sent)
     }
 
     /// Main loop connecting to the consensus to listen to sequence messages.
@@ -972,11 +990,29 @@ impl<DB: Database> Subscriber<DB> {
                 // then send to the execution layer for final block production.
                 //
                 // NOTE: `consensus_output` is a bounded queue, so while it is full the send in
-                // `handle_consensus_output` waits, and this select, including the shutdown arm, is
-                // not polled until that send completes or the epoch's tasks are aborted.
+                // `handle_consensus_output` waits and this select, the shutdown arm included, is
+                // not polled. That send races `rx_shutdown` itself: when shutdown wins, the output
+                // is saved but not sent, and the drain saves the rest without sending any.
                 Some(output) = waiting.next() => {
                     match output {
-                        Ok(output) => self.handle_consensus_output(&mut consensus_chain, output).await?,
+                        Ok(output) => {
+                            let forward = self
+                                .handle_consensus_output(&mut consensus_chain, output, &rx_shutdown)
+                                .await?;
+                            if forward == Forward::Interrupted {
+                                // an output sent after the unsent one would leave a gap in the
+                                // queue, so forwarding starts off
+                                drain_pending_on_shutdown(
+                                    &self.consensus_bus,
+                                    &mut consensus_chain,
+                                    waiting,
+                                    SHUTDOWN_DRAIN_DEADLINE,
+                                    false,
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                        }
                         Err(SubscriberError::ExecutionFork {
                             number,
                             base_block,
@@ -1018,14 +1054,17 @@ impl<DB: Database> Subscriber<DB> {
                 },
 
                 _ = &rx_shutdown => {
-                    // Drain any pending consensus outputs to prevent data loss.
-                    // Without this, committed subdags whose batch downloads are in-flight
-                    // would be lost on restart, causing consensus chain divergence.
+                    // save the committed sub-dags whose batch fetches finish in time. this keeps
+                    // this node's copy of them and the fetches already done: without it a restart
+                    // commits them again from the certificate DAG (or fetches them from peers once
+                    // it is behind) and fetches their batches again. the saved chain stays
+                    // contiguous either way, so losing them costs work, not divergence.
                     drain_pending_on_shutdown(
                         &self.consensus_bus,
                         &mut consensus_chain,
                         waiting,
-                        Duration::from_secs(3),
+                        SHUTDOWN_DRAIN_DEADLINE,
+                        true,
                     )
                     .await;
                     return Ok(())
@@ -1385,32 +1424,62 @@ fn next_wait_floor(wait_floor: u64, sub_dag: &CommittedSubDag) -> u64 {
     wait_floor.max(sub_dag.leader().latest_execution_block().number)
 }
 
+/// How long the shutdown drain waits for pending batch fetches ([`drain_pending_on_shutdown`]).
+///
+/// At an epoch teardown the epoch manager aborts the epoch's tasks 200 ms after it notifies
+/// shutdown (`EPOCH_TASK_EXIT_GRACE` in tn-node), so there the abort ends the drain well before
+/// this deadline.
+const SHUTDOWN_DRAIN_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Whether [`Subscriber::handle_consensus_output`] sent its saved output to the epoch manager.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Forward {
+    /// The output is in the `consensus_output` queue.
+    Sent,
+    /// Shutdown fired while the send waited on a full queue, and the send was dropped: the output
+    /// is saved but not queued.
+    Interrupted,
+}
+
 /// Drain the batch-fetch futures still pending when graceful shutdown fires.
 ///
 /// This is the shutdown counterpart of the steady-state arm in [`Subscriber::run`] and is
 /// deliberately symmetric with it: a fetch `Err` is fail-stop, not skippable. `waiting` is a
 /// [`FuturesOrdered`] that yields in consensus (push) order, so every `Ok` output ahead of a
 /// failed fetch is the contiguous prefix. `try_fold` threads the consensus chain as its
-/// accumulator and short-circuits at the first error, so the drain saves and sends that
-/// contiguous prefix and then stops at the gap: nothing at or past the failed fetch is saved or
-/// sent. In steady state the same fetch `Err` returns an error that shuts the node down;
-/// here, already shutting down, the fold simply stops, leaving the drained prefix persisted for
-/// the Phase-2 DB drain and normal restart. Stopping here makes the shutdown path self-evidently
-/// fail-stop instead of relying on the downstream pack/load/replay guards to reject the
-/// non-contiguous consensus number a swallowed fetch `Err` would otherwise let it march past.
+/// accumulator and short-circuits at the first error, so the drain saves that contiguous prefix
+/// and then stops at the gap: nothing at or past the failed fetch is saved or sent. In steady
+/// state the same fetch `Err` returns an error that shuts the node down; here, already shutting
+/// down, the fold simply stops, leaving the drained prefix persisted for the Phase-2 DB drain and
+/// normal restart. Stopping here makes the shutdown path self-evidently fail-stop instead of
+/// relying on the downstream pack/load/replay guards to reject the non-contiguous consensus number
+/// a swallowed fetch `Err` would otherwise let it march past.
 ///
 /// `take_until` bounds only the wait for the next completed fetch, not an in-flight save: once
-/// `deadline` passes the drain stops pulling new outputs, but an output already dequeued is always
-/// saved and sent to completion. This preserves the original select-based drain's guarantee that a
-/// committed output, once dequeued, is never dropped mid-save during graceful shutdown. The send
-/// waits while the `consensus_output` queue is full; nothing reads the queue during teardown, so
-/// the abort of the epoch's tasks ends that wait, and Phase 2 of the epoch manager's leftover
-/// drain forwards whatever was saved.
+/// `deadline` passes the drain stops pulling new outputs, but the drain itself never drops an
+/// output it has dequeued before saving it. What bounds the drain at an epoch teardown is the
+/// epoch manager's abort of the epoch's tasks, 200 ms after it notifies shutdown: the outputs saved
+/// by then are kept, and a later one, including one whose save the abort cuts off, is not. The
+/// saved chain stays contiguous either way, and a restart commits the rest again (from the
+/// certificate DAG, or from peers once it is behind) and fetches their batches again.
+///
+/// Sending never waits. Nothing reads the `consensus_output` queue during teardown, so a send into
+/// a full queue would wait until the epoch's tasks are aborted, and no output behind it would be
+/// saved. Each saved output is queued without waiting (`try_send_outcome`) while `forward` holds,
+/// and the first one the queue does not take turns forwarding off for the rest of the drain, while
+/// every later output that completes in time is still saved. So the queue holds a contiguous run of
+/// outputs: the epoch manager's leftover drain forwards that run (Phase 1) and then loads
+/// everything saved after it from the consensus DB (Phase 2). Queueing a later output after one
+/// that was not queued would let Phase 1 move `last_forwarded_consensus_number` past the missing
+/// one, and Phase 2 would never forward it. A caller whose send of an earlier output was dropped
+/// ([`Forward::Interrupted`]) passes `forward = false` for the same reason: the epoch manager may
+/// have freed a slot since.
 async fn drain_pending_on_shutdown<Fut>(
     consensus_bus: &ConsensusBusApp,
     consensus_chain: &mut ConsensusChain,
     waiting: FuturesOrdered<Fut>,
     deadline: Duration,
+    forward: bool,
 ) where
     Fut: std::future::Future<Output = SubscriberResult<ConsensusOutput>>,
 {
@@ -1422,7 +1491,7 @@ async fn drain_pending_on_shutdown<Fut>(
             // short-circuiting the fold here stops the drain at the gap.
             error!(target: "subscriber", "error fetching batches during shutdown drain: {e}");
         })
-        .try_fold(consensus_chain, |chain, output| async move {
+        .try_fold((consensus_chain, forward), |(chain, forward), output| async move {
             if let Err(e) = save_consensus(output.clone(), chain, consensus_bus.metrics()).await {
                 // A storage failure here (a write that poisoned the pack, or a save rolled back
                 // after one) makes every later persist fail, `finish_epoch`'s included, so the
@@ -1431,12 +1500,20 @@ async fn drain_pending_on_shutdown<Fut>(
                 // it is saved or sent.
                 error!(target: "subscriber", "error saving consensus during shutdown: {e}");
                 Err(())
+            } else if !forward {
+                Ok((chain, false))
             } else {
-                // Best-effort forward: a no-op once the epoch manager has dropped its receiver,
-                // and a wait while the queue is full, which the abort of the epoch's tasks ends.
-                // The DB-aware drain (Phase 2) forwards anything saved but never received.
-                let _ = consensus_bus.consensus_output().send(output).await;
-                Ok(chain)
+                // the first output the queue does not take (full, or its receiver gone) turns
+                // forwarding off: phase 2 of the leftover drain forwards it and every later one
+                let number = output.number();
+                let queued = matches!(
+                    consensus_bus.consensus_output().try_send_outcome(output),
+                    Ok(TrySendOutcome::Queued)
+                );
+                if !queued {
+                    info!(target: "subscriber", number, "consensus_output queue did not take an output during shutdown: the rest are saved but not sent");
+                }
+                Ok((chain, queued))
             }
         })
         .await;
@@ -1818,8 +1895,8 @@ impl RejoinLogThrottle {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_sync_output, drain_pending_on_shutdown, save_consensus, Inner, Subscriber,
-        SyncContinuity, UncheckedBelowFloor,
+        classify_sync_output, drain_pending_on_shutdown, save_consensus, Forward, Inner,
+        Subscriber, SyncContinuity, UncheckedBelowFloor,
     };
     use crate::{metrics::ExecutorMetrics, SubscriberError};
     use futures::{future, stream::FuturesOrdered};
@@ -1830,7 +1907,7 @@ mod tests {
     use tn_test_utils::CommitteeFixture;
     use tn_types::{
         Certificate, CommittedSubDag, Committee, ConsensusHeader, ConsensusHeaderDigest,
-        ConsensusOutput, ReputationScores, TnReceiver as _, TnSender as _, B256,
+        ConsensusOutput, Notifier, ReputationScores, TnReceiver as _, TnSender as _, B256,
     };
     use tokio::sync::mpsc;
 
@@ -1944,6 +2021,7 @@ mod tests {
             &mut consensus_chain,
             waiting,
             Duration::from_secs(3),
+            true,
         )
         .await;
 
@@ -1986,6 +2064,7 @@ mod tests {
             &mut consensus_chain,
             waiting,
             Duration::from_secs(3),
+            true,
         )
         .await;
 
@@ -2058,6 +2137,7 @@ mod tests {
             &mut consensus_chain,
             waiting,
             Duration::from_secs(3),
+            true,
         )
         .await;
 
@@ -2134,6 +2214,154 @@ mod tests {
         assert_eq!(subscriber.inner.consensus_chain.latest_consensus_number(), OUTPUTS);
     }
 
+    /// Fill the `consensus_output` queue (its receiver subscribed) with copies of an output
+    /// numbered 0, a number no output the drain saves has, and return how many it took.
+    fn fill_consensus_output(
+        consensus_bus: &ConsensusBusApp,
+        fixture: &CommitteeFixture<MemDatabase>,
+    ) -> usize {
+        let certificates: Vec<_> =
+            fixture.headers().iter().map(|header| fixture.certificate(header)).collect();
+        let (filler, _) = output_at(&certificates, &fixture.committee(), 0, 0, B256::ZERO.into());
+        let mut queued = 0;
+        while consensus_bus.consensus_output().try_send(filler.clone()).is_ok() {
+            queued += 1;
+            assert!(queued <= 10_000, "consensus_output is a bounded queue");
+        }
+        queued
+    }
+
+    /// With the `consensus_output` queue full and nothing reading it, as during teardown, the
+    /// drain does not wait for room: it returns at once with every pending output saved in order,
+    /// and queues none of them, the first having found the queue full. A drain that waited on the
+    /// send never returned here, and no output behind the first was saved.
+    #[tokio::test]
+    async fn shutdown_drain_does_not_wait_on_a_full_queue() {
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let temp_dir = TempDir::new().unwrap();
+        let mut consensus_chain =
+            ConsensusChain::new_for_test(temp_dir.path().to_owned(), fixture.committee())
+                .await
+                .unwrap();
+        let consensus_bus = ConsensusBusApp::new();
+        // held and never read, as by the epoch manager during teardown
+        let mut rx = consensus_bus.subscribe_consensus_output();
+        let capacity = fill_consensus_output(&consensus_bus, &fixture);
+        let waiting: FuturesOrdered<_> = chained_outputs(&fixture, 10)
+            .into_iter()
+            .map(|output| future::ready(Ok::<_, SubscriberError>(output)))
+            .collect();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            drain_pending_on_shutdown(
+                &consensus_bus,
+                &mut consensus_chain,
+                waiting,
+                Duration::from_secs(3),
+                true,
+            ),
+        )
+        .await
+        .expect("the drain does not wait for room in the queue");
+
+        assert_eq!(consensus_chain.latest_consensus_number(), 10, "every pending output is saved");
+        let queued: Vec<u64> =
+            std::iter::from_fn(|| rx.try_recv().ok()).map(|output| output.number()).collect();
+        assert_eq!(queued, vec![0; capacity], "no pending output is queued past a full queue");
+    }
+
+    /// The drain queues nothing after the first output the queue does not take, even once the
+    /// queue has room again. Here output 1 takes the last slot, output 2 finds the queue full, and
+    /// the epoch manager then takes one output; outputs 3 and 4 are still only saved. The queue
+    /// keeps a run that ends at output 1, and the leftover drain's Phase 2 forwards outputs 2 to 4
+    /// from the consensus DB. Queueing output 3 would let Phase 1 forward it past output 2.
+    #[tokio::test]
+    async fn shutdown_drain_queues_nothing_after_the_first_unsent_output() {
+        use futures::FutureExt as _;
+
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let temp_dir = TempDir::new().unwrap();
+        let mut consensus_chain =
+            ConsensusChain::new_for_test(temp_dir.path().to_owned(), fixture.committee())
+                .await
+                .unwrap();
+        let consensus_bus = ConsensusBusApp::new();
+        let rx = Arc::new(std::sync::Mutex::new(consensus_bus.subscribe_consensus_output()));
+        let capacity = fill_consensus_output(&consensus_bus, &fixture);
+        // room for exactly one output
+        assert_eq!(rx.lock().unwrap().try_recv().map(|output| output.number()).ok(), Some(0));
+        let [out1, out2, out3, out4]: [ConsensusOutput; 4] =
+            chained_outputs(&fixture, 4).try_into().unwrap();
+
+        let saved = consensus_chain.clone();
+        let reader = rx.clone();
+        let mut waiting = FuturesOrdered::new();
+        waiting.push_back(future::ready(Ok::<_, SubscriberError>(out1)).boxed());
+        waiting.push_back(future::ready(Ok(out2)).boxed());
+        // the drain polls for output 3 only once output 2's save and send are done; the epoch
+        // manager takes one output before output 3 completes
+        waiting.push_back(
+            async move {
+                while saved.latest_consensus_number() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(reader.lock().unwrap().try_recv().is_ok(), "the queue has outputs");
+                Ok(out3)
+            }
+            .boxed(),
+        );
+        waiting.push_back(future::ready(Ok(out4)).boxed());
+
+        drain_pending_on_shutdown(
+            &consensus_bus,
+            &mut consensus_chain,
+            waiting,
+            Duration::from_secs(3),
+            true,
+        )
+        .await;
+
+        assert_eq!(consensus_chain.latest_consensus_number(), 4, "every pending output is saved");
+        let queued: Vec<u64> = std::iter::from_fn(|| rx.lock().unwrap().try_recv().ok())
+            .map(|output| output.number())
+            .collect();
+        let mut expected = vec![0; capacity - 2];
+        expected.push(1);
+        assert_eq!(queued, expected, "the queue ends at output 1, before the first unsent output");
+    }
+
+    /// A drain that starts with forwarding off, as after the run loop's send of an earlier output
+    /// was dropped, saves every pending output and queues none, though the queue has room: the
+    /// epoch manager may have freed that room after the earlier output went unsent.
+    #[tokio::test]
+    async fn shutdown_drain_with_forwarding_off_only_saves() {
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let temp_dir = TempDir::new().unwrap();
+        let mut consensus_chain =
+            ConsensusChain::new_for_test(temp_dir.path().to_owned(), fixture.committee())
+                .await
+                .unwrap();
+        let consensus_bus = ConsensusBusApp::new();
+        let mut rx = consensus_bus.subscribe_consensus_output();
+        let waiting: FuturesOrdered<_> = chained_outputs(&fixture, 3)
+            .into_iter()
+            .map(|output| future::ready(Ok::<_, SubscriberError>(output)))
+            .collect();
+
+        drain_pending_on_shutdown(
+            &consensus_bus,
+            &mut consensus_chain,
+            waiting,
+            Duration::from_secs(3),
+            false,
+        )
+        .await;
+
+        assert_eq!(consensus_chain.latest_consensus_number(), 3, "every pending output is saved");
+        assert!(rx.try_recv().is_err(), "nothing is queued with forwarding off");
+    }
+
     /// A subscriber that runs more than a buffer ahead of the epoch manager must not lose outputs.
     ///
     /// The epoch manager stops reading `consensus_output` whenever the engine's bounded queue is
@@ -2162,11 +2390,15 @@ mod tests {
         let mut rx_consensus_output = consensus_bus.subscribe_consensus_output();
         let mut producer_chain = consensus_chain.clone();
         let producer = tokio::spawn(async move {
+            // never fired: every send waits for room
+            let shutdown = Notifier::new();
+            let rx_shutdown = shutdown.subscribe();
             for output in outputs {
-                subscriber
-                    .handle_consensus_output(&mut producer_chain, output)
+                let forward = subscriber
+                    .handle_consensus_output(&mut producer_chain, output, &rx_shutdown)
                     .await
                     .expect("a contiguous output saves and sends");
+                assert_eq!(forward, Forward::Sent);
             }
         });
 
@@ -2600,6 +2832,69 @@ mod tests {
             assert!(!rejoin.is_pending(epoch), "settled by the demotion, not by the catch-up loop");
             assert_eq!(rejoin.attempts(epoch), 1, "a failed promotion");
         }
+
+        /// Shutdown while `run` waits to send an output into a full `consensus_output` queue that
+        /// nothing reads, as during a teardown, drops that send. `run` returns promptly with every
+        /// fetched output still waiting saved, and the queue holds the outputs before the unsent
+        /// one and nothing past it, so the leftover drain forwards the rest from the consensus DB
+        /// without a gap. When the send was not raced it waited until the abort, and the waiting
+        /// outputs were lost. The timeout is wider than the epoch manager's 200 ms grace
+        /// (`EPOCH_TASK_EXIT_GRACE`) so that slow fsyncs on a loaded runner do not fail the test;
+        /// without the race `run` never returns at all.
+        #[tokio::test]
+        async fn run_saves_waiting_outputs_when_shutdown_meets_a_full_queue() {
+            const WAITING: u64 = 5;
+            let (fixture, _temp_dir, chain, bus) = setup().await;
+            let subscriber = sync_subscriber(&fixture, chain.clone(), &bus);
+            // held and never read, as by the epoch manager during teardown
+            let mut rx_consensus_output = bus.subscribe_consensus_output();
+            let capacity = u64::try_from(fill_consensus_output(&bus, &fixture)).unwrap();
+            while rx_consensus_output.try_recv().is_ok() {}
+
+            // the queue's worth, the output whose send waits, and the outputs behind it
+            let total = capacity + 1 + WAITING;
+            let (tx_sequence, rx_sequence) = mpsc::channel(usize::try_from(total).unwrap());
+            for _ in 0..total {
+                let sub_dag = led_at(&fixture, BlockNumHash::new(1, local_hash(1)), false);
+                tx_sequence.send(sub_dag).await.unwrap();
+            }
+            let shutdown = Notifier::new();
+            let mut run =
+                tokio::spawn(subscriber.run(shutdown.subscribe(), rx_sequence, chain.clone()));
+
+            // the output past the queue's worth is saved before its send waits
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while chain.latest_consensus_number() < capacity + 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("run fills the queue");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                chain.latest_consensus_number(),
+                capacity + 1,
+                "the send waits on the queue"
+            );
+
+            shutdown.notify();
+            tokio::time::timeout(Duration::from_secs(5), &mut run)
+                .await
+                .expect("run returns once shutdown drops the waiting send")
+                .expect("join run")
+                .expect("run ends cleanly");
+
+            assert_eq!(chain.latest_consensus_number(), total, "every waiting output is saved");
+            let queued: Vec<u64> = std::iter::from_fn(|| rx_consensus_output.try_recv().ok())
+                .map(|output| output.number())
+                .collect();
+            assert_eq!(
+                queued,
+                (1..=capacity).collect::<Vec<_>>(),
+                "the queue ends before the first unsent output"
+            );
+            drop(tx_sequence);
+        }
     }
 
     mod land_path_obs {
@@ -2744,9 +3039,10 @@ mod tests {
             let output = chained_outputs(&fixture, 1).remove(0);
             let leader_round = output.sub_dag().leader_round();
 
+            let rx_shutdown = Notifier::new().subscribe();
             let (result, events) =
-                capture(subscriber.handle_consensus_output(&mut chain, output)).await;
-            result.expect("the output saves and is forwarded");
+                capture(subscriber.handle_consensus_output(&mut chain, output, &rx_shutdown)).await;
+            assert_eq!(result.expect("the output saves and is forwarded"), Forward::Sent);
             assert_eq!(rx_consensus_output.try_recv().expect("forwarded").number(), 1);
 
             let saved = only(&events, "output saved");
