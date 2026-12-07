@@ -916,15 +916,15 @@ where
                             worker_base_fee,
                         )
                         .await?;
+                    // The worker's one peer-count task lives as long as its swarm, on the node's
+                    // spawner, so later epoch entries start nothing (#1438).
+                    engine.spawn_worker_peer_count(worker_id, network_handle.clone()).await?;
                 }
                 WorkerState::Stopped | WorkerState::Running => {
                     // Restore this epoch's fee before a removed worker starts accepting again.
                     engine.restart_worker_rpc(worker_id, base_fee).await?;
                 }
             }
-
-            // Each epoch owns one peer-count task, including for RPCs bound before startup sync.
-            engine.respawn_worker_network_tasks(worker_id, network_handle.clone()).await?;
         }
 
         // Ensure the worker's transaction pool charges the accumulator's base fee for this epoch.
@@ -1669,6 +1669,18 @@ mod tests {
             Unsubscribe(WorkerId, String),
         }
 
+        /// The tasks of `tasks` that keep a worker's `net_peerCount` current, sorted.
+        fn peer_count_tasks(tasks: &TaskManager) -> Vec<String> {
+            let mut names = tasks
+                .to_string()
+                .lines()
+                .filter(|line| line.contains("Network Peers"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names
+        }
+
         let temp = tempfile::TempDir::new()?;
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre!("two workers"))?;
         let fixture =
@@ -1705,7 +1717,8 @@ mod tests {
         drop(base_port_reservation);
         drop(worker_port_reservation);
         let chain = Arc::new(config.chain_spec());
-        let network_tasks = TaskManager::default();
+        // the node's task manager: the reth env, and so the engine, spawn on it
+        let mut network_tasks = TaskManager::default();
         let accumulator = GasAccumulator::new(2);
         let reth_env =
             RethEnv::new(&node_config, &network_tasks, reth_db.clone(), None, accumulator.clone())?;
@@ -1828,7 +1841,7 @@ mod tests {
                                 {
                                     let _ = window_sender.send((worker_id, update, epoch));
                                 } else if let NetworkCommand::ConnectedPeerIds { reply } = command {
-                                    let _ = reply.send(Default::default());
+                                    let _ = reply.send(vec![tn_network_libp2p::PeerId::random()]);
                                 }
                             }
                         })
@@ -1844,6 +1857,15 @@ mod tests {
                 )
             })
             .collect();
+        // Startup runs this as soon as the node networks exist: worker 0's RPC reports the
+        // swarm's peers before any epoch entry (#1438).
+        manager.spawn_worker_zero_peer_count(&engine).await?;
+        wait_until(Duration::from_secs(5), "startup net_peerCount reports a peer", || async {
+            let peers: String =
+                startup_client.request("net_peerCount", jsonrpsee::rpc_params![]).await?;
+            Ok(peers == "0x1")
+        })
+        .await?;
         let publishers = committee
             .authorities()
             .into_iter()
@@ -1975,6 +1997,7 @@ mod tests {
 
         drop(workers);
         epoch_tasks.update_tasks();
+        assert_eq!(peer_count_tasks(&epoch_tasks), Vec::<String>::new());
         epoch_tasks.abort_all_tasks();
         epoch_tasks.wait_for_task_shutdown().await;
         drop(epoch_tasks);
@@ -1998,6 +2021,7 @@ mod tests {
         assert_eq!(retained_pool.block_info().pending_basefee, FEE + 3);
         drop(repeated);
         repeat_tasks.update_tasks();
+        assert_eq!(peer_count_tasks(&repeat_tasks), Vec::<String>::new());
         repeat_tasks.abort_all_tasks();
         repeat_tasks.wait_for_task_shutdown().await;
         drop(repeat_tasks);
@@ -2112,6 +2136,7 @@ mod tests {
         );
         drop(shrunk);
         shrink_tasks.update_tasks();
+        assert_eq!(peer_count_tasks(&shrink_tasks), Vec::<String>::new());
         shrink_tasks.abort_all_tasks();
         shrink_tasks.wait_for_task_shutdown().await;
         drop(shrink_tasks);
@@ -2178,6 +2203,17 @@ mod tests {
         assert!(
             next_tasks.to_string().contains("regrown worker 1 task"),
             "worker 1 must register tasks with the regrown epoch"
+        );
+        // Four epoch entries started no peer-count task: each worker has the one it got at
+        // startup (worker 0) or at its first init (worker 1), on the node's task manager.
+        assert_eq!(peer_count_tasks(&next_tasks), Vec::<String>::new());
+        network_tasks.update_tasks();
+        assert_eq!(
+            peer_count_tasks(&network_tasks),
+            vec![
+                "Task: Worker 0 Network Peers (not critical)",
+                "Task: Worker 1 Network Peers (not critical)",
+            ],
         );
         assert_eq!(
             engine.get_worker_transaction_pool(&1).await?.block_info().pending_basefee,

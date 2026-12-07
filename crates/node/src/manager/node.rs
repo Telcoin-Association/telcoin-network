@@ -1138,6 +1138,7 @@ where
                 on_chain_workers,
             )
             .await?;
+        self.spawn_worker_zero_peer_count(&engine).await?;
         let primary_network_handle = self
             .primary_network_handle
             .as_ref()
@@ -1822,6 +1823,21 @@ where
             .collect::<eyre::Result<Vec<_>>>()?;
 
         Ok((primary_address, worker_addresses))
+    }
+
+    /// Start worker 0's peer-count task as soon as the node networks exist (issue #1438).
+    ///
+    /// Worker 0's RPC binds before the swarms start, and its `net_peerCount` would read 0 through
+    /// startup sync, replay and the peer wait if the count waited for the first epoch. The task
+    /// runs on the node's task spawner until the process stops; epoch entry starts no other.
+    async fn spawn_worker_zero_peer_count(&self, engine: &ExecutionNode) -> eyre::Result<()> {
+        let network_handle = self
+            .worker_network_handles
+            .get(usize::from(DEFAULT_WORKER_ID))
+            .ok_or_else(|| eyre!("no network handle for worker {DEFAULT_WORKER_ID}"))?
+            .clone();
+        engine.spawn_worker_peer_count(DEFAULT_WORKER_ID, network_handle).await?;
+        Ok(())
     }
 
     /// Loop, starting a new epoch on each iteration until shutdown.
