@@ -10,7 +10,7 @@ use tn_storage::mem_db::MemDatabase;
 use tn_test_utils_committee::{AuthorityFixture, CommitteeFixture};
 use tn_types::{
     AuthorityIdentifier, BlockNumHash, BlsPublicKey, BlsSignature, Certificate, Committee, Header,
-    Vote,
+    HeaderParams, Vote,
 };
 
 #[tokio::test]
@@ -28,16 +28,16 @@ async fn test_certificate_signers_are_ordered() {
     // The authority that creates the Header
     let authority = authorities[0];
 
-    let header = Header::new(
-        authority.id(),
-        1,
-        1,
-        IndexMap::new(),
-        BTreeSet::new(),
-        BlockNumHash::default(),
-        authority.seed_signature(1, 1),
-        tn_types::now_ms(),
-    );
+    let header = Header::new(HeaderParams {
+        author: authority.id(),
+        round: 1,
+        epoch: 1,
+        payload: IndexMap::new(),
+        parents: BTreeSet::new(),
+        latest_execution_block: BlockNumHash::default(),
+        seed_signature: authority.seed_signature(1, 1),
+        created_at: tn_types::now_ms(),
+    });
 
     // WHEN
     let mut votes: Vec<(AuthorityIdentifier, BlsSignature)> = Vec::new();

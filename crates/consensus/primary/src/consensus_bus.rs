@@ -1893,11 +1893,22 @@ impl ConsensusBusApp {
 
     /// Send a request to download the epoch pack file for the provided Epoch.
     /// Use this when you only have the epoch vs the EpochRecords.
+    ///
+    /// Epoch 0 is skipped while its only record is the in-memory dummy, which names no final
+    /// header, so no peer can serve a pack for it.
     pub async fn request_epoch_pack_file_by_epoch(
         &self,
         current_epoch: Epoch,
         consensus_chain: &ConsensusChain,
     ) {
+        if current_epoch == 0 && consensus_chain.epochs().contains_dummy_epoch0().await {
+            info!(
+                target: "primary",
+                current_epoch,
+                "skipping epoch pack request: epoch 0 has only the dummy record"
+            );
+            return;
+        }
         // We are starting a new epoch behind consensus so make sure we have the pack file.
         // If we still have epochs to fetch then add to the queue until we are out of epoch records.
         // For epoch 0: `saturating_sub(1)` yields 0, so record_by_epoch(0) would return the

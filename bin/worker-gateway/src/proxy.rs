@@ -64,10 +64,7 @@ use std::{
 
 use axum::{
     body::{Body, Bytes, HttpBody as _},
-    extract::{
-        rejection::{BytesRejection, FailedToBufferBody},
-        FromRequest as _, FromRequestParts, Request, State,
-    },
+    extract::{FromRequestParts, Request, State},
     http::{header, request::Parts, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::Response,
     Extension, RequestExt as _,
@@ -938,57 +935,62 @@ impl hyper::body::Body for HeldAnswer {
 
 /// Buffer the request body into one allocation.
 ///
-/// A body with a declared length is copied chunk by chunk into a buffer of
-/// exactly that size, so each read-buffer chunk is released as soon as it is
-/// copied and the body is never copied again. The `Bytes` extractor would keep
-/// every chunk until the body ends and then join them into a fresh buffer,
-/// nearly doubling what a held body costs. A chunked body still goes through
-/// the extractor, which enforces `--max-request-bytes` while reading.
+/// The body is copied chunk by chunk into one buffer, so each read-buffer chunk
+/// is released as soon as it is copied and the body is never copied again. The
+/// `Bytes` extractor would keep every chunk until the body ends and then join
+/// them into a fresh buffer. For a chunked body sent a byte per chunk, each held
+/// chunk is a slice that keeps a whole hyper read buffer alive, so a slow body
+/// pinned far more memory than the byte budget counts for it (#1898).
+///
+/// A body with a declared length gets a buffer of exactly that size: the
+/// router's byte-budget layer (`server::reserve_request_bytes`, always
+/// installed with the same cap as the body limit) refuses a declared length over
+/// the cap before this runs, and hyper never yields more than the declared
+/// length. A chunked body's buffer grows as it arrives, and the body limit
+/// refuses it once it passes `--max-request-bytes`.
+///
+/// The buffer's spare capacity is released before it becomes `Bytes`. A
+/// chunked body's buffer grows by doubling, and `Bytes::from(Vec)` keeps the
+/// whole allocation when the length is short of the capacity, so the body,
+/// held until the upstream answers, could otherwise pin up to twice its length.
 async fn read_body(request: Request) -> Result<Bytes, Response> {
     let declared = request.body().size_hint().exact().and_then(|len| usize::try_from(len).ok());
-    let Some(len) = declared else {
-        return Bytes::from_request(request, &())
-            .await
-            .map_err(|rejection| reject_body(&rejection));
-    };
-    // the router's byte-budget layer (`server::reserve_request_bytes`, always
-    // installed with the same cap as the body limit) refuses a declared length
-    // over the cap before this runs, and hyper never yields more than the
-    // declared length, so the body limit cannot trip here and the allocation is
-    // bounded by the cap: a read error is the client aborting the body
-    let mut body = Vec::with_capacity(len);
+    let mut body = Vec::with_capacity(declared.unwrap_or_default());
     let mut chunks = request.into_limited_body().into_data_stream();
     while let Some(chunk) = chunks.next().await {
-        let chunk = chunk.map_err(|err| {
-            debug!(target: "gateway::proxy", %err, "failed to buffer request body");
-            error_response(&GatewayError::UnreadableBody, b"")
-        })?;
-        body.extend_from_slice(&chunk);
+        body.extend_from_slice(&chunk.map_err(reject_body)?);
     }
-    Ok(Bytes::from(body))
+    Ok(Bytes::from(body.into_boxed_slice()))
 }
 
-/// Answer a body-buffering failure: a length-limit trip is a client error worth
-/// warning about; any other buffering failure (e.g. the client aborted mid-body)
-/// is not "oversized" and is logged quietly at debug.
-fn reject_body(rejection: &BytesRejection) -> Response {
-    match rejection {
-        BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_)) => {
-            if let Some(suppressed) = OVERSIZED_BODY_WARNINGS.admit() {
-                warn!(
-                    target: "gateway::proxy",
-                    %rejection,
-                    suppressed,
-                    "rejecting oversized request body"
-                );
-            }
-            error_response(&GatewayError::RequestTooLarge, b"")
+/// Answer a body that could not be read whole: `413` when it passed the body
+/// limit, otherwise `400`, as when the client aborted the body or sent a
+/// malformed chunk.
+fn reject_body(err: axum::Error) -> Response {
+    if exceeds_body_limit(&err) {
+        if let Some(suppressed) = OVERSIZED_BODY_WARNINGS.admit() {
+            warn!(target: "gateway::proxy", %err, suppressed, "rejecting oversized request body");
         }
-        _ => {
-            debug!(target: "gateway::proxy", %rejection, "failed to buffer request body");
-            error_response(&GatewayError::UnreadableBody, b"")
-        }
+        error_response(&GatewayError::RequestTooLarge, b"")
+    } else {
+        debug!(target: "gateway::proxy", %err, "failed to buffer request body");
+        error_response(&GatewayError::UnreadableBody, b"")
     }
+}
+
+/// Whether a body read failed on the body limit. `into_limited_body` wraps
+/// `http_body_util::Limited` in an axum body, which wraps its error in
+/// `axum::Error`, so the limit's error sits under one or more of those layers.
+/// axum's own `Bytes` extractor tells the two apart the same way.
+fn exceeds_body_limit(err: &axum::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(err) = source {
+        if err.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        source = err.source();
+    }
+    false
 }
 
 /// Answer a request whose method is not `POST` with the `405` error envelope,
@@ -5016,5 +5018,75 @@ mod tests {
             let body = axum::body::to_bytes(relayed.into_body(), usize::MAX).await.expect("body");
             assert_eq!(body, BODY.as_bytes(), "{case}");
         }
+    }
+
+    /// A body without a declared length is copied chunk by chunk, and each
+    /// chunk is dropped before the next is read, so a body sent a byte per
+    /// chunk holds no read buffer per byte (#1898). Each frame owns a marker
+    /// that counts the frames alive, and the stream records that count each
+    /// time it is asked for the next frame.
+    #[tokio::test]
+    async fn chunked_body_releases_each_chunk_once_copied() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Frame {
+            byte: [u8; 1],
+            alive: Arc<AtomicUsize>,
+        }
+        impl AsRef<[u8]> for Frame {
+            fn as_ref(&self) -> &[u8] {
+                &self.byte
+            }
+        }
+        impl Drop for Frame {
+            fn drop(&mut self) {
+                self.alive.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let payload = br#"{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}"#;
+        let alive = Arc::new(AtomicUsize::new(0));
+        let most_held = Arc::new(AtomicUsize::new(0));
+        let frames = futures::stream::iter(payload.iter().copied()).map({
+            let alive = Arc::clone(&alive);
+            let most_held = Arc::clone(&most_held);
+            move |byte| {
+                most_held.fetch_max(alive.load(Ordering::SeqCst), Ordering::SeqCst);
+                alive.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(Bytes::from_owner(Frame {
+                    byte: [byte],
+                    alive: Arc::clone(&alive),
+                }))
+            }
+        });
+        let request = Request::new(Body::from_stream(frames));
+        assert!(request.body().size_hint().exact().is_none(), "the body declares no length");
+
+        let body = read_body(request).await.expect("the body is read");
+        assert_eq!(&body[..], &payload[..]);
+        assert_eq!(most_held.load(Ordering::SeqCst), 0, "a chunk was held past its copy");
+        assert_eq!(alive.load(Ordering::SeqCst), 0, "every chunk is released");
+    }
+
+    /// A chunked body that passes the body limit is refused with `413`, and
+    /// one whose read fails otherwise with `400`. With no `DefaultBodyLimit`
+    /// layer the limit is axum's default of 2 MiB.
+    #[tokio::test]
+    async fn chunked_body_read_errors_keep_their_status() {
+        let mib = Bytes::from(vec![b' '; 1024 * 1024]);
+        let over = futures::stream::iter(std::iter::repeat_n(mib, 3).map(Ok::<_, std::io::Error>));
+        let refused = read_body(Request::new(Body::from_stream(over)))
+            .await
+            .expect_err("3 MiB passes the 2 MiB default limit");
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let aborted = futures::stream::iter([
+            Ok(Bytes::from_static(b"{")),
+            Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "client went away")),
+        ]);
+        let refused = read_body(Request::new(Body::from_stream(aborted)))
+            .await
+            .expect_err("a failed read is refused");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     }
 }

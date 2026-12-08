@@ -171,9 +171,10 @@ impl<DB: Database> AuthorityFixture<DB> {
             config.parameters = overwrite.clone();
         }
         // The node info defaults to one worker; give the fixture `number_of_workers` entries so
-        // its p2p info matches the committee. Worker 0 keeps the key config's worker key (the
-        // key config holds a single worker key); workers 1.. are the SAME nodes the committee's
-        // bootstrap entry advertises for this authority, so committee and node info agree.
+        // its p2p info matches the committee. Worker 0 keeps the default node-info entry (its
+        // key is overwritten below with the key config's worker-0 key); workers 1.. are cloned
+        // from the committee's bootstrap entry, whose keys are derived per worker id from the
+        // same key config, so committee and node info advertise the same worker identities.
         let advertised: Vec<P2pNode> = committee
             .bootstrap_servers()
             .get(authority.protocol_key())

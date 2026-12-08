@@ -637,7 +637,8 @@ where
     /// Refresh each active handle and initialize pools and RPC servers in id order to preserve the
     /// engine's contiguous worker indexing, then bring up the epoch networks concurrently.
     /// Extra configured swarms keep listening, so they get this epoch's admission window and its
-    /// renewal, but no worker node, until a future epoch activates their ids.
+    /// renewal, but no worker node and no batch-topic subscription, until a future epoch
+    /// activates their ids.
     /// Workers removed from the committee close transaction admission before the new epoch's
     /// workers start.
     #[allow(clippy::too_many_arguments)]
@@ -723,6 +724,11 @@ where
     /// admission falls back to Missing (startup) or Stale (after a shrink), and both map to Open
     /// under Closed. Each gets the same window as the active workers and its renewal on this
     /// epoch's spawner. No worker node, gossip subscription or dial starts for these ids.
+    ///
+    /// Each also drops its batch topic (#1459). A swarm subscribed while its id was active would
+    /// otherwise keep that epoch's publisher allowlist and relay batches from validators who have
+    /// since left the committee, with no worker node to deliver them to. A dropped topic is
+    /// logged at debug; dropping a topic the swarm never joined does nothing and logs nothing.
     async fn publish_inactive_worker_windows(
         &self,
         consensus_config: &ConsensusConfig<DB>,
@@ -742,7 +748,7 @@ where
                 .iter()
                 .skip(consensus_config.committee().number_of_workers())
                 .map(|handle| {
-                    Self::init_network_for_epoch(
+                    let window = Self::init_network_for_epoch(
                         handle.inner_handle(),
                         u64::from(consensus_config.committee().epoch()),
                         previous_committee_keys.clone(),
@@ -750,7 +756,23 @@ where
                         next_committee_keys.clone(),
                         epoch_task_spawner,
                         consensus_config.network_config().admission().refresh_interval(),
-                    )
+                    );
+                    let worker_id = handle.worker_id();
+                    let batch_topic = tn_config::LibP2pConfig::worker_batch_topic(
+                        consensus_config.chain_id(),
+                        worker_id,
+                    );
+                    async move {
+                        window.await?;
+                        if handle.inner_handle().unsubscribe(batch_topic).await? {
+                            debug!(
+                                target: "epoch-manager",
+                                worker_id,
+                                "dropped the batch topic of a worker outside the committee's worker range"
+                            );
+                        }
+                        Ok::<_, eyre::Report>(())
+                    }
                 }),
         )
         .await
@@ -1828,18 +1850,21 @@ mod tests {
             .map(|authority| *authority.protocol_key())
             .collect::<HashSet<_>>();
         let chain_id = consensus_config.chain_id();
+        // the active workers subscribe as validators and unsubscribe as observers; every
+        // configured worker above them drops its topic in either mode (#1459)
+        let configured_workers = WorkerId::try_from(count.get())?;
         let mut assert_topics = |active_workers: WorkerId| -> eyre::Result<()> {
-            let expected = (0..active_workers)
+            let expected = (0..configured_workers)
                 .map(|worker_id| {
                     let topic = format!("tn-worker-{chain_id}-{worker_id}");
-                    if mode.is_observer() {
+                    if mode.is_observer() || worker_id >= active_workers {
                         BatchTopicChange::Unsubscribe(worker_id, topic)
                     } else {
                         BatchTopicChange::Subscribe(worker_id, topic, Some(publishers.clone()))
                     }
                 })
                 .collect::<Vec<_>>();
-            let actual = (0..active_workers)
+            let actual = (0..configured_workers)
                 .map(|_| topic_receiver.try_recv().map_err(Into::into))
                 .collect::<eyre::Result<Vec<_>>>()?;
             assert!(

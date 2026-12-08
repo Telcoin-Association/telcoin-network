@@ -100,6 +100,15 @@ The epoch-closing operations execute as **system calls**, which are special tran
 
 System calls are invisible to users. They do not appear in the transaction list, do not consume block gas, and do not affect the gas used counter. Their effects are visible only through state changes (updated balances, committee rotations) and the block header metadata (`extra_data` and `withdrawals` fields).
 
+#### Registry events from epoch-closing calls
+
+A system call builds no receipt, as on Ethereum. The events the `ConsensusRegistry` emits while it closes an epoch, such as `NewEpoch`, `ValidatorActivated`, `ValidatorExited` and `ValidatorSlashed`, therefore appear in no receipt, in no block's `logs_bloom`, in no `eth_getLogs` answer and in no log subscription. Adding them would change the receipts root, which would be a hard fork, so this does not change. To follow epoch closes, use these reads instead; they agree with each other:
+
+* The closing block is the only block whose header `extraData` is 32 bytes long (the epoch seed). Every other block's `extraData` is empty.
+* A block's epoch is the upper 32 bits of its header `nonce`, which is `(epoch << 32) | round`.
+* Once epoch E + 1 has begun, the registry's `getEpochInfo(E + 1).blockHeight` ([tn\_getEpochInfo](rpc-methods/tn/tn_getepochinfo.md)) is the first block of E + 1, so E closed in the block before it. `getCurrentEpoch()` ([tn\_getCurrentEpoch](rpc-methods/tn/tn_getcurrentepoch.md)) read by `eth_call` returns E at the block before the closing block and E + 1 at the closing block. The registry keeps the epochs from three before the current one to two after it, and a request outside that range reverts.
+* [tn\_epochRecord](rpc-methods/tn/tn_epochrecord.md)`(E)` returns the certified record of epoch E, whose `final_state` is the closing block's number and hash. It works for any past epoch the node holds. Validators should not serve the `tn` namespace publicly, so read it from a node that does not validate.
+
 #### Pre-Execution System Calls
 
 In addition to epoch-closing calls, every block includes pre-execution system calls that run before user transactions:

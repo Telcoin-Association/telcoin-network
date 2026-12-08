@@ -247,9 +247,9 @@ where
                 // If things go down at exactly the wrong time we might have to replay the epoch end
                 // so account for that.
                 self.close_epoch(None, &reth_env, &gas_accumulator, target_hash).await?;
-                // write the record before clearing tables: a crash after an epoch-0 replay-close
-                // that left no durable record 0 would trip the epoch-0 guard above on every
-                // restart (peers cannot backfill epoch 0), bricking the node
+                // write the record before clearing tables: a restart that finds the record
+                // missing rebuilds it and then clears the tables (`recover_previous_epoch_record`),
+                // which is safe only because every close writes the record first
                 self.write_epoch_record(committee.epoch(), engine).await?;
                 self.clear_consensus_db_for_next_epoch(committee.epoch())?;
                 return Ok(RunEpochMode::NewEpoch);
