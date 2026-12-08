@@ -1097,6 +1097,7 @@ mod tests {
             "rejected",
             "timeout",
             "error",
+            "stopped",
         ];
         assert_eq!(VoteOutcome::ALL.map(VoteOutcome::as_str), labels);
         for (index, outcome) in VoteOutcome::ALL.into_iter().enumerate() {

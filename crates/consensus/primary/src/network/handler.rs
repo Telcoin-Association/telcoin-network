@@ -2511,11 +2511,15 @@ pub(crate) enum VoteOutcome {
     Timeout,
     /// A local failure (storage, the durability barrier, a channel, batch sync) ended the request.
     Error,
+    /// A final refusal because this node has stopped consensus for the header's epoch, as at an
+    /// epoch close (#1877). The proposer is not at fault: it reached the close later than this
+    /// node did.
+    Stopped,
 }
 
 impl VoteOutcome {
     /// The number of outcomes.
-    pub(crate) const COUNT: usize = 10;
+    pub(crate) const COUNT: usize = 11;
 
     /// Every outcome. An outcome's position here is its [`Self::index`].
     pub(crate) const ALL: [Self; Self::COUNT] = [
@@ -2529,6 +2533,7 @@ impl VoteOutcome {
         Self::Rejected,
         Self::Timeout,
         Self::Error,
+        Self::Stopped,
     ];
 
     /// The position of this outcome in [`Self::ALL`], for per-outcome arrays.
@@ -2546,6 +2551,7 @@ impl VoteOutcome {
             Self::Rejected => 7,
             Self::Timeout => 8,
             Self::Error => 9,
+            Self::Stopped => 10,
         }
     }
 
@@ -2567,6 +2573,9 @@ impl VoteOutcome {
             )) => Self::Behind,
             Err(PrimaryNetworkError::SupersededRequest { .. }) => Self::Superseded,
             Err(PrimaryNetworkError::Timeout(_)) => Self::Timeout,
+            Err(PrimaryNetworkError::InvalidHeader(HeaderError::EpochConsensusStopped(_))) => {
+                Self::Stopped
+            }
             Err(PrimaryNetworkError::InvalidHeader(
                 HeaderError::Storage(_)
                 | HeaderError::ClosedWatchChannel
@@ -2600,6 +2609,7 @@ impl VoteOutcome {
             Self::Rejected => "rejected",
             Self::Timeout => "timeout",
             Self::Error => "error",
+            Self::Stopped => "stopped",
         }
     }
 }
@@ -2768,6 +2778,8 @@ mod tests {
             newest_round: 6,
         };
         assert_eq!(outcome(Err(superseded), &timing), "superseded");
+        // a late proposer at a close is refused without fault: not an invalid header, not an error
+        assert_eq!(outcome(Err(HeaderError::EpochConsensusStopped(3).into()), &timing), "stopped");
         let storage = HeaderError::Storage(eyre::eyre!("disk"));
         assert_eq!(outcome(Err(storage.into()), &timing), "error");
         assert_eq!(
