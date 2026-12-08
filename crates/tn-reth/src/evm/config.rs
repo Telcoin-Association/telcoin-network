@@ -29,9 +29,9 @@
 //! `RethEnv::replay_epoch_close` is the faithful path for an epoch-closing block: it swaps in a
 //! detached accumulator and sets `TNBlockExecutionCtx::epoch_close_replay`, which takes the leader
 //! counts from `body.withdrawals` and the fee words from the block's own post-state, then checks
-//! the replayed state root against the header's. The RPC paths do not go through it: rebuilding
-//! the historical counts from `body.withdrawals` for `debug_executionWitness` is a known
-//! follow-up (#1589).
+//! the replay against the header and against what this node stored for the block. The RPC paths
+//! do not go through it: rebuilding the historical counts from `body.withdrawals` for
+//! `debug_executionWitness` is a known follow-up (#1589).
 //!
 //! Callers that construct a `RethEnv` with a defaulted accumulator (e.g. the snapshot machinery,
 //! `new_for_temp_chain`) must never drive block EXECUTION through it. The accumulator now backs

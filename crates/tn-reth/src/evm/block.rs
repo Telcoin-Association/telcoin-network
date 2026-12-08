@@ -281,8 +281,8 @@ impl TNBlockExecutionCtx {
 /// from `gas_accumulator`: the two values it would take from there (the leader counts and the
 /// accumulator's gas and fee data) are replaced by the values the block itself committed to.
 /// The fee words come from the block being checked, which is sound only because the replay then
-/// checks the post-state root against the header: a replayed close that writes different state
-/// than the producer's fails as a root mismatch.
+/// checks its post-state against what this node stored for the block: a replayed close that
+/// writes other state than the stored execution fails as a state mismatch.
 #[derive(Debug, Clone)]
 pub struct EpochCloseReplay {
     /// Leader counts for `applyIncentives`, rebuilt from the block's `body.withdrawals`.

@@ -456,7 +456,7 @@ pub struct SystemCallTrace {
     pub target: Address,
     /// ABI-encoded calldata this build's executor sends when it re-executes the block.
     ///
-    /// The replay's state-root check proves the state the block's calls left, not these bytes,
+    /// The replay's stored-state check proves the state the block's calls left, not these bytes,
     /// the logs or `gas_used`: an argument that changes no state, such as a fee word rewritten
     /// with its current value, is not bound by it. The bytes match the producer's when the
     /// producer built its calls the way this build does.

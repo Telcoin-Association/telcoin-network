@@ -2,8 +2,9 @@
 //!
 //! The closing block's system calls build no receipts, so their calldata and logs are not in any
 //! RPC response. [`RethEnv::replay_epoch_close`] re-executes the block over its parent's state with
-//! the close's inputs rebuilt from the block itself, checks the result against the header's state
-//! root, and returns each system call it made. The node never calls it.
+//! the close's inputs rebuilt from the block itself, checks the result against the header and
+//! against what this node stored for the block, and returns each system call it made. The node
+//! never calls it.
 
 use crate::{
     error::{EpochCloseStateDiff, StateReadError, TnRethError, TnRethResult},
@@ -47,9 +48,8 @@ impl RethEnv {
     /// ordinary history read: on a datadir that stores transactions by batch position it records
     /// the transaction-body read metrics and may fill the decoded-batch cache, as an RPC block
     /// read does. The executor's other log lines still fire (the `adiri` fork lines, the `error!`
-    /// line of a failed system call, reth's warning about a state root far from the tip),
-    /// inside an `epoch-close-replay` span that names the block, which tells them apart from
-    /// the node's own execution.
+    /// line of a failed system call), inside an `epoch-close-replay` span that names the block,
+    /// which tells them apart from the node's own execution.
     ///
     /// # Inputs
     ///
@@ -61,25 +61,54 @@ impl RethEnv {
     /// - The next-epoch base fee words passed to `setWorkerConfigsData` come from the block's own
     ///   post-state: that write is the block's last, so each worker's stored word is the word the
     ///   block wrote. This input comes from the block being checked, which is sound only because of
-    ///   the state-root check below: a replay that writes different state fails.
+    ///   the stored-state check below: a replay that writes other state than this node stored for
+    ///   the block fails.
+    ///
+    /// # Check
+    ///
+    /// The replay's gas total, receipts root and logs bloom must equal the header's `gas_used`,
+    /// `receipts_root` and `logs_bloom`. That covers the block's transactions but not its system
+    /// calls, which build no receipt and whose gas is not in the block's total.
+    ///
+    /// Then the replay's post-state is checked against what this node stored for the block:
+    /// every account and storage slot the replay touched, and every one the block's stored
+    /// changes list, must hold after the replay the value this node stored after the block. Any
+    /// other key was left at its parent value by both, so the whole post-state matches, and the
+    /// traces are those of the execution this node stored, system calls included.
+    ///
+    /// The check does not read the header's `state_root`. It binds the traces to this node's
+    /// stored execution of the block, not to the header, and damage to this node's own changeset
+    /// or history tables can go unnoticed. The gas total, receipts root and logs bloom are still
+    /// compared with the header's.
     ///
     /// # Errors
     ///
-    /// Fails closed: traces come back only when the replayed post-state root matches the
-    /// header's. The replay's gas total, receipts root and logs bloom are compared with the
-    /// header's too; that covers the block's transactions but not its system calls, which build no
-    /// receipt and whose gas is not in the block's total. The variant says whether the failure is
-    /// this node's or the block's.
+    /// Fails closed: traces come back only when both checks above pass. The variant says whether
+    /// the failure is this node's or the block's.
     ///
     /// [`TnRethError::Provider`] means this node could not read what the replay needs: a
     /// provider or database fault reading the block, its parent, the parent's state, the
-    /// `WorkerConfigs` rows at the closing block, or the historical state root. It says nothing
-    /// about the block, and a later call, or the same call on another node, may succeed. Two
-    /// cases need more than a retry: [`database_failed`](crate::error::database_failed) reports a
-    /// database that has failed for good until the node restarts, and a parent below a restored
-    /// datadir's state floor is refused with a
-    /// [`RestoredStateFloorError`](crate::error::RestoredStateFloorError) (reachable through
-    /// `ProviderError::downcast_other_ref`), which no call on this datadir gets past.
+    /// `WorkerConfigs` rows at the closing block, or the closing block's stored changes and the
+    /// state after it. It says nothing about the block, and the same call on another node may
+    /// succeed. On this node, a later call succeeds here:
+    ///
+    /// - `ProviderError::BlockHashNotFound` naming the closing block: the block is canonical but
+    ///   its execution output is not yet committed to the database. Retry once it is.
+    ///
+    /// Retrying the same node does not help in these:
+    ///
+    /// - `ProviderError::StateForHashNotFound` naming the closing block: the block is in the
+    ///   database but its stored changes are missing.
+    /// - A transaction-body pack that is missing or unreadable, until the packs are restored. A
+    ///   pack read that timed out waiting for the node's other pack reads is the exception, and
+    ///   passes once they finish.
+    /// - [`database_failed`](crate::error::database_failed): the database has failed for good until
+    ///   the node restarts.
+    /// - A parent below a restored datadir's state floor, refused with a
+    ///   [`RestoredStateFloorError`](crate::error::RestoredStateFloorError) (reachable through
+    ///   `ProviderError::downcast_other_ref`), which no call on this datadir gets past.
+    ///
+    /// Any other provider fault may pass on a later call.
     ///
     /// Every other variant is a refusal that repeats on each call for the same hash with this
     /// build:
@@ -113,28 +142,30 @@ impl RethEnv {
     /// close yields only `apply_incentives` and `conclude_epoch`; on the `adiri` registry fork
     /// block, `registry_migration` comes before the boundary calls. A close that applied a
     /// non-empty slash list cannot be replayed until the list is recoverable from the block: the
-    /// replay applies an empty list, so such a close fails the replay's state check.
+    /// replay applies an empty list, so such a close fails the replay's stored-state check.
     ///
     /// # Build features
     ///
     /// The replay runs the node's own executor, so it takes whatever branch this build takes. It
     /// must be built with the same `adiri` feature (which implies `faucet`) as the chain's
     /// producers, and without a `TN_GOVERNANCE_SAFE_FORK_EPOCH` override (read by `test-utils`
-    /// builds). A mismatch that changes execution surfaces as an error (a revert or a state-root
-    /// mismatch), not as a different trace.
+    /// builds). A mismatch that changes execution surfaces as an error (a revert, or a header or
+    /// stored-state mismatch), not as a different trace.
     ///
     /// # Cost
     ///
-    /// It re-executes the whole block, then computes the post-state root over the parent's
-    /// historical state. That computation loads every account and storage revert from the parent
-    /// up to the tip into memory, so its time and memory grow with the block's distance from the
-    /// tip; reth logs a warning about it past 32 blocks. One read transaction on the parent's
-    /// state stays open from before execution through the root. It blocks the calling thread, so
-    /// async callers should run it on a blocking task (`tokio::task::spawn_blocking`). One replay
-    /// runs at a time across every clone of the env: a second caller waits on its own (blocking)
-    /// thread until the first returns, and the queue of waiting callers is not bounded. The
-    /// traces for a given hash never change under the same build, so callers should cache them
-    /// rather than replay a block again.
+    /// It re-executes the whole block, then reads the block's stored changes and one value after
+    /// the block for each account and slot the replay touched or the block changed. Those reads
+    /// grow with the number of accounts and slots the closing block touched, not with its
+    /// distance from the tip. No read transaction outlives one step: the one over the parent's
+    /// state closes once the block has executed, before the check opens its own, and the reads of
+    /// the block, its parent's header and the fee words take brief ones of their own. It blocks
+    /// the calling thread, so async callers should run it on a blocking task
+    /// (`tokio::task::spawn_blocking`).
+    /// One replay runs at a time across every clone of the env: a second caller waits on its own
+    /// (blocking) thread until the first returns, and the queue of waiting callers is not
+    /// bounded. The traces for a given hash never change under the same build, so callers should
+    /// cache them rather than replay a block again.
     pub fn replay_epoch_close(&self, closing: B256) -> TnRethResult<Vec<SystemCallTrace>> {
         // taken before anything is read, so a caller that waits holds no read transaction
         let _one_replay_at_a_time = self.inner.epoch_close_replay_gate.lock();
@@ -771,7 +802,7 @@ mod tests {
     /// Commit a closing block whose header has `tamper` applied to one value execution fills,
     /// and check the replay refuses it as a header mismatch whose reason names `field` and gives
     /// the tampered header's `value` and the honest one, which is what the replay computes. The
-    /// state root is left as executed, so only the tampered value can fail the replay.
+    /// block's stored execution is the honest one, so only the tampered value can fail the replay.
     fn assert_header_mismatch(
         field: &str,
         value: fn(&ExecHeader) -> String,
