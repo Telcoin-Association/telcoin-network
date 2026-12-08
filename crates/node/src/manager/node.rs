@@ -1874,7 +1874,7 @@ where
             .get(usize::from(DEFAULT_WORKER_ID))
             .ok_or_else(|| eyre!("no network handle for worker {DEFAULT_WORKER_ID}"))?
             .clone();
-        engine.spawn_worker_peer_count(DEFAULT_WORKER_ID, network_handle).await?;
+        engine.spawn_worker_peer_count(network_handle).await?;
         Ok(())
     }
 

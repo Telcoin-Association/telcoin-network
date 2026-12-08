@@ -920,7 +920,7 @@ where
                         .await?;
                     // The worker's one peer-count task lives as long as its swarm, on the node's
                     // spawner, so later epoch entries start nothing (#1438).
-                    engine.spawn_worker_peer_count(worker_id, network_handle.clone()).await?;
+                    engine.spawn_worker_peer_count(network_handle.clone()).await?;
                 }
                 WorkerState::Stopped | WorkerState::Running => {
                     // Restore this epoch's fee before a removed worker starts accepting again.

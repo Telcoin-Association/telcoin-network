@@ -295,7 +295,8 @@ impl ExecutionNode {
         guard.set_worker_base_fee(worker_id, base_fee)
     }
 
-    /// Start the task that keeps one worker's `net_peerCount` current, using its own handle.
+    /// Start the task that keeps `net_peerCount` current for the worker `network_handle` belongs
+    /// to, using that handle.
     ///
     /// The task runs on the node's task spawner for the rest of the process (issue #1438): the
     /// node calls this for worker 0 as soon as the node networks exist, and for any other worker
@@ -304,11 +305,10 @@ impl ExecutionNode {
     /// worker.
     pub async fn spawn_worker_peer_count(
         &self,
-        worker_id: WorkerId,
         network_handle: WorkerNetworkHandle,
     ) -> eyre::Result<bool> {
         let guard = self.internal.read().await;
-        guard.spawn_worker_peer_count(worker_id, network_handle)
+        guard.spawn_worker_peer_count(network_handle)
     }
 
     /// Push the node's consensus catch-up state into every worker's RPC network shim.
