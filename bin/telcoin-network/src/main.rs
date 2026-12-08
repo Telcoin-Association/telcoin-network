@@ -6,6 +6,9 @@ use telcoin_network_cli::{
     NoArgs,
 };
 use tn_node::launch_node;
+// a dev-dependency of the integration tests in tests/, which run the built binary
+#[cfg(test)]
+use tempfile as _;
 
 fn main() {
     // Must be the first statement of main: reads and clears TN_BLS_PASSPHRASE
