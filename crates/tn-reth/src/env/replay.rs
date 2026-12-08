@@ -902,8 +902,13 @@ mod tests {
         let hash = tampered.recovered_block.hash();
 
         let err = chain.env.replay_epoch_close(hash).expect_err("mismatched withdrawals must fail");
+        // every withdrawals check returns this variant, so the reason says which one refused
         assert!(
-            matches!(err, TnRethError::InvalidEpochCloseWithdrawals { block, .. } if block == hash),
+            matches!(
+                &err,
+                TnRethError::InvalidEpochCloseWithdrawals { block, reason }
+                    if *block == hash && reason.contains("withdrawals root")
+            ),
             "unexpected error: {err:?}"
         );
 
