@@ -1028,10 +1028,12 @@ impl WorkerTxPool {
     /// per-sender slot limit and pool eviction apply to it as to any external one.
     ///
     /// A private copy already pooled at the same sender and nonce is stale: the target just
-    /// accepted a different transaction there. When the pool refuses the insert as an
-    /// underpriced replacement of such a copy, the copy is removed and the insert retried, so
-    /// this node does not serve the old transaction and its nonce until `--txpool.lifetime`. A
-    /// conflicting transaction of any other origin stays, and the refusal is returned.
+    /// accepted a different transaction there, and the copies go in in the order the targets
+    /// accepted them (`ForwardMirror` in `rpc_tx_forward.rs` queues them for one task), so the
+    /// pooled copy is the older one. When the pool refuses the insert as an underpriced
+    /// replacement of such a copy, the copy is removed and the insert retried, so this node does
+    /// not serve the old transaction and its nonce until `--txpool.lifetime`. A conflicting
+    /// transaction of any other origin stays, and the refusal is returned.
     pub(crate) async fn add_forwarded_private(
         &self,
         bytes: &[u8],
@@ -1079,14 +1081,29 @@ impl WorkerTxPool {
         self.0.pool_size()
     }
 
-    /// The number of private transactions in the pending subpool.
+    /// The number of pending transactions a forwarding node's build skips: every private one,
+    /// and every later nonce of a sender with a private one pending, since skipping a
+    /// transaction skips its sender's later nonces for that build
+    /// ([`BestTxns::forwarded_private`]).
     ///
     /// Walks the whole pending subpool. On a node that forwards its RPC submissions the private
     /// transactions are `--forward-txs-mirror` copies that the batch builder never packs, so the
-    /// builder subtracts them from [`Self::pool_size`]'s pending count on each wake. Only such a
+    /// builder subtracts this from [`Self::pool_size`]'s pending count on each wake. Only such a
     /// node calls this, and its pool holds little besides the copies.
-    pub fn pending_private_count(&self) -> usize {
-        self.0.get_pending_transactions_by_origin(TransactionOrigin::Private).len()
+    pub fn pending_skipped_when_forwarding(&self) -> usize {
+        let pending = self.0.pending_transactions();
+        let mut first_private: HashMap<Address, u64> = HashMap::new();
+        for tx in pending.iter().filter(|tx| tx.origin.is_private()) {
+            let first = first_private.entry(tx.sender()).or_insert(tx.nonce());
+            *first = (*first).min(tx.nonce());
+        }
+        if first_private.is_empty() {
+            return 0;
+        }
+        pending
+            .iter()
+            .filter(|tx| first_private.get(&tx.sender()).is_some_and(|&first| tx.nonce() >= first))
+            .count()
     }
 
     /// The shared window of transactions seen inside a validated peer batch.
@@ -1884,6 +1901,94 @@ mod tests {
         );
         assert!(pool.get(&external_hash).is_some());
         assert_eq!(pool.pool_size().pending, 2);
+        Ok(())
+    }
+
+    /// `--forward-txs-mirror` copies go into the pool in the order the targets accepted them, so
+    /// an earlier copy whose insert ran late can never replace a later one at the same nonce.
+    /// Thirty-two transactions accepted back to back at one nonce, each replacing the last, leave
+    /// the thirty-second in the pool. When each copy ran in a task of its own, on a runtime with
+    /// several threads, an earlier copy often went in last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn forward_mirror_inserts_in_acceptance_order() -> eyre::Result<()> {
+        const COPIES: u64 = 32;
+        let tmp_dir = TempDir::new()?;
+        let tasks = TaskManager::default();
+        let mut factory = TransactionFactory::new();
+        let (chain, _env, pool) = funded_pool_for_test(&factory, &tmp_dir, &tasks);
+        let mirror = crate::rpc_tx_forward::ForwardMirror::new(pool.clone(), tasks.get_spawner());
+        let copies: Vec<Vec<u8>> = (0..COPIES)
+            .map(|value| {
+                factory.set_nonce(0);
+                factory.create_eip1559_encoded(
+                    chain.clone(),
+                    None,
+                    u128::from(MIN_PROTOCOL_BASE_FEE),
+                    Some(Address::ZERO),
+                    U256::from(value),
+                    Bytes::new(),
+                )
+            })
+            .collect();
+        let last = *recover_raw_transaction(copies.last().expect("copies"))?.hash();
+        for copy in &copies {
+            mirror.insert_accepted(Bytes::from(copy.clone()));
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pool.get(&last).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| eyre::eyre!("the last accepted copy never reached the pool"))?;
+        // an earlier copy still on its way would replace it within this window
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(pool.get(&last).is_some(), "an earlier copy replaced the last accepted one");
+        assert_eq!(pool.pool_size().total, 1, "one copy at the nonce");
+        Ok(())
+    }
+
+    /// A forwarding node's build skips a private transaction and its sender's later nonces, so
+    /// both count as skipped; a transaction ahead of the sender's first private one is packed
+    /// and does not.
+    #[tokio::test]
+    async fn pending_skipped_when_forwarding_counts_a_private_transaction_and_what_follows(
+    ) -> eyre::Result<()> {
+        for (private_first, skipped) in [(true, 2), (false, 1)] {
+            let tmp_dir = TempDir::new()?;
+            let tasks = TaskManager::default();
+            let mut factory = TransactionFactory::new();
+            let (chain, _env, pool) = funded_pool_for_test(&factory, &tmp_dir, &tasks);
+            let mut transfer = |nonce: u64| {
+                factory.set_nonce(nonce);
+                factory.create_eip1559_encoded(
+                    chain.clone(),
+                    None,
+                    u128::from(MIN_PROTOCOL_BASE_FEE),
+                    Some(Address::ZERO),
+                    U256::from(1),
+                    Bytes::new(),
+                )
+            };
+            let (first, second) = (transfer(0), transfer(1));
+            let (private, external) =
+                if private_first { (&first, &second) } else { (&second, &first) };
+            // the lower nonce goes in first, so both end up pending
+            if private_first {
+                pool.add_forwarded_private(private).await?;
+                pool.add_recovered_transaction_external(recover_raw_transaction(external)?).await?;
+            } else {
+                pool.add_recovered_transaction_external(recover_raw_transaction(external)?).await?;
+                pool.add_forwarded_private(private).await?;
+            }
+            assert_eq!(pool.pool_size().pending, 2);
+            assert_eq!(
+                pool.pending_skipped_when_forwarding(),
+                skipped,
+                "private transaction first: {private_first}"
+            );
+        }
         Ok(())
     }
 

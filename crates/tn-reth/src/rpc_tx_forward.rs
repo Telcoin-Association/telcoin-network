@@ -40,6 +40,9 @@
 
 use std::sync::Arc;
 
+use parking_lot::Mutex;
+use tokio::sync::mpsc;
+
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
@@ -209,41 +212,87 @@ where
     }
 }
 
+/// How many accepted transactions may wait for their `--forward-txs-mirror` copy. The copy is
+/// best effort: one that finds the queue full is not mirrored, and its target still holds it.
+const MIRROR_QUEUE_CAPACITY: usize = 1024;
+
 /// The `--forward-txs-mirror` copy: puts each transaction a target accepted into one worker's
 /// pool as a private transaction.
+///
+/// The copies go in one at a time, in the order the targets accepted them: they wait in one
+/// queue that a single task drains. [`WorkerTxPool::add_forwarded_private`] relies on that order
+/// when it replaces a private copy at the same sender and nonce, since the copy already pooled is
+/// then the older one. A task per copy ran them in no set order, so a replacement's copy could go
+/// in first and then be removed for the transaction it replaced.
 #[derive(Debug, Clone)]
 pub(crate) struct ForwardMirror {
-    /// The pool of the worker whose RPC server took the submission.
+    /// The copies waiting to go in, in acceptance order. Shared by every clone of the handler.
+    queue: mpsc::Sender<Bytes>,
+    /// What the draining task needs, until the first copy starts it. The task starts from a
+    /// request rather than at construction, so building the server needs no runtime.
+    drain: Arc<Mutex<Option<MirrorDrain>>>,
+}
+
+/// The receiving end of a [`ForwardMirror`]'s queue, with the pool it inserts into and the
+/// spawner that runs it.
+#[derive(Debug)]
+struct MirrorDrain {
+    /// The queue's receiver.
+    copies: mpsc::Receiver<Bytes>,
+    /// The pool of the worker whose RPC server took the submissions.
     pool: WorkerTxPool,
-    /// Runs each insert off the request path.
+    /// Runs the draining task, on the env's task manager.
     spawner: TaskSpawner,
 }
 
-impl ForwardMirror {
-    /// A mirror into `pool` whose inserts run on `spawner`.
-    pub(crate) const fn new(pool: WorkerTxPool, spawner: TaskSpawner) -> Self {
-        Self { pool, spawner }
-    }
-
-    /// Insert `bytes`, which a target just accepted, into the pool in a spawned task.
+impl MirrorDrain {
+    /// Start the task that inserts each queued copy in turn, until every sender is dropped.
     ///
-    /// The client's answer does not wait for the decode, signer recovery and pool validation
-    /// the insert costs. An older copy at the same sender and nonce is replaced
-    /// ([`WorkerTxPool::add_forwarded_private`]). Any other failed insert changes nothing the
-    /// client sees, since the target already holds the transaction, so it is logged at debug and
-    /// dropped: this node's pool may be full, or may lag the target's state.
-    fn insert_accepted(&self, bytes: Bytes) {
-        let pool = self.pool.clone();
-        self.spawner.spawn_task("forward-txs-mirror", async move {
-            if let Err(error) = pool.add_forwarded_private(&bytes).await {
-                tracing::debug!(
-                    target: "tn::rpc::forward",
-                    %error,
-                    "accepted transaction not mirrored into the local pool"
-                );
+    /// A failed insert changes nothing the client sees, since the target already holds the
+    /// transaction, so it is logged at debug and dropped: this node's pool may be full, or may
+    /// lag the target's state.
+    fn start(self) {
+        let Self { mut copies, pool, spawner } = self;
+        spawner.spawn_task("forward-txs-mirror", async move {
+            while let Some(bytes) = copies.recv().await {
+                if let Err(error) = pool.add_forwarded_private(&bytes).await {
+                    tracing::debug!(
+                        target: "tn::rpc::forward",
+                        %error,
+                        "accepted transaction not mirrored into the local pool"
+                    );
+                }
             }
             Ok(())
         });
+    }
+}
+
+impl ForwardMirror {
+    /// A mirror into `pool` whose queue is drained by a task on `spawner`.
+    pub(crate) fn new(pool: WorkerTxPool, spawner: TaskSpawner) -> Self {
+        let (queue, copies) = mpsc::channel(MIRROR_QUEUE_CAPACITY);
+        let drain = MirrorDrain { copies, pool, spawner };
+        Self { queue, drain: Arc::new(Mutex::new(Some(drain))) }
+    }
+
+    /// Queue `bytes`, which a target just accepted, for its copy into the pool.
+    ///
+    /// The client's answer does not wait for the decode, signer recovery and pool validation
+    /// the insert costs. An older copy at the same sender and nonce is replaced
+    /// ([`WorkerTxPool::add_forwarded_private`]). A copy that finds
+    /// [`MIRROR_QUEUE_CAPACITY`] copies waiting is skipped and logged at debug.
+    pub(crate) fn insert_accepted(&self, bytes: Bytes) {
+        if let Some(drain) = self.drain.lock().take() {
+            drain.start();
+        }
+        if let Err(error) = self.queue.try_send(bytes) {
+            tracing::debug!(
+                target: "tn::rpc::forward",
+                %error,
+                "accepted transaction not queued for the local pool"
+            );
+        }
     }
 }
 

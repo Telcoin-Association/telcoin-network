@@ -484,14 +484,16 @@ impl BatchBuilder {
     /// The pending transactions a build could pack, out of the pool's `pending` count.
     ///
     /// Under [`PrivateTxPolicy::Skip`] every build skips the pending private transactions
-    /// (mirror copies), so counting them would open the build gate for builds that come back
-    /// empty, on every canonical update and tick while a copy waits to execute, and would show
-    /// them on the pending-pool gauge as work the builder has. Counting them walks the pending
-    /// subpool, which only a forwarding node pays for.
+    /// (mirror copies) and their senders' later nonces, so counting them would open the build
+    /// gate for builds that come back empty, on every canonical update and tick while a copy
+    /// waits to execute, and would show them on the pending-pool gauge as work the builder has.
+    /// Counting them walks the pending subpool, which only a forwarding node pays for.
     fn buildable_pending(&self, pending: usize) -> usize {
         match self.private_txs {
             PrivateTxPolicy::Pack => pending,
-            PrivateTxPolicy::Skip => pending.saturating_sub(self.pool.pending_private_count()),
+            PrivateTxPolicy::Skip => {
+                pending.saturating_sub(self.pool.pending_skipped_when_forwarding())
+            }
         }
     }
 
@@ -2552,7 +2554,7 @@ mod tests {
                 tx_factory.submit_private_tx_to_pool(copy, &txpool).await;
             }
             assert_eq!(txpool.pool_size().pending, 2);
-            assert_eq!(txpool.pending_private_count(), 2);
+            assert_eq!(txpool.pending_skipped_when_forwarding(), 2);
 
             let recorder = DebuggingRecorder::new();
             let snapshotter = recorder.snapshotter();
