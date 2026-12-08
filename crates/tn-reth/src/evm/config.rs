@@ -21,14 +21,17 @@
 //! `catchup_accumulator` (in `tn-node`) rebuilds the accumulator from chain state at startup, and
 //! the epoch manager seeds the rewards counter's committee before replaying an epoch's outputs —
 //! so a block built or re-executed through the payload builder always sees correct live values.
-//! Ad-hoc re-execution that rebuilds the ctx through `context_for_block` alone (RPC traces,
-//! `debug_executionWitness`) gets no such seeding and stays degraded: it runs `applyIncentives`
-//! with whatever the counter holds at that moment, and prices the next-epoch base fees from the
+//! Ad-hoc re-execution that rebuilds the ctx through `context_for_block` alone
+//! (`debug_executionWitness`; the RPC block traces run only the pre-execution calls and never
+//! reach the close) gets no such seeding and stays degraded: it runs `applyIncentives` with
+//! whatever the counter holds at that moment, and prices the next-epoch base fees from the
 //! accumulator's current gas and fee data, not the values the historical block used.
 //! `RethEnv::replay_epoch_close` is the faithful path for an epoch-closing block: it swaps in a
 //! detached accumulator and sets `TNBlockExecutionCtx::epoch_close_replay`, which takes the leader
 //! counts from `body.withdrawals` and the fee words from the block's own post-state, then checks
-//! the replayed state root against the header's. The RPC paths do not go through it.
+//! the replayed state root against the header's. The RPC paths do not go through it: rebuilding
+//! the historical counts from `body.withdrawals` for `debug_executionWitness` is a known
+//! follow-up (#1589).
 //!
 //! Callers that construct a `RethEnv` with a defaulted accumulator (e.g. the snapshot machinery,
 //! `new_for_temp_chain`) must never drive block EXECUTION through it. The accumulator now backs

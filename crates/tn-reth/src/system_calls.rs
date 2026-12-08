@@ -439,8 +439,11 @@ pub struct EpochState {
     pub epoch_start: u64,
 }
 
-/// One successful system call an epoch-closing block made, as `RethEnv::replay_epoch_close`
-/// re-executed it, in execution order.
+/// One successful epoch-close system call that went through the executor's shared system-call
+/// path, as `RethEnv::replay_epoch_close` re-executed it, in execution order.
+///
+/// Not every system call of the block is traced: the method's "Trace scope" section lists what
+/// is left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SystemCallTrace {

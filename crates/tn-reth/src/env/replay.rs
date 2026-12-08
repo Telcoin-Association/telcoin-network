@@ -32,13 +32,15 @@ impl RethEnv {
     /// # Read-only
     ///
     /// The block runs over a throwaway state built from the parent's state, and nothing is
-    /// committed. The canonical chain, the execution cache, the node's metrics and the live
-    /// `GasAccumulator` are not touched: the execution context gets a detached accumulator, and
-    /// it runs as a replay, which publishes no epoch-close gas gauges and no registry event logs.
-    /// The executor's other log lines still fire (the `adiri` fork lines, the `error!` line of a
-    /// failed system call, reth's warning about a state root far from the tip), inside an
-    /// `epoch-close-replay` span that names the block, which tells them apart from the node's own
-    /// execution.
+    /// committed. The canonical chain, the execution cache and the live `GasAccumulator` are not
+    /// touched: the execution context gets a detached accumulator, and it runs as a replay, which
+    /// publishes no epoch-close gas gauges and no registry event logs. Reading the block is an
+    /// ordinary history read: on a datadir that stores transactions by batch position it records
+    /// the transaction-body read metrics and may fill the decoded-batch cache, as an RPC block
+    /// read does. The executor's other log lines still fire (the `adiri` fork lines, the `error!`
+    /// line of a failed system call, reth's warning about a state root far from the tip),
+    /// inside an `epoch-close-replay` span that names the block, which tells them apart from
+    /// the node's own execution.
     ///
     /// # Inputs
     ///
@@ -95,7 +97,9 @@ impl RethEnv {
     /// calls, and the read-only calls the close makes. There is no `record_base_fees` trace when
     /// no worker uses EIP-1559 fees, since the close then skips that call. A pre-fork `adiri`
     /// close yields only `apply_incentives` and `conclude_epoch`; on the `adiri` registry fork
-    /// block, `registry_migration` comes before the boundary calls.
+    /// block, `registry_migration` comes before the boundary calls. A close that applied a
+    /// non-empty slash list cannot be replayed until the list is recoverable from the block: the
+    /// replay applies an empty list, so such a close fails the replay's state check.
     ///
     /// # Build features
     ///
@@ -496,7 +500,9 @@ mod tests {
             assert!(new_epochs(trace).is_empty(), "{} must not announce an epoch", trace.label);
         }
 
-        // the base-fee write names worker 0 and the word the closing block stored for it
+        // the base-fee write names worker 0 and the stored word; this close's live and fresh
+        // prices coincide, so this does not pin the fee seam
+        // (`test_replay_epoch_close_sends_the_fee_word_the_block_stored` does)
         let record = WorkerConfigs::setWorkerConfigsDataCall::abi_decode(&traces[3].calldata)?;
         let (_, entries) = read_worker_config_entries_at(&chain.env, closing_hash)?;
         assert_eq!(record.workerIds, vec![0u16]);
