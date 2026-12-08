@@ -7,17 +7,21 @@
 
 use crate::{
     error::{StateReadError, TnRethError, TnRethResult},
-    evm::EpochCloseReplay,
+    evm::{receipts_root_and_logs_bloom, EpochCloseReplay},
     system_calls::SystemCallTrace,
     RethEnv,
 };
-use reth_evm::{block::BlockExecutor as _, ConfigureEvm as _};
+use reth_evm::{
+    block::{BlockExecutionResult, BlockExecutor as _},
+    ConfigureEvm as _,
+};
 use reth_primitives_traits::proofs::calculate_withdrawals_root;
 use reth_provider::{HashedPostStateProvider as _, ProviderError, StateRootProvider as _};
 use reth_revm::db::states::bundle_state::BundleRetention;
 use std::{collections::BTreeMap, sync::Arc};
 use tn_types::{
-    gas_accumulator::GasAccumulator, Address, BlockHashOrNumber, ExecHeader, Withdrawals, B256,
+    gas_accumulator::GasAccumulator, Address, BlockHashOrNumber, ExecHeader, Receipt, Withdrawals,
+    B256,
 };
 use tracing::info_span;
 
@@ -57,7 +61,10 @@ impl RethEnv {
     /// # Errors
     ///
     /// Fails closed: traces come back only when the replayed post-state root matches the
-    /// header's. The variant says whether the failure is this node's or the block's.
+    /// header's. The replay's gas total, receipts root and logs bloom are compared with the
+    /// header's too; that covers the block's transactions but not its system calls, which build no
+    /// receipt and whose gas is not in the block's total. The variant says whether the failure is
+    /// this node's or the block's.
     ///
     /// [`TnRethError::Provider`] means this node could not read what the replay needs: a
     /// provider or database fault reading the block, its parent, the parent's state, the
@@ -81,6 +88,8 @@ impl RethEnv {
     /// - [`TnRethError::BlockExecution`]: the block failed to re-execute, for example a system call
     ///   reverted or halted, or the close records base fees but the `WorkerConfigs` read at the
     ///   closing block reverted or has no row for a worker the close updates.
+    /// - [`TnRethError::EpochCloseHeaderMismatch`]: the replay's gas total, receipts root or logs
+    ///   bloom differs from the header's `gas_used`, `receipts_root` or `logs_bloom`.
     /// - [`TnRethError::EpochCloseStateRootMismatch`]: the replayed post-state root differs from
     ///   the header's `state_root`.
     ///
@@ -169,7 +178,14 @@ impl RethEnv {
             Some(EpochCloseReplay { rewards, next_epoch_fee_words, traces: Arc::clone(&traces) });
 
         let evm = evm_config.evm_for_block(&mut db, header)?;
-        evm_config.create_executor(evm, ctx).execute_block(block.transactions_recovered())?;
+        let executed =
+            evm_config.create_executor(evm, ctx).execute_block(block.transactions_recovered())?;
+
+        // these checks are cheap next to the state root, so a block that fails one is refused
+        // before that cost
+        if let Some(reason) = header_mismatch(header, &executed) {
+            return Err(TnRethError::EpochCloseHeaderMismatch { block: closing, reason });
+        }
 
         // the same retention reth's block builder uses before computing the root
         db.merge_transitions(BundleRetention::Reverts);
@@ -186,6 +202,33 @@ impl RethEnv {
         let recorded = std::mem::take(&mut *traces.lock());
         Ok(recorded)
     }
+}
+
+/// The first of the header's `gas_used`, `receipts_root` and `logs_bloom` that a replay's
+/// execution result does not reproduce, as a reason that names the value and gives the header's
+/// and the replay's, or `None` when all three match.
+///
+/// The root and the bloom come from the function the block assembler fills the header with.
+fn header_mismatch(
+    header: &ExecHeader,
+    executed: &BlockExecutionResult<Receipt>,
+) -> Option<String> {
+    if executed.gas_used != header.gas_used {
+        return Some(format!("gas used: header {}, replay {}", header.gas_used, executed.gas_used));
+    }
+
+    let (receipts_root, logs_bloom) = receipts_root_and_logs_bloom(&executed.receipts);
+    if receipts_root != header.receipts_root {
+        return Some(format!(
+            "receipts root: header {}, replay {receipts_root}",
+            header.receipts_root
+        ));
+    }
+    if logs_bloom != header.logs_bloom {
+        return Some(format!("logs bloom: header {}, replay {logs_bloom}", header.logs_bloom));
+    }
+
+    None
 }
 
 /// Rebuild the leader counts an epoch-closing block passed to `applyIncentives` from its
@@ -241,13 +284,14 @@ mod tests {
         },
         test_utils::{
             consensus_output_for_tests, create_committee_from_state,
-            execute_payload_and_update_canonical_chain, read_worker_config_entries_at,
+            execute_payload_and_update_canonical_chain, governance_burn_tx,
+            governance_owner_factory, read_worker_config_entries_at,
             test_genesis_with_consensus_registry, test_genesis_with_consensus_registry_and_workers,
         },
         ExecutedBlock, NewCanonicalChain, OutputTrieOverlay, RethChainSpec,
     };
     use alloy::{
-        primitives::aliases::U184,
+        primitives::{aliases::U184, Bloom},
         rpc::types::Withdrawal,
         sol_types::{SolCall as _, SolEventInterface as _},
     };
@@ -256,7 +300,7 @@ mod tests {
     use tn_types::{
         gas_accumulator::{next_base_fee_for_config, RewardsCounter, WorkerFeeConfig},
         Block, Committee, Genesis, RecoveredBlock, SealedHeader, TaskManager, WorkerId,
-        MIN_PROTOCOL_BASE_FEE, U256,
+        EMPTY_RECEIPTS, MIN_PROTOCOL_BASE_FEE, U256,
     };
 
     /// The system calls of a post-fork close with an EIP-1559 worker, in execution order.
@@ -560,6 +604,95 @@ mod tests {
             }
             other => panic!("expected a state root mismatch, got {other:?}"),
         }
+
+        Ok(())
+    }
+
+    /// Commit a closing block whose header has `tamper` applied to one value execution fills,
+    /// and check the replay refuses it as a header mismatch whose reason names `field` and gives
+    /// the tampered header's `value` and the honest one, which is what the replay computes. The
+    /// state root is left as executed, so only the tampered value can fail the replay.
+    fn assert_header_mismatch(
+        field: &str,
+        value: fn(&ExecHeader) -> String,
+        tamper: impl FnOnce(&mut ExecHeader),
+    ) -> eyre::Result<()> {
+        let chain = TestChain::new(test_genesis_with_consensus_registry(5), None)?;
+        let output = consensus_output_for_tests(2, 0, 1, true);
+        let payload = TNPayload::new_for_test(chain.spec.sealed_genesis_header(), &output);
+
+        let (honest, tampered) = commit_tampered(&chain.env, payload, tamper)?;
+        let (honest_value, tampered_value) =
+            (value(honest.recovered_block.header()), value(tampered.recovered_block.header()));
+        assert_ne!(honest_value, tampered_value, "the {field} is tampered");
+        assert_eq!(tampered.recovered_block.state_root, honest.recovered_block.state_root);
+        let hash = tampered.recovered_block.hash();
+
+        match chain.env.replay_epoch_close(hash) {
+            Err(TnRethError::EpochCloseHeaderMismatch { block, reason }) => {
+                assert_eq!(block, hash);
+                assert_eq!(
+                    reason,
+                    format!("{field}: header {tampered_value}, replay {honest_value}")
+                );
+            }
+            other => panic!("expected a {field} mismatch, got {other:?}"),
+        }
+
+        Ok(())
+    }
+
+    /// A header whose `gas_used` is not the replay's gas total is refused.
+    #[tokio::test]
+    async fn test_replay_epoch_close_fails_closed_on_gas_used_mismatch() -> eyre::Result<()> {
+        assert_header_mismatch(
+            "gas used",
+            |header| header.gas_used.to_string(),
+            |header| header.gas_used = 21_000,
+        )
+    }
+
+    /// A header whose `receipts_root` is not the root of the replay's receipts is refused.
+    #[tokio::test]
+    async fn test_replay_epoch_close_fails_closed_on_receipts_root_mismatch() -> eyre::Result<()> {
+        assert_header_mismatch(
+            "receipts root",
+            |header| header.receipts_root.to_string(),
+            |header| header.receipts_root = B256::repeat_byte(0xee),
+        )
+    }
+
+    /// A header whose `logs_bloom` is not the bloom of the replay's logs is refused.
+    #[tokio::test]
+    async fn test_replay_epoch_close_fails_closed_on_logs_bloom_mismatch() -> eyre::Result<()> {
+        assert_header_mismatch(
+            "logs bloom",
+            |header| header.logs_bloom.to_string(),
+            |header| header.logs_bloom = Bloom::repeat_byte(0xee),
+        )
+    }
+
+    /// A closing block that carries a user transaction replays to its header. The transaction
+    /// is a governance burn because it logs, so the header commits to a non-zero gas total, a
+    /// receipt and a non-empty bloom, and the replay must reproduce all three.
+    #[tokio::test]
+    async fn test_replay_epoch_close_with_a_transaction_matches_its_header() -> eyre::Result<()> {
+        let chain = TestChain::new(test_genesis_with_consensus_registry(5), None)?;
+        let validator = chain.env.epoch_state_from_canonical_tip()?.epoch_info.committee[0];
+        let burn =
+            governance_burn_tx(&mut governance_owner_factory(), chain.spec.clone(), validator);
+        let output = consensus_output_for_tests(2, 0, 1, true);
+        let payload = TNPayload::new_for_test(chain.spec.sealed_genesis_header(), &output);
+        let closing = execute_payload_and_update_canonical_chain(&chain.env, payload, vec![burn])?;
+
+        let header = closing.recovered_block.header();
+        assert_eq!(closing.execution_output.result.receipts.len(), 1, "the burn is in the block");
+        assert!(header.gas_used > 0);
+        assert_ne!(header.receipts_root, EMPTY_RECEIPTS);
+        assert_ne!(header.logs_bloom, Bloom::ZERO, "the burn logs");
+
+        let traces = chain.env.replay_epoch_close(closing.recovered_block.hash())?;
+        assert_eq!(labels(&traces), POST_FORK_CLOSE, "{traces:#?}");
 
         Ok(())
     }

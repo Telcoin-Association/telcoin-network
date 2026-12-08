@@ -2166,7 +2166,9 @@ where
 /// The block bloom is the OR of the receipt blooms, so the blooms computed for the receipts root
 /// are reused instead of hashing every log's address and topics a second time. Both values are
 /// the same as `Receipt::calculate_receipt_root_no_memo` and `logs_bloom` over all logs.
-fn receipts_root_and_logs_bloom(receipts: &[Receipt]) -> (B256, Bloom) {
+/// `RethEnv::replay_epoch_close` calls it too, so a replay checks a header with the computation
+/// that built it.
+pub(crate) fn receipts_root_and_logs_bloom(receipts: &[Receipt]) -> (B256, Bloom) {
     let receipts_with_bloom = receipts.iter().map(TxReceipt::with_bloom_ref).collect::<Vec<_>>();
     let receipts_root = proofs::calculate_receipt_root(&receipts_with_bloom);
     let logs_bloom = receipts_with_bloom.iter().fold(Bloom::ZERO, |acc, r| acc | r.bloom_ref());

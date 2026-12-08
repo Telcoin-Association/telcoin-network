@@ -198,6 +198,15 @@ pub enum TnRethError {
         /// Which check failed.
         reason: String,
     },
+    /// Re-executing an epoch-closing block produced a gas total, receipts root or logs bloom
+    /// other than the one its header commits to.
+    #[error("epoch close replay: block {block} does not replay to its header: {reason}")]
+    EpochCloseHeaderMismatch {
+        /// The block being replayed.
+        block: B256,
+        /// Which value differed, with the header's and the replay's.
+        reason: String,
+    },
     /// Re-executing an epoch-closing block over its parent's state produced a different state
     /// root than the one its header commits to.
     #[error(
