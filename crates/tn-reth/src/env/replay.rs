@@ -1012,6 +1012,69 @@ mod tests {
         Ok(())
     }
 
+    /// A replay leaves the node's live state as it found it. The close ran with live leader
+    /// counts and a live fee and gas for worker 0, and a later block sits above it, so the
+    /// replayed block is neither the tip nor the finalized block. After the replay the live
+    /// accumulator holds the same counts, per-worker gas totals and fees, the canonical tip,
+    /// the finalized header and the last committed block are unchanged, and no epoch-close gauge
+    /// was recorded. Only those keys are checked: reading the block may record other metrics.
+    #[tokio::test]
+    async fn test_replay_epoch_close_leaves_live_state_alone() -> eyre::Result<()> {
+        let closed = close_epoch_with_leaders().await?;
+        let env = &closed.chain.env;
+        let closing_hash = closed.closing.recovered_block.hash();
+        let later = closed.chain.execute(
+            closed.closing.recovered_block.clone_sealed_header(),
+            1,
+            2,
+            false,
+        )?;
+
+        let live = &closed.accumulator;
+        let workers = || -> Vec<((u64, u64, u64), u64)> {
+            (0..live.num_workers() as WorkerId)
+                .map(|worker| (live.get_values(worker), live.base_fee(worker).base_fee()))
+                .collect()
+        };
+        let counts = live.rewards_counter().get_address_counts();
+        let values = workers();
+        let tip = env.canonical_tip();
+        let finalized = env.finalized_header()?;
+        let last = env.last_block_number()?;
+        assert_eq!(counts, closed.seeded, "the live counter holds the seeded counts");
+        assert_eq!(
+            values,
+            [((1, LIVE_GAS_USED, LIVE_GAS_USED), LIVE_BASE_FEE)],
+            "worker 0 holds its live gas and fee"
+        );
+        assert_eq!(tip.hash(), later.recovered_block.hash(), "the later block is the tip");
+        assert_eq!(finalized.as_ref().map(SealedHeader::hash), Some(tip.hash()));
+        assert_eq!(last, tip.number);
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        // the replay runs inline on this thread, so the thread-local recorder observes it
+        let traces =
+            metrics::with_local_recorder(&recorder, || env.replay_epoch_close(closing_hash))?;
+        assert_eq!(labels(&traces), POST_FORK_CLOSE, "the replay ran the whole close");
+
+        assert_eq!(live.rewards_counter().get_address_counts(), counts, "leader counts");
+        assert_eq!(workers(), values, "per-worker gas totals and fees");
+        assert_eq!(env.canonical_tip(), tip, "canonical tip");
+        assert_eq!(env.finalized_header()?, finalized, "finalized header");
+        assert_eq!(env.last_block_number()?, last, "last committed block");
+        let gauges: Vec<String> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(key, ..)| key.key().name().to_string())
+            .filter(|name| name.starts_with("tn_reth.epoch_close"))
+            .collect();
+        assert!(gauges.is_empty(), "a replay records no epoch-close gauge: {gauges:?}");
+
+        Ok(())
+    }
+
     /// With every worker on a static fee the close makes no base-fee write, so there is no
     /// `record_base_fees` trace.
     #[tokio::test]
