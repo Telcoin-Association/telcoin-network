@@ -205,10 +205,7 @@ impl RethEnv {
         // records base fees, so it errors only if the replay reaches that step
         let next_epoch_fee_words = match self.get_worker_fee_configs_at_block(closing) {
             Ok((_, entries)) => Ok(entries.into_iter().map(|entry| entry.data).collect()),
-            Err(StateReadError::ChainGlobal(reason)) => Err(reason),
-            Err(e @ StateReadError::Provider(_)) => {
-                return Err(TnRethError::Provider(ProviderError::other(e)))
-            }
+            Err(e) => Err(kept_fee_read_error(e)?),
         };
 
         let traces = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -452,6 +449,16 @@ fn rewards_from_withdrawals(
     }
 
     Ok(rewards)
+}
+
+/// Classify a failed `WorkerConfigs` read at the closing block. A provider fault is this node's and
+/// ends the replay as [`TnRethError::Provider`]; a chain-global failure is returned for the
+/// executor to keep.
+fn kept_fee_read_error(err: StateReadError) -> TnRethResult<String> {
+    match err {
+        StateReadError::ChainGlobal(reason) => Ok(reason),
+        err @ StateReadError::Provider(_) => Err(TnRethError::Provider(ProviderError::other(err))),
+    }
 }
 
 #[cfg(test)]
@@ -1285,6 +1292,24 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    /// A provider fault reading the closing block's `WorkerConfigs` rows is this node's and ends
+    /// the replay as a provider error that carries the fault; a chain-global failure is kept for
+    /// the executor, which reports it only if the close reaches the base-fee step.
+    #[test]
+    fn test_kept_fee_read_error_classifies_provider_and_chain_global() {
+        match kept_fee_read_error(StateReadError::Provider("disk read failed".to_string())) {
+            Err(TnRethError::Provider(err)) => {
+                assert!(err.to_string().contains("disk read failed"), "{err}")
+            }
+            other => panic!("expected a provider error, got {other:?}"),
+        }
+
+        match kept_fee_read_error(StateReadError::ChainGlobal("call reverted".to_string())) {
+            Ok(reason) => assert_eq!(reason, "call reverted"),
+            Err(err) => panic!("a chain-global failure is kept, got {err:?}"),
+        }
     }
 
     /// A replay whose system call fails returns the error, so no traces. The closing block is

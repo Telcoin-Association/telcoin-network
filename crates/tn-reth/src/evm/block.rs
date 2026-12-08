@@ -2478,6 +2478,47 @@ mod tests {
         );
     }
 
+    /// A replayed close asking for a worker the closing block's rows do not cover fails, naming
+    /// the worker and the row count, rather than sending a default word.
+    #[test]
+    fn test_epoch_close_replay_fee_word_missing_row_is_an_error() {
+        let replay = EpochCloseReplay {
+            rewards: BTreeMap::new(),
+            next_epoch_fee_words: Ok(vec![]),
+            traces: Default::default(),
+        };
+        let err = replay.next_epoch_fee_word(0).expect_err("no row for worker 0");
+        assert!(
+            matches!(
+                &err,
+                TnRethError::EVMCustom(msg)
+                    if msg.contains("no worker config row for worker 0 (0 rows)")
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A fee-word read failure the replay kept surfaces when the close asks for a word, with the
+    /// read's own reason.
+    #[test]
+    fn test_epoch_close_replay_fee_word_surfaces_the_kept_read_error() {
+        let replay = EpochCloseReplay {
+            rewards: BTreeMap::new(),
+            next_epoch_fee_words: Err("getAllWorkerConfigs reverted".to_string()),
+            traces: Default::default(),
+        };
+        let err = replay.next_epoch_fee_word(0).expect_err("the kept error surfaces");
+        assert!(
+            matches!(
+                &err,
+                TnRethError::EVMCustom(msg)
+                    if msg.contains("worker configs read at the closing block failed")
+                        && msg.contains("getAllWorkerConfigs reverted")
+            ),
+            "{err:?}"
+        );
+    }
+
     /// The `ConsensusRegistry` fork must fail closed over an unexpected pre-fork deployment.
     ///
     /// The swap + `migrateValidatorSets()` assume the exact storage layout of the pinned
