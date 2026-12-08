@@ -12,8 +12,8 @@ use libp2p::{
     core::Endpoint,
     kad::GetClosestPeersError,
     swarm::{
-        ConnectionClosed, ConnectionDenied, ConnectionId, DialError, FromSwarm,
-        NetworkBehaviour as _,
+        behaviour::ConnectionEstablished, ConnectionClosed, ConnectionDenied, ConnectionId,
+        DialError, FromSwarm, NetworkBehaviour as _,
     },
 };
 use rand::{rngs::StdRng, SeedableRng as _};
@@ -1314,14 +1314,13 @@ async fn test_temporarily_banned_peer() {
     // Get events
     let events = collect_all_events(&mut peer_manager);
 
-    // Verify there's a disconnect with PX event
+    // Verify there's exactly one disconnect with PX event
     let disconnect_px_events =
         extract_events(&events, |e| matches!(e, PeerEvent::DisconnectPeerX(_, _)));
-    assert!(
-        matches!(
-            disconnect_px_events.first().unwrap(), PeerEvent::DisconnectPeerX(id, _) if *id == peer_id
-        ),
-        "Expected disconnect event with peer exchange"
+    assert_matches!(
+        disconnect_px_events.as_slice(),
+        [PeerEvent::DisconnectPeerX(id, _)] if *id == peer_id,
+        "Expected exactly one disconnect event with peer exchange"
     );
 
     // Verify peer is temporarily banned
@@ -1594,6 +1593,68 @@ async fn test_prune_connected_peers_drops_youngest_first() {
         "only the youngest connection is pruned"
     );
     assert_eq!(remaining.len(), target, "every older peer stays connected");
+}
+
+/// Regression (#1926): the heartbeat prune queues exactly one `DisconnectPeerX` per pruned peer.
+///
+/// The swarm task turns each `DisconnectPeerX` into a goodbye, so a duplicate sends the peer a
+/// second goodbye and spends two entries of the `max_px_disconnects` budget on it.
+#[tokio::test]
+async fn test_prune_queues_one_disconnect_px_per_pruned_peer() {
+    let mut peer_manager = create_test_peer_manager(None);
+
+    // one peer above the target
+    for _ in 0..=peer_manager.config.target_num_peers {
+        register_peer(&mut peer_manager, None);
+    }
+    collect_all_events(&mut peer_manager);
+
+    peer_manager.heartbeat();
+
+    let events = collect_all_events(&mut peer_manager);
+    let disconnect_events = extract_events(&events, |e| {
+        matches!(e, PeerEvent::DisconnectPeerX(_, _) | PeerEvent::DisconnectPeer(_))
+    });
+    let pruned = assert_matches!(
+        disconnect_events.as_slice(),
+        [PeerEvent::DisconnectPeerX(pruned, _)] => *pruned,
+        "expected one DisconnectPeerX for the one excess peer"
+    );
+    assert!(peer_manager.peer_banned(&pruned), "pruned peer should be temporarily banned");
+}
+
+/// Regression (#1926): a connection over the peer limit queues exactly one `DisconnectPeerX`.
+#[tokio::test]
+async fn test_connection_over_peer_limit_queues_one_disconnect_px() {
+    let mut peer_manager = create_test_peer_manager(None);
+    for _ in 0..peer_manager.config.max_peers() {
+        register_peer(&mut peer_manager, None);
+    }
+    collect_all_events(&mut peer_manager);
+
+    // an inbound connection from one more ordinary peer
+    let peer_id = PeerId::random();
+    let multiaddr = create_multiaddr(None);
+    let endpoint =
+        ConnectedPoint::Listener { local_addr: multiaddr.clone(), send_back_addr: multiaddr };
+    peer_manager.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+        peer_id,
+        connection_id: ConnectionId::new_unchecked(0),
+        endpoint: &endpoint,
+        failed_addresses: &[],
+        other_established: 0,
+    }));
+
+    let events = collect_all_events(&mut peer_manager);
+    let disconnect_events = extract_events(&events, |e| {
+        matches!(e, PeerEvent::DisconnectPeerX(_, _) | PeerEvent::DisconnectPeer(_))
+    });
+    assert_matches!(
+        disconnect_events.as_slice(),
+        [PeerEvent::DisconnectPeerX(id, _)] if *id == peer_id,
+        "expected one DisconnectPeerX for the peer over the limit"
+    );
+    assert!(peer_manager.peer_banned(&peer_id), "peer should be temporarily banned");
 }
 
 #[tokio::test]
