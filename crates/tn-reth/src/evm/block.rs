@@ -205,16 +205,19 @@ pub struct TNBlockExecutionCtx {
     /// warning (`crate::metrics::record_epoch_close_gas`) and no registry event logs
     /// ([`surface_system_call_logs`]). Those describe the node's own execution and were
     /// published when the block was produced; an RPC client replaying a closing block would
-    /// otherwise overwrite the gauges operators alert on. Execution never reads this field, so
-    /// a replay computes the same block.
+    /// otherwise overwrite the gauges operators alert on. Execution reads this field only to
+    /// decide whether to honour [`Self::epoch_close_replay`], so with that field `None` a replay
+    /// computes the same block.
     pub replay: bool,
     /// Inputs and trace sink for `RethEnv::replay_epoch_close`, the only place that sets it.
     ///
     /// `None` on every canonical path: both context builders set `None`, and with `None` the
-    /// executor runs exactly the code it runs without this field. When `Some`, the epoch close
-    /// takes its leader counts and next-epoch fee words from here instead of from
-    /// `gas_accumulator`, and every system call that succeeds through
-    /// `transact_and_commit_system_call` is pushed to its `traces`. See [`EpochCloseReplay`].
+    /// executor runs exactly the code it runs without this field. The executor honours it only
+    /// when [`Self::replay`] is set, so a `Some` on a context that executes the block being
+    /// produced is inert. When honoured, the epoch close takes its leader counts and next-epoch
+    /// fee words from here instead of from `gas_accumulator`, and every system call that
+    /// succeeds through `transact_and_commit_system_call` is pushed to its `traces`. See
+    /// [`EpochCloseReplay`].
     pub epoch_close_replay: Option<EpochCloseReplay>,
     /// Test-only slash injection for the epoch boundary, copied from the payload
     /// (`context_for_next_block`). Feeds the executor's `epoch_boundary_slashes` seam so a test
@@ -471,6 +474,14 @@ where
         }
     }
 
+    /// The epoch-close replay inputs, honoured only on a replay context.
+    ///
+    /// Every read of [`TNBlockExecutionCtx::epoch_close_replay`] goes through here, so inputs
+    /// left on a context that executes the block being produced cannot reach its close.
+    fn epoch_close_replay(&self) -> Option<&EpochCloseReplay> {
+        self.ctx.epoch_close_replay.as_ref().filter(|_| self.ctx.replay)
+    }
+
     /// Execute a system call from [`SYSTEM_ADDRESS`] to `contract` and commit its state changes.
     ///
     /// Shared implementation for the epoch system calls (`applyIncentives`, `applySlashes`,
@@ -505,7 +516,7 @@ where
         description: &str,
         label: &'static str,
     ) -> TnRethResult<()> {
-        let traced_calldata = self.ctx.epoch_close_replay.as_ref().map(|_| calldata.clone());
+        let traced_calldata = self.epoch_close_replay().map(|_| calldata.clone());
         let mut res = match self.evm.transact_system_call(SYSTEM_ADDRESS, contract, calldata) {
             Ok(res) => res,
             Err(e) => {
@@ -523,8 +534,7 @@ where
                 if !self.ctx.replay {
                     surface_system_call_logs(description, logs);
                 }
-                if let (Some(replay), Some(calldata)) =
-                    (&self.ctx.epoch_close_replay, traced_calldata)
+                if let (Some(replay), Some(calldata)) = (self.epoch_close_replay(), traced_calldata)
                 {
                     replay.traces.lock().push(SystemCallTrace {
                         label,
@@ -717,7 +727,7 @@ where
             }
 
             // a replay writes the word the replayed block wrote, never the accumulator's
-            if let Some(replay) = &self.ctx.epoch_close_replay {
+            if let Some(replay) = self.epoch_close_replay() {
                 let data = replay.next_epoch_fee_word(worker_id)?;
                 worker_ids.push(worker_id);
                 datas.push(data);
@@ -2038,7 +2048,7 @@ where
 
             self.apply_closing_epoch_contract_call(
                 randomness,
-                match &self.ctx.epoch_close_replay {
+                match self.epoch_close_replay() {
                     Some(replay) => replay.rewards.clone(),
                     None => self.ctx.gas_accumulator.rewards_counter().get_address_counts(),
                 },

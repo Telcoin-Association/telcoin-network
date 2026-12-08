@@ -745,6 +745,55 @@ mod tests {
         Ok(())
     }
 
+    /// Replay inputs on a context that executes the block being produced are inert: the close
+    /// takes the live leader counts and fee, reaches the state root it reaches without them, and
+    /// records no trace. The inputs hold a count and a fee word the live accumulator does not, so
+    /// a close that took them would write different state.
+    #[tokio::test]
+    async fn test_epoch_close_replay_inputs_are_inert_outside_a_replay() -> eyre::Result<()> {
+        let accumulator = GasAccumulator::new(1);
+        let chain =
+            TestChain::new(test_genesis_with_consensus_registry(5), Some(accumulator.clone()))?;
+        set_live_fee(&accumulator, 0, LIVE_BASE_FEE, LIVE_GAS_USED);
+        let genesis = chain.spec.sealed_genesis_header();
+        let payload =
+            TNPayload::new_for_test(genesis.clone(), &consensus_output_for_tests(2, 0, 1, true));
+        let canonical = chain.env.build_block_from_batch_payload(
+            payload.clone(),
+            &Vec::new(),
+            &mut OutputTrieOverlay::new(),
+        )?;
+
+        let validator = chain.env.epoch_state_from_canonical_tip()?.epoch_info.committee[0];
+        let rewards = BTreeMap::from([(validator, 1)]);
+        assert_ne!(rewards, accumulator.rewards_counter().get_address_counts());
+        let fee_word = U184::from(MIN_PROTOCOL_BASE_FEE);
+        assert_ne!(fee_word, U184::from(LIVE_NEXT_BASE_FEE));
+        let traces = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let evm_config = chain.env.evm_config();
+        let mut ctx = evm_config.context_for_next_block(&genesis, payload.clone())?;
+        assert!(!ctx.replay, "the block being produced is not a replay");
+        ctx.epoch_close_replay = Some(EpochCloseReplay {
+            rewards,
+            next_epoch_fee_words: Ok(vec![fee_word]),
+            traces: Arc::clone(&traces),
+        });
+        let mut db = chain.env.read_only_state_db(&genesis)?;
+        let evm = evm_config.evm_with_env(&mut db, evm_config.next_evm_env(&genesis, &payload)?);
+        evm_config
+            .create_executor(evm, ctx)
+            .execute_block(canonical.recovered_block.transactions_recovered())?;
+
+        db.merge_transitions(BundleRetention::Reverts);
+        let parent_state = &db.database.0;
+        let root = parent_state.state_root(parent_state.hashed_post_state(&db.bundle_state))?;
+        assert_eq!(root, canonical.recovered_block.state_root, "the close ignored the inputs");
+        assert!(traces.lock().is_empty(), "nothing is traced outside a replay");
+
+        Ok(())
+    }
+
     /// A close over a mixed worker set: static workers 0 and 2, and EIP-1559 workers 1 and 3,
     /// each with its own live fee, gas and target. The replay makes one base-fee write, and it
     /// carries exactly the rows canonical execution rewrote, in row order, each with the word the
