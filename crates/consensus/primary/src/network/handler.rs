@@ -1507,6 +1507,15 @@ where
         // validate header
         header.validate(committee)?;
 
+        // once this epoch's consensus has stopped (its close, a demotion or the node stopping),
+        // its certificate manager answers no more and no vote can be built, so refuse before the
+        // seed check, the parents' signature checks and their batch syncs. a stop after this
+        // check is caught at the certificate-manager round trips (`refuse_if_consensus_stopped`)
+        ensure!(
+            !self.consensus_config.shutdown().is_notified(),
+            HeaderError::EpochConsensusStopped(header.epoch()).into()
+        );
+
         // A proposed header is always at round >= 1; round 0 is reserved for genesis certificates
         // and is never voted on. Reject a round-0 header here, before parent tracking, so
         // `check_for_missing_parents` never evaluates `header.round() - 1` at round 0 (see #789).
@@ -1652,9 +1661,15 @@ where
         // requested by this peer
         //
         // NOTE: this is a latency optimization and is not required for liveness
+        //
+        // both branches ask the certificate manager, which stops with this epoch's consensus while
+        // this handler still takes the epoch's requests (see `refuse_if_consensus_stopped`)
         if parents.is_empty() {
             // check if any parents missing
-            let missing_parents = self.check_for_missing_parents(&header).await?;
+            let missing_parents = self
+                .check_for_missing_parents(&header)
+                .await
+                .map_err(|e| self.refuse_if_consensus_stopped(&header, e.into()))?;
             if !missing_parents.is_empty() {
                 // return request for missing parents
                 debug!(
@@ -1679,7 +1694,9 @@ where
                 .collect::<HeaderResult<Vec<Certificate>>>()?;
 
             // try to accept parent certificates
-            self.try_accept_unknown_certs(&header, verified).await?;
+            self.try_accept_unknown_certs(&header, verified)
+                .await
+                .map_err(|e| self.refuse_if_consensus_stopped(&header, e))?;
         }
 
         // Confirm all parents are accepted. If any are missing, this call will wait until they are
@@ -1993,6 +2010,34 @@ where
         }
 
         Ok(())
+    }
+
+    /// Turn `err`, the failure of a certificate-manager round trip on the vote path for `header`,
+    /// into [`HeaderError::EpochConsensusStopped`] when the round trip got no reply because this
+    /// epoch's consensus has stopped.
+    ///
+    /// The certificate manager returns as soon as the epoch's consensus shutdown is notified:
+    /// when the epoch's boundary output is identified, or when the node leaves the epoch for
+    /// another reason (a demotion, or the node stopping). From then on a command sent to it is
+    /// dropped with its reply channel. This handler keeps taking the epoch's vote requests until
+    /// the epoch's tasks are aborted, after the closing block has executed. `vote_inner` refuses a
+    /// request that arrives after the stop; one already past that check when the stop comes
+    /// reaches this mapping instead. Either way the requester gets the refusal, which carries no
+    /// penalty, instead of an internal error (issue #1877).
+    ///
+    /// A missing reply while the epoch still runs is an internal failure, and so is every other
+    /// error: both are returned unchanged.
+    fn refuse_if_consensus_stopped(
+        &self,
+        header: &Header,
+        err: PrimaryNetworkError,
+    ) -> PrimaryNetworkError {
+        if certificate_manager_gave_no_reply(&err) && self.consensus_config.shutdown().is_notified()
+        {
+            HeaderError::EpochConsensusStopped(header.epoch()).into()
+        } else {
+            err
+        }
     }
 
     /// Retrieve the raw (serialized) consensus output bytes from local storage.
@@ -2469,11 +2514,15 @@ pub(crate) enum VoteOutcome {
     Timeout,
     /// A local failure (storage, the durability barrier, a channel, batch sync) ended the request.
     Error,
+    /// A final refusal because this node has stopped consensus for the header's epoch, as at an
+    /// epoch close (#1877). The proposer is not at fault: it reached the close later than this
+    /// node did.
+    Stopped,
 }
 
 impl VoteOutcome {
     /// The number of outcomes.
-    pub(crate) const COUNT: usize = 10;
+    pub(crate) const COUNT: usize = 11;
 
     /// Every outcome. An outcome's position here is its [`Self::index`].
     pub(crate) const ALL: [Self; Self::COUNT] = [
@@ -2487,6 +2536,7 @@ impl VoteOutcome {
         Self::Rejected,
         Self::Timeout,
         Self::Error,
+        Self::Stopped,
     ];
 
     /// The position of this outcome in [`Self::ALL`], for per-outcome arrays.
@@ -2504,6 +2554,7 @@ impl VoteOutcome {
             Self::Rejected => 7,
             Self::Timeout => 8,
             Self::Error => 9,
+            Self::Stopped => 10,
         }
     }
 
@@ -2525,6 +2576,9 @@ impl VoteOutcome {
             )) => Self::Behind,
             Err(PrimaryNetworkError::SupersededRequest { .. }) => Self::Superseded,
             Err(PrimaryNetworkError::Timeout(_)) => Self::Timeout,
+            Err(PrimaryNetworkError::InvalidHeader(HeaderError::EpochConsensusStopped(_))) => {
+                Self::Stopped
+            }
             Err(PrimaryNetworkError::InvalidHeader(
                 HeaderError::Storage(_)
                 | HeaderError::ClosedWatchChannel
@@ -2558,6 +2612,7 @@ impl VoteOutcome {
             Self::Rejected => "rejected",
             Self::Timeout => "timeout",
             Self::Error => "error",
+            Self::Stopped => "stopped",
         }
     }
 }
@@ -2612,11 +2667,41 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Whether `err` is a certificate-manager round trip of the vote path whose reply was dropped:
+/// the filter of unknown parents (`HeaderValidator::identify_unknown_certificates`) or the
+/// acceptance of an attached parent (`CertificateValidator::process_peer_certificate`).
+fn certificate_manager_gave_no_reply(err: &PrimaryNetworkError) -> bool {
+    matches!(
+        err,
+        PrimaryNetworkError::InvalidHeader(HeaderError::PendingCertificateOneshot)
+            | PrimaryNetworkError::Certificate(CertManagerError::CertificateManagerOneshot)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tn_storage::mem_db::MemDatabase;
     use tn_test_utils_committee::CommitteeFixture;
+
+    /// Only a dropped certificate-manager reply can be turned into a closed epoch's refusal: every
+    /// other failure of the vote path's parent checks keeps its meaning and its penalty.
+    #[test]
+    fn test_certificate_manager_gave_no_reply() {
+        assert!(certificate_manager_gave_no_reply(&HeaderError::PendingCertificateOneshot.into()));
+        assert!(certificate_manager_gave_no_reply(
+            &CertManagerError::CertificateManagerOneshot.into()
+        ));
+        for other in [
+            PrimaryNetworkError::from(HeaderError::InvalidParents),
+            HeaderError::TNSend("closed".to_string()).into(),
+            HeaderError::Storage(eyre::eyre!("disk")).into(),
+            CertManagerError::Pending(HeaderDigest::default()).into(),
+            CertManagerError::ChannelClosed.into(),
+        ] {
+            assert!(!certificate_manager_gave_no_reply(&other), "{other}");
+        }
+    }
 
     /// Stages accumulate between stamps, a re-entered stage adds up, and a timeout names and
     /// closes the stage in progress.
@@ -2696,6 +2781,8 @@ mod tests {
             newest_round: 6,
         };
         assert_eq!(outcome(Err(superseded), &timing), "superseded");
+        // a late proposer at a close is refused without fault: not an invalid header, not an error
+        assert_eq!(outcome(Err(HeaderError::EpochConsensusStopped(3).into()), &timing), "stopped");
         let storage = HeaderError::Storage(eyre::eyre!("disk"));
         assert_eq!(outcome(Err(storage.into()), &timing), "error");
         assert_eq!(

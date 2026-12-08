@@ -41,7 +41,8 @@ use std::{
     time::Duration,
 };
 use tn_config::{
-    Config, ConfigFmt, ConfigTrait as _, ConsensusConfig, NetworkConfig, PriorEpoch, TelcoinDirs,
+    Config, ConfigFmt, ConfigTrait as _, ConsensusConfig, KeyConfig, NetworkConfig, PriorEpoch,
+    TelcoinDirs,
 };
 use tn_network_libp2p::{error::NetworkError, types::NetworkHandle, EpochPosition, TNMessage};
 use tn_primary::{
@@ -531,6 +532,7 @@ where
             epoch,
             num_workers,
             self.builder.tn_config.node_info.p2p_info.num_workers(),
+            &self.key_config,
         )?;
 
         // the network must be live
@@ -916,15 +918,15 @@ where
                             worker_base_fee,
                         )
                         .await?;
+                    // The worker's one peer-count task lives as long as its swarm, on the node's
+                    // spawner, so later epoch entries start nothing (#1438).
+                    engine.spawn_worker_peer_count(network_handle.clone()).await?;
                 }
                 WorkerState::Stopped | WorkerState::Running => {
                     // Restore this epoch's fee before a removed worker starts accepting again.
                     engine.restart_worker_rpc(worker_id, base_fee).await?;
                 }
             }
-
-            // Each epoch owns one peer-count task, including for RPCs bound before startup sync.
-            engine.respawn_worker_network_tasks(worker_id, network_handle.clone()).await?;
         }
 
         // Ensure the worker's transaction pool charges the accumulator's base fee for this epoch.
@@ -1579,14 +1581,16 @@ fn should_subscribe_batch_topic(mode: NodeMode) -> bool {
 /// Whether `epoch` may be entered with an on-chain worker count of `num_workers`.
 ///
 /// Governance may activate any prefix of the locally configured swarms. A shortfall fails
-/// before consensus starts, using the same fork and capacity checks as process startup.
-/// Operators can provision surplus swarms before an increase without activating them early.
+/// before consensus starts, using the same fork and capacity checks as process startup, and its
+/// error names the missing worker ids with the keys their entries need. Operators can provision
+/// surplus swarms before an increase without activating them early.
 fn check_committee_worker_count(
     epoch: Epoch,
     num_workers: NonZeroUsize,
     configured_workers: usize,
+    key_config: &KeyConfig,
 ) -> eyre::Result<()> {
-    super::check_configured_worker_count(epoch, num_workers.get(), configured_workers)
+    super::check_configured_worker_count(epoch, num_workers.get(), configured_workers, key_config)
 }
 
 /// Queue one swarm's tracked keys, waiting at most [`TRACKED_KEYS_SEND_TIMEOUT`] for room in its
@@ -1613,9 +1617,9 @@ mod tests {
     use super::{
         check_committee_worker_count, node_mode_is_syncing, should_subscribe_batch_topic, NodeMode,
     };
-    use crate::manager::node::tests::reth_config_and_db;
     #[cfg(not(feature = "adiri"))]
     use crate::manager::node::tests::reth_config_and_db_with_rpc_port;
+    use crate::manager::node::tests::{reth_config_and_db, worker_key_config};
     use std::num::NonZeroUsize;
 
     /// Observer epoch entry joins worker peer waits concurrently and reuses worker pools across
@@ -1674,6 +1678,18 @@ mod tests {
             Unsubscribe(WorkerId, String),
         }
 
+        /// The tasks of `tasks` that keep a worker's `net_peerCount` current, sorted.
+        fn peer_count_tasks(tasks: &TaskManager) -> Vec<String> {
+            let mut names = tasks
+                .to_string()
+                .lines()
+                .filter(|line| line.contains("Network Peers"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names
+        }
+
         let temp = tempfile::TempDir::new()?;
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre!("two workers"))?;
         let fixture =
@@ -1710,7 +1726,8 @@ mod tests {
         drop(base_port_reservation);
         drop(worker_port_reservation);
         let chain = Arc::new(config.chain_spec());
-        let network_tasks = TaskManager::default();
+        // the node's task manager: the reth env, and so the engine, spawn on it
+        let mut network_tasks = TaskManager::default();
         let accumulator = GasAccumulator::new(2);
         let reth_env =
             RethEnv::new(&node_config, &network_tasks, reth_db.clone(), None, accumulator.clone())?;
@@ -1842,7 +1859,7 @@ mod tests {
                                 {
                                     let _ = window_sender.send((worker_id, update, epoch));
                                 } else if let NetworkCommand::ConnectedPeerIds { reply } = command {
-                                    let _ = reply.send(Default::default());
+                                    let _ = reply.send(vec![tn_network_libp2p::PeerId::random()]);
                                 }
                             }
                         })
@@ -1858,6 +1875,15 @@ mod tests {
                 )
             })
             .collect();
+        // Startup runs this as soon as the node networks exist: worker 0's RPC reports the
+        // swarm's peers before any epoch entry (#1438).
+        manager.spawn_worker_zero_peer_count(&engine).await?;
+        wait_until(Duration::from_secs(5), "startup net_peerCount reports a peer", || async {
+            let peers: String =
+                startup_client.request("net_peerCount", jsonrpsee::rpc_params![]).await?;
+            Ok(peers == "0x1")
+        })
+        .await?;
         let publishers = committee
             .authorities()
             .into_iter()
@@ -1989,6 +2015,7 @@ mod tests {
 
         drop(workers);
         epoch_tasks.update_tasks();
+        assert_eq!(peer_count_tasks(&epoch_tasks), Vec::<String>::new());
         epoch_tasks.abort_all_tasks();
         epoch_tasks.wait_for_task_shutdown().await;
         drop(epoch_tasks);
@@ -2012,6 +2039,7 @@ mod tests {
         assert_eq!(retained_pool.block_info().pending_basefee, FEE + 3);
         drop(repeated);
         repeat_tasks.update_tasks();
+        assert_eq!(peer_count_tasks(&repeat_tasks), Vec::<String>::new());
         repeat_tasks.abort_all_tasks();
         repeat_tasks.wait_for_task_shutdown().await;
         drop(repeat_tasks);
@@ -2126,6 +2154,7 @@ mod tests {
         );
         drop(shrunk);
         shrink_tasks.update_tasks();
+        assert_eq!(peer_count_tasks(&shrink_tasks), Vec::<String>::new());
         shrink_tasks.abort_all_tasks();
         shrink_tasks.wait_for_task_shutdown().await;
         drop(shrink_tasks);
@@ -2192,6 +2221,17 @@ mod tests {
         assert!(
             next_tasks.to_string().contains("regrown worker 1 task"),
             "worker 1 must register tasks with the regrown epoch"
+        );
+        // Four epoch entries started no peer-count task: each worker has the one it got at
+        // startup (worker 0) or at its first init (worker 1), on the node's task manager.
+        assert_eq!(peer_count_tasks(&next_tasks), Vec::<String>::new());
+        network_tasks.update_tasks();
+        assert_eq!(
+            peer_count_tasks(&network_tasks),
+            vec![
+                "Task: Worker 0 Network Peers (not critical)",
+                "Task: Worker 1 Network Peers (not critical)",
+            ],
         );
         assert_eq!(
             engine.get_worker_transaction_pool(&1).await?.block_info().pending_basefee,
@@ -2616,9 +2656,9 @@ mod tests {
     /// One worker is representable in both committee layouts, so entry never blocks on it.
     #[test]
     fn single_worker_epoch_entry_is_always_allowed() -> eyre::Result<()> {
-        [0, 1, 407, u32::MAX]
-            .into_iter()
-            .try_for_each(|epoch| check_committee_worker_count(epoch, NonZeroUsize::MIN, 1))
+        [0, 1, 407, u32::MAX].into_iter().try_for_each(|epoch| {
+            check_committee_worker_count(epoch, NonZeroUsize::MIN, 1, &worker_key_config())
+        })
     }
 
     /// Pre-fork the legacy committee layout cannot carry a worker count, so entry halts rather than
@@ -2634,13 +2674,18 @@ mod tests {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
         [(count, 2), (count, 1), (NonZeroUsize::MIN, 2)].into_iter().try_for_each(
             |(on_chain, configured)| -> eyre::Result<()> {
-                let err = check_committee_worker_count(0, on_chain, configured)
+                let keys = worker_key_config();
+                let err = check_committee_worker_count(0, on_chain, configured, &keys)
                     .err()
                     .ok_or_else(|| eyre::eyre!("expected pre-fork multi-worker rejection"))?;
-                let startup_err =
-                    super::super::check_configured_worker_count(0, on_chain.get(), configured)
-                        .err()
-                        .ok_or_else(|| eyre::eyre!("expected pre-fork startup rejection"))?;
+                let startup_err = super::super::check_configured_worker_count(
+                    0,
+                    on_chain.get(),
+                    configured,
+                    &keys,
+                )
+                .err()
+                .ok_or_else(|| eyre::eyre!("expected pre-fork startup rejection"))?;
                 assert!(err.to_string().contains("multi-workers fork is not active"), "{err}");
                 assert_eq!(err.to_string(), startup_err.to_string());
                 Ok(())
@@ -2654,38 +2699,43 @@ mod tests {
     #[test]
     fn post_fork_epoch_entry_allows_multiple_workers() -> eyre::Result<()> {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
-        check_committee_worker_count(0, count, 2)
+        check_committee_worker_count(0, count, 2, &worker_key_config())
     }
 
     /// A governance decrease to one worker leaves surplus swarms without blocking epoch entry.
     #[test]
     fn single_worker_epoch_entry_allows_extra_configured_workers() -> eyre::Result<()> {
-        check_committee_worker_count(u32::MAX, NonZeroUsize::MIN, 3)
+        check_committee_worker_count(u32::MAX, NonZeroUsize::MIN, 3, &worker_key_config())
     }
 
     /// Post-fork governance can activate any configured prefix without restarting the process.
     #[test]
     fn epoch_entry_allows_changed_worker_count() -> eyre::Result<()> {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
-        [2, 3]
-            .into_iter()
-            .try_for_each(|configured| check_committee_worker_count(u32::MAX, count, configured))
+        let keys = worker_key_config();
+        [2, 3].into_iter().try_for_each(|configured| {
+            check_committee_worker_count(u32::MAX, count, configured, &keys)
+        })
     }
 
     /// A chain count above local capacity must fail before starting partial consensus machinery.
     #[test]
     fn epoch_entry_rejects_worker_capacity_shortfall() -> eyre::Result<()> {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
-        let error = check_committee_worker_count(u32::MAX, count, 1)
+        let keys = worker_key_config();
+        let error = check_committee_worker_count(u32::MAX, count, 1, &keys)
             .err()
             .ok_or_else(|| eyre::eyre!("two active workers require two configured swarms"))?;
-        assert!(error.to_string().contains("configure at least the worker count"));
+        let entry = format!("worker 1 `network_key: {}`", keys.worker_network_public_key(1));
+        assert!(error.to_string().contains(&entry), "{error}");
         Ok(())
     }
 
     /// Epoch entry never permits an empty local worker configuration.
     #[test]
     fn epoch_entry_rejects_missing_worker_zero() {
-        assert!(check_committee_worker_count(0, NonZeroUsize::MIN, 0).is_err());
+        assert!(
+            check_committee_worker_count(0, NonZeroUsize::MIN, 0, &worker_key_config()).is_err()
+        );
     }
 }
