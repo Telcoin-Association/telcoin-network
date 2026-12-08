@@ -290,12 +290,12 @@ pub struct RpcServerArgs {
     /// Forward eth_sendRawTransaction(Sync) to these validator RPC targets instead of the local
     /// pool.
     ///
-    /// Ordered failover list: the next target is tried only on a transport failure (unreachable,
-    /// timeout, a non-2xx status other than 413, an oversized or malformed reply), never on a
-    /// JSON-RPC error reply. Accepts a URL, ip:port, a bare IPv6 address, [IPv6]:port, or
-    /// host[:port]; no scheme means http://, and no port means 8545 (a URL keeps its scheme's
-    /// default port). Reads and every other method are served locally. Targets are never shown
-    /// to clients.
+    /// Ordered failover list: the next target is tried on a transport failure (unreachable,
+    /// timeout, a non-2xx status other than 413, an oversized or malformed reply) or a -32003
+    /// "txpool is full" reply, never on another JSON-RPC error reply. Accepts a URL, ip:port, a
+    /// bare IPv6 address, [IPv6]:port, or host[:port]; no scheme means http://, and no port
+    /// means 8545 (a URL keeps its scheme's default port). Reads and every other method are
+    /// served locally. Targets are never shown to clients.
     #[arg(
         long = "forward-txs",
         value_name = "TARGET[,TARGET...]",

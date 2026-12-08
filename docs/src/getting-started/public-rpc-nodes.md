@@ -109,7 +109,7 @@ The rest of the rules:
 The list order is the failover order.
 For each submission the node tries the targets one at a time, healthy targets first in list order, then demoted targets in list order.
 
-The node moves to the next target only when an attempt fails below the JSON-RPC layer:
+The node moves to the next target when an attempt fails below the JSON-RPC layer:
 
 - the connection is refused, reset or cannot be made;
 - no reply arrives within 5 seconds, including the wait for a free request slot;
@@ -117,7 +117,12 @@ The node moves to the next target only when an attempt fails below the JSON-RPC 
 - the response body is larger than 64 KiB;
 - the target answers 2xx with a body that is not a JSON-RPC reply to the request.
 
-A JSON-RPC error reply never triggers failover.
+It also moves on when the target answers `-32003` (`txpool is full`).
+A full pool describes the target, not the transaction, and another target may have room.
+That target is not demoted, and if no later target accepts the transaction or answers with another error, the client receives the last `-32003` answer.
+Reth also uses `-32003` for some invalid-transaction errors, such as insufficient funds; every target repeats those, so the client still receives the same error after one attempt per target.
+
+Any other JSON-RPC error reply never triggers failover.
 The target answered, so its verdict (`nonce too low`, `already known`, `replacement transaction underpriced`, and so on) goes back to the client unchanged and no other target is tried.
 A target that answers HTTP 413 (request too large) does not trigger failover either: the request is at fault, not the target, and every other target would receive the same upload.
 The client receives the oversized-request error and the target keeps its place.
@@ -169,6 +174,7 @@ Turn it on for any node that faces the internet.
 | --- | --- |
 | The validator accepts the transaction | The validator's transaction hash. For `eth_sendRawTransactionSync`, the receipt from the public node's own chain, or reth's confirmation-timeout error if the transaction does not execute within 30 seconds. |
 | The validator returns a JSON-RPC error | That error object unchanged: `code`, `message` and `data`. |
+| A target answers `-32003` (`txpool is full`) | Nothing. The next target is tried. If no target accepts the transaction or returns another error, the last `-32003` answer, unchanged. |
 | Over `--rpc.txfeecap` (with or without sanitizing) | `-32000` `tx fee (X wei) exceeds the configured cap (Y wei)`, from the public node. |
 | Sanitize: empty, undecodable, or bad signature | `-32602` `empty transaction data`, `failed to decode signed transaction`, or `invalid transaction signature`. |
 | Sanitize: EIP-4844, EIP-7702, or another type outside the allowlist | `-32003` `transaction type not supported`. |
@@ -210,7 +216,7 @@ Both are registered at zero at startup, every label combination included, so a m
 The outcomes split all submissions the forwarding handler received:
 
 - `accepted`: a target returned a hash.
-- `upstream_error`: a target returned a JSON-RPC error, which the client received unchanged, or a target answered HTTP 413 and the client received `-32007`. This is normal traffic: nonce too low, already known, underpriced. Alert when it climbs while `accepted` stays flat: a target that answers every request with an error, such as `method not found` from a port that does not serve the `eth` namespace, is never failed over.
+- `upstream_error`: a target returned a JSON-RPC error, which the client received unchanged, or a target answered HTTP 413 and the client received `-32007`. A `-32003` answer counts here only when it is the one the client received, after no other target accepted. This is normal traffic: nonce too low, already known, underpriced. Alert when it climbs while `accepted` stays flat: a target that answers every request with an error, such as `method not found` from a port that does not serve the `eth` namespace, is never failed over.
 - `rejected_locally`: the fee cap or a sanitize check refused the transaction before any target saw it.
 - `unavailable`: no target answered and the client received `-32603`. Alert on any increase: while it lasts, the node refuses every submission.
 

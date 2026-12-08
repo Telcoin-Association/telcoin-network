@@ -33,9 +33,10 @@
 
 use crate::metrics::{
     record_retired_pool_txns_dropped, record_retired_pool_txns_moved, HandoffDropReason,
+    RequeueRefusal,
 };
 use alloy::primitives::{keccak256, map::AddressSet, B256};
-use futures::{future::OptionFuture, stream, Stream, StreamExt as _};
+use futures::{stream, Stream, StreamExt as _};
 use reth_chainspec::ChainSpec;
 use reth_node_core::{cli::config::RethTransactionPoolConfig, node_config::NodeConfig};
 use reth_primitives_traits::SignerRecoverable;
@@ -572,8 +573,8 @@ impl WorkerTxPool {
                 .increment(u64::try_from(expired).unwrap_or(u64::MAX));
             warn!(target: "worker::forward", expired, "forward inclusion tracking expired");
         }
-        stream::iter(ready)
-            .for_each(|(hash, bytes)| async move {
+        let refused = stream::iter(ready)
+            .fold(0_usize, |refused, (hash, bytes)| async move {
                 let provider = self.1.clone();
                 // inclusion needs only the hash index: never read or decode the body
                 let included = tokio::task::spawn_blocking(move || provider.transaction_id(hash))
@@ -584,26 +585,65 @@ impl WorkerTxPool {
                     });
                 if included.as_ref().is_ok_and(|included| *included) {
                     self.pending_forwards().remove(&hash);
+                    refused
                 } else if included.is_err() {
                     self.pending_forwards().retry_later(&hash);
                     warn!(target: "worker::forward", ?included, "cannot check forwarded transaction inclusion");
+                    refused
                 } else {
-                    let added = OptionFuture::from(
-                        recover_raw_transaction(&bytes)
-                            .ok()
-                            .map(|transaction| self.add_recovered_transaction_external(transaction)),
-                    )
-                    .await
-                    .is_some_and(|result| result.is_ok());
-                    if added {
-                        ForwarderMetrics::record_txns_requeued(1);
-                    }
-                    // A new batch may already own the inserted transaction by this point.
-                    let present = added || self.0.get(&hash).is_some();
-                    self.pending_forwards().reinserted(&hash, present);
+                    let requeued = self.requeue_forwarded(&hash, &bytes).await;
+                    self.pending_forwards().reinserted(&hash, requeued.present());
+                    refused + usize::from(!requeued.present())
                 }
             })
             .await;
+        // one line per maintenance pass; each refusal is counted with its reason
+        if refused > 0 {
+            warn!(
+                target: "worker::forward",
+                refused,
+                "the worker's pool refused forwarded transactions due for a retry; they are dropped"
+            );
+        }
+    }
+
+    /// Return a forwarded transaction's signed bytes to this pool as an external transaction.
+    ///
+    /// Shared by the forward task's requeue of a transaction that got no verdict and by the
+    /// retry of one whose inclusion window passed. The pool may refuse it: it is full, the
+    /// sender's nonce moved past it, or the bytes no longer recover. A refusal is final here,
+    /// never retried; it is counted on `tn_reth.forwarded_txns_requeue_refused_total` by
+    /// [`RequeueRefusal`] and logged at debug, and the caller logs one summary line.
+    pub(crate) async fn requeue_forwarded(&self, hash: &TxHash, bytes: &[u8]) -> Requeued {
+        let outcome = match recover_raw_transaction(bytes) {
+            Ok(recovered) => {
+                self.add_recovered_transaction_external(recovered).await.map(|_| ()).map_err(
+                    |error| HandoffDropReason::from_kind(&error.kind).map(RequeueRefusal::Pool),
+                )
+            }
+            Err(_) => Err(Some(RequeueRefusal::Unrecoverable)),
+        };
+        match outcome {
+            Ok(()) => {
+                ForwarderMetrics::record_txns_requeued(1);
+                Requeued::Added
+            }
+            // `AlreadyImported` maps to no refusal, and a concurrent batch admission or a client
+            // resubmission may have inserted the transaction while this insert ran
+            Err(refusal) => match refusal.filter(|_| self.0.get(hash).is_none()) {
+                None => Requeued::Present,
+                Some(refusal) => {
+                    ForwarderMetrics::record_requeue_refused(refusal);
+                    debug!(
+                        target: "worker::forward",
+                        ?hash,
+                        reason = refusal.label(),
+                        "the worker's pool refused a forwarded transaction returned to it"
+                    );
+                    Requeued::Refused(refusal)
+                }
+            },
+        }
     }
 
     /// Apply one canonical-state notification, awaiting pool maintenance before the next one.
@@ -1147,6 +1187,25 @@ impl PoolTransactionError for PeerBatchDeferred {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+/// How a forwarded transaction fared when [`WorkerTxPool::requeue_forwarded`] returned it to the
+/// pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Requeued {
+    /// The pool took the transaction back.
+    Added,
+    /// The pool already held the transaction.
+    Present,
+    /// The pool refused the transaction, which is now in no pool and no table.
+    Refused(RequeueRefusal),
+}
+
+impl Requeued {
+    /// Whether the pool holds the transaction afterwards.
+    pub(crate) const fn present(self) -> bool {
+        !matches!(self, Self::Refused(_))
     }
 }
 
