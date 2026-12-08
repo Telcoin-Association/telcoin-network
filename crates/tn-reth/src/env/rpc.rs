@@ -19,7 +19,7 @@
 //! Epoch-priced simulation replacements also return registration errors. The eth
 //! methods (`crate::rpc_call`, `crate::rpc_bundle`), debug methods (`crate::rpc_debug`) and
 //! trace methods (`crate::rpc_trace`) are installed only on transports configured to expose
-//! their corresponding namespace.
+//! their corresponding namespace, as is the execution-witness guard (`crate::rpc_witness`).
 //! With `--forward-txs`, the submission install is the forwarding handler
 //! (`crate::rpc_tx_forward`) instead of the fee-cap guard: it enforces the same cap, then
 //! relays to the configured validators rather than delegating to the local pool.
@@ -62,6 +62,7 @@ use crate::{
     rpc_gas_price::{EpochGasPriceServer as _, GasPriceWithEpochBaseFee},
     rpc_trace::{EpochTraceSimulationServer as _, TraceSimulationWithEpochBaseFee},
     rpc_tx_forward::{EthSubmitForwarded, ForwardMirror, ForwardedEthSubmitServer as _},
+    rpc_witness::{ExecutionWitnessGuard, GuardedExecutionWitnessServer as _},
     traits::{TNExecution, TelcoinNode},
     worker::WorkerNetwork,
     RethEnv, RpcServer, WorkerTxPool,
@@ -451,11 +452,11 @@ impl RethEnv {
             engine_events,
         );
         let bundle = BundleWithEpochBaseFee::new(registry.bundle_api(), base_fee.clone());
-        let debug = DebugSimulationWithEpochBaseFee::new(
-            registry.debug_api(),
-            base_fee.clone(),
-            pending_block,
-        );
+        // one debug handler for both replacements: building one spawns a bad-block listener
+        let debug_api = registry.debug_api();
+        let witness = ExecutionWitnessGuard::new(debug_api.clone());
+        let debug =
+            DebugSimulationWithEpochBaseFee::new(debug_api, base_fee.clone(), pending_block);
         let trace = TraceSimulationWithEpochBaseFee::new(registry.trace_api(), base_fee);
         let mut server = registry.create_transport_rpc_modules(modules_config);
         // `tn` is selected like reth's modules; it is in the default set and always on IPC.
@@ -481,6 +482,8 @@ impl RethEnv {
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, simulation.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, bundle.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Debug, debug.into_rpc())?;
+        // Refuse the execution witness of an epoch-closing block (#1589).
+        server.add_or_replace_if_module_configured(RethRpcModule::Debug, witness.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Trace, trace.into_rpc())?;
         for method in UNSUPPORTED_DEBUG_METHODS {
             server.remove_method_from_configured(method);
@@ -602,6 +605,7 @@ fn rpc_modules_for(selection: &RpcModuleSelection) -> Option<Methods> {
 mod tests {
     mod namespaces;
     mod simulation;
+    mod witness;
 
     use super::*;
     use crate::{

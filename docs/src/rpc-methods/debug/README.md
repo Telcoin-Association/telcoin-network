@@ -13,8 +13,8 @@ Example values are illustrative; field names and types match what the node retur
 | [debug\_chainConfig](debug_chainconfig.md) | The chain configuration from the node's genesis |
 | [debug\_codeByHash](debug_codebyhash.md) | Contract bytecode for a code hash |
 | [debug\_dbGet](debug_dbget.md) | Contract bytecode for a `0x63`-prefixed code-hash database key |
-| [debug\_executionWitness](debug_executionwitness.md) | Execution witness of a block, by number or tag |
-| [debug\_executionWitnessByBlockHash](debug_executionwitnessbyblockhash.md) | Execution witness of a block, by hash |
+| [debug\_executionWitness](debug_executionwitness.md) | Execution witness of a block, by number or tag, except an epoch-closing block |
+| [debug\_executionWitnessByBlockHash](debug_executionwitnessbyblockhash.md) | Execution witness of a block, by hash, except an epoch-closing block |
 | [debug\_getBadBlocks](debug_getbadblocks.md) | Always `[]` on Telcoin Network |
 | [debug\_getRawBlock](debug_getrawblock.md) | RLP-encoded block |
 | [debug\_getRawHeader](debug_getrawheader.md) | RLP-encoded block header |
