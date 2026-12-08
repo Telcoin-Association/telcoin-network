@@ -289,6 +289,14 @@ Status refers to the rows of the [plan](#plan-to-address-medium-and-above) (P1-P
 - **Effort:** M.
 - **Status:** #1599 (P9): fixed by #1633 (merged into this branch): `--max-connections-per-ip`.
   The branch review of 2026-10-13 found a per-IP prefix of `/0` accepted, merging every client of one address family into one connection count and one bucket; issue #1666, fixed in the follow-up PR by `fix(worker-gateway): reject a /0 per-IP prefix and warn below /16 and /32`: `/0` is a startup error, and a prefix below `/16` (IPv4) or `/32` (IPv6) logs a warning.
+  The cap bounds one prefix, not many (#1899).
+  `ceil(--max-connections / --max-connections-per-ip)` prefixes still hold every slot: 16 at the defaults (500 / 32 = 15.6), which is 16 IPv4 addresses or one IPv6 `/60` under the default `/64` key.
+  A connection that trickles its head and then its body holds its slot for the single-request bound plus the lingering close, up to 57 s at the defaults: up to `--header-read-timeout` (10 s) for the head, since the whole-request deadline is armed only once the head is in, then that deadline (45 s), then up to 2 s of lingering close after the deadline's `408`.
+  So about 9 new connections a second across those prefixes (500 / 57 s) keep every slot held: under one a second from each prefix, far below the per-IP rate limit (100 a second by default).
+  The probe listener has its own connections (WG-07), so the reference readiness probe keeps passing and Kubernetes keeps the starved pod in the Service.
+  Lowering `--max-connections-per-ip` raises the number of prefixes it takes to fill the gateway, at the cost of a smaller pool for one busy client, or for all the clients behind one NAT address.
+  A shorter `--max-connection-duration` (10 min by default) bounds how long a kept-alive connection that keeps sending requests holds its slot before the slot passes to the next connection in the accept backlog; it does not shorten a trickled request's hold, and startup refuses a value below the single-request bound (55 s at the defaults, 65 s with `--proxy-protocol`).
+  The README's "Connection handling" section states the same bound.
 
 ### WG-07 Health probes share the client connection permits — High
 

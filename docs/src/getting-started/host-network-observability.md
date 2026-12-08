@@ -47,6 +47,8 @@ nft add counter inet filter tn_drop_public_udp
 nft add rule inet filter input udp dport 49590 ip saddr != @validators counter name tn_drop_public_udp drop
 ```
 
+The rule sits on the `input` hook. For a node in a Docker container with published ports, Docker DNATs the packets onto the forward path, so the rule neither drops nor counts them; see [Firewall configuration](validator-operations.md#firewall-configuration) for the `DOCKER-USER` chain.
+
 ### The `validators` set
 
 The drop rule above admits only the sources in the nft set `validators`.
