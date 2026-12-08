@@ -291,6 +291,7 @@ fn penalty_from_header_error(error: &HeaderError) -> Option<Penalty> {
         | HeaderError::UnknownExecutionResult(_)
         | HeaderError::TNSend(_)
         | HeaderError::InvalidEpoch { .. }
+        | HeaderError::EpochConsensusStopped(_)
         | HeaderError::NotCommitteeMember
         | HeaderError::ClosedWatchChannel => None,
         // ignore (stale request, not a fault)
@@ -534,6 +535,19 @@ mod tests {
         use crate::network::PrimaryResponse;
 
         let error = HeaderError::BelowRestoreFloor { header_block: 50, floor: 100 };
+        assert_eq!(penalty_from_header_error(&error), None);
+        let error = PrimaryNetworkError::InvalidHeader(error);
+        assert!(Option::<Penalty>::from(&error).is_none());
+        assert!(matches!(PrimaryResponse::into_error_ref(&error), PrimaryResponse::Error(_)));
+    }
+
+    /// A voter that has stopped the header's epoch's consensus refuses the vote with no penalty,
+    /// and finally, so the late proposer stops asking this voter for the header (#1877).
+    #[test]
+    fn epoch_consensus_stopped_refusal_is_final_and_not_penalized() {
+        use crate::network::PrimaryResponse;
+
+        let error = HeaderError::EpochConsensusStopped(3);
         assert_eq!(penalty_from_header_error(&error), None);
         let error = PrimaryNetworkError::InvalidHeader(error);
         assert!(Option::<Penalty>::from(&error).is_none());

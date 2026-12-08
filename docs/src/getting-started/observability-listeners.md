@@ -39,6 +39,13 @@ A wildcard bind is never implied; it has to be written out.
 
 Routes and readiness semantics are unchanged: liveness on every other path, `/health/workers` for transaction acceptance, and `/health/network` for cached swarm reachability (`503` while not-ready).
 
+## Health listener connections
+
+The health listener serves connections concurrently, up to 64 at a time.
+A client that sends no request holds its connection for at most 2 s and then gets the liveness answer, so a few idle connections do not delay a gateway's or an orchestrator's probe.
+Each answer closes its connection.
+With 64 connections open, the listener stops accepting until one finishes, and new connections wait in the kernel's listen backlog.
+
 ## Native deployment
 
 Bind both listeners to loopback and run the collector on the same host:

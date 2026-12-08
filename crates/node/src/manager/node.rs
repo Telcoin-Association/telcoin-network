@@ -66,6 +66,7 @@ mod export_retention;
 mod replay_checkpoint_tests;
 mod run_epoch;
 mod start_epoch;
+mod worker_preflight;
 pub use close_epoch::build_epoch_record;
 use export_retention::StateExportRetention;
 use run_epoch::retry_provider_faults;
@@ -98,6 +99,9 @@ const EXEX_EVENT_CAPACITY: usize = 16;
 /// bursts (e.g. restart replay) while a persistently full channel backpressures the epoch
 /// manager's forwarder instead of consuming memory.
 const TO_ENGINE_CAPACITY: usize = 64;
+
+/// Most missing workers a shortfall message lists one by one with their keys.
+const LISTED_MISSING_WORKERS: usize = 16;
 
 /// Inputs for one worker swarm, validated before any process-lifetime network is spawned.
 struct PreparedWorkerNetwork<Events> {
@@ -144,10 +148,14 @@ fn check_worker_count_fork(
 
 /// Require enough local swarms at startup, allowing operators to provision a future worker
 /// increase.
+///
+/// A shortfall names each missing worker id with the `network_key` its entry needs (see
+/// [`missing_worker_entries`]), so the operator can fix `node-info.yaml` from the error alone.
 fn check_configured_worker_count(
     epoch: Epoch,
     on_chain_workers: usize,
     configured_workers: usize,
+    key_config: &KeyConfig,
 ) -> eyre::Result<()> {
     check_worker_count_fork(epoch, on_chain_workers, configured_workers)?;
     eyre::ensure!(
@@ -160,11 +168,41 @@ fn check_configured_worker_count(
     );
     eyre::ensure!(
         configured_workers >= on_chain_workers,
-        "node config `node_info.p2p_info.workers` lists {configured_workers} workers but the \
-         chain-derived count for epoch {epoch} is {on_chain_workers}: configure at least the \
-         worker count the committee carries"
+        "node config `node_info.p2p_info.workers` lists {configured_workers} workers but epoch \
+         {epoch} requires {on_chain_workers}: {}",
+        missing_worker_entries(key_config, configured_workers, on_chain_workers)
     );
     Ok(())
+}
+
+/// Describe the `node_info.p2p_info.workers` entries that a config listing `configured` workers
+/// lacks to run `required`.
+///
+/// Names each missing worker id with the `network_key` its entry must carry: the key this node
+/// derives for that id from its BLS key, written as node-info.yaml writes it. Past
+/// [`LISTED_MISSING_WORKERS`] the remaining ids are named as one range, without keys.
+fn missing_worker_entries(key_config: &KeyConfig, configured: usize, required: usize) -> String {
+    let mut missing =
+        (0..=WorkerId::MAX).skip(configured).take(required.saturating_sub(configured));
+    let listed = missing
+        .by_ref()
+        .take(LISTED_MISSING_WORKERS)
+        .map(|worker_id| {
+            format!(
+                "worker {worker_id} `network_key: {}`",
+                key_config.worker_network_public_key(worker_id)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rest = missing
+        .next()
+        .map(|first| format!(", and workers {first} to {}", missing.next_back().unwrap_or(first)))
+        .unwrap_or_default();
+    format!(
+        "add an entry to node-info.yaml for each missing worker, with a `network_address` for its \
+         swarm and the `network_key` this node derives for it ({listed}{rest}), then restart"
+    )
 }
 
 /// Remove trailing peer identities that QUIC ignores when binding a listener.
@@ -193,7 +231,7 @@ fn prepare_worker_networks<Events: Clone>(
     on_chain_workers: usize,
 ) -> eyre::Result<Vec<PreparedWorkerNetwork<Events>>> {
     let configured = workers.len();
-    check_configured_worker_count(epoch, on_chain_workers, configured)?;
+    check_configured_worker_count(epoch, on_chain_workers, configured, key_config)?;
     eyre::ensure!(
         configured <= usize::from(WorkerId::MAX) + 1,
         "node config lists {configured} workers, exceeding the WorkerId range"
@@ -1138,6 +1176,7 @@ where
                 on_chain_workers,
             )
             .await?;
+        self.spawn_worker_zero_peer_count(&engine).await?;
         let primary_network_handle = self
             .primary_network_handle
             .as_ref()
@@ -1824,6 +1863,21 @@ where
         Ok((primary_address, worker_addresses))
     }
 
+    /// Start worker 0's peer-count task as soon as the node networks exist (issue #1438).
+    ///
+    /// Worker 0's RPC binds before the swarms start, and its `net_peerCount` would read 0 through
+    /// startup sync, replay and the peer wait if the count waited for the first epoch. The task
+    /// runs on the node's task spawner until the process stops; epoch entry starts no other.
+    async fn spawn_worker_zero_peer_count(&self, engine: &ExecutionNode) -> eyre::Result<()> {
+        let network_handle = self
+            .worker_network_handles
+            .get(usize::from(DEFAULT_WORKER_ID))
+            .ok_or_else(|| eyre!("no network handle for worker {DEFAULT_WORKER_ID}"))?
+            .clone();
+        engine.spawn_worker_peer_count(network_handle).await?;
+        Ok(())
+    }
+
     /// Loop, starting a new epoch on each iteration until shutdown.
     ///
     /// Begins in [`RunEpochMode::Initial`]; each `run_epoch` call returns the [`RunEpochMode`] to
@@ -2464,7 +2518,7 @@ mod tests {
     }
 
     /// Reproducible keys for checking the identity assigned to each prepared swarm.
-    fn worker_key_config() -> KeyConfig {
+    pub(super) fn worker_key_config() -> KeyConfig {
         KeyConfig::new_with_testing_key(BlsKeypair::generate(&mut StdRng::seed_from_u64(1315)))
     }
 
@@ -2703,7 +2757,40 @@ mod tests {
         let error = prepare_worker_networks(&workers, &[()], &keys, Epoch::MAX, 2)
             .err()
             .ok_or_else(|| eyre!("expected chain worker count shortfall"))?;
-        assert!(error.to_string().contains("configure at least"));
+        assert!(error.to_string().contains("add an entry to node-info.yaml"), "{error}");
+        Ok(())
+    }
+
+    /// A shortfall names every missing worker id with the key its entry needs, and no configured
+    /// worker (#1400). Past the listed entries the rest are named as one range.
+    #[test]
+    fn worker_count_shortfall_names_every_missing_worker() -> eyre::Result<()> {
+        let keys = worker_key_config();
+        let workers = [worker_p2p(&keys, 0)?];
+        // `Epoch::MAX` keeps the multi-worker fork active in the adiri lane too
+        let error = prepare_worker_networks(&workers, &[()], &keys, Epoch::MAX, 3)
+            .err()
+            .ok_or_else(|| eyre!("expected chain worker count shortfall"))?
+            .to_string();
+        let counts = format!("lists 1 workers but epoch {} requires 3", Epoch::MAX);
+        assert!(error.contains(&counts), "{error}");
+        [1, 2].into_iter().for_each(|worker_id| {
+            let entry = format!(
+                "worker {worker_id} `network_key: {}`",
+                keys.worker_network_public_key(worker_id)
+            );
+            assert!(error.contains(&entry), "{error} must name {entry}");
+        });
+        assert!(!error.contains("worker 0 `") && !error.contains("worker 3"), "{error}");
+
+        let many = missing_worker_entries(&keys, 1, 20);
+        let last_listed = format!(
+            "worker {LISTED_MISSING_WORKERS} `network_key: {}`",
+            keys.worker_network_public_key(WorkerId::try_from(LISTED_MISSING_WORKERS)?)
+        );
+        assert!(many.contains(&last_listed), "{many}");
+        assert!(many.contains(", and workers 17 to 19)"), "{many}");
+        assert_eq!(many.matches("`network_key: ").count(), LISTED_MISSING_WORKERS, "{many}");
         Ok(())
     }
 

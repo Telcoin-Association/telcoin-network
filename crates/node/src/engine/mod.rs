@@ -256,7 +256,7 @@ impl ExecutionNode {
     /// Initialize the worker's transaction pool and public RPC.
     ///
     /// This method can run before startup synchronization. Call
-    /// [`Self::respawn_worker_network_tasks`] separately when the worker enters an epoch.
+    /// [`Self::spawn_worker_peer_count`] separately once the worker's swarm exists.
     /// Only call this for [`WorkerState::Uninitialized`], in consecutive worker id order.
     /// Existing workers must use [`Self::restart_worker_rpc`] to reuse their components.
     /// Invalid worker ids return an error before creating a pool or binding RPC listeners.
@@ -295,16 +295,20 @@ impl ExecutionNode {
         guard.set_worker_base_fee(worker_id, base_fee)
     }
 
-    /// Respawn one worker's network tasks with its own handle for the new epoch.
+    /// Start the task that keeps `net_peerCount` current for the worker `network_handle` belongs
+    /// to, using that handle.
     ///
-    /// Call once at every epoch entry, including for a worker whose RPC bound during startup.
-    pub async fn respawn_worker_network_tasks(
+    /// The task runs on the node's task spawner for the rest of the process (issue #1438): the
+    /// node calls this for worker 0 as soon as the node networks exist, and for any other worker
+    /// at its first initialization. Returns `false`, and spawns nothing, when the worker's task
+    /// already runs, so each worker's count has exactly one writer. Errors for an uninitialized
+    /// worker.
+    pub async fn spawn_worker_peer_count(
         &self,
-        worker_id: WorkerId,
         network_handle: WorkerNetworkHandle,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<bool> {
         let guard = self.internal.read().await;
-        guard.respawn_worker_network_tasks(worker_id, network_handle)
+        guard.spawn_worker_peer_count(network_handle)
     }
 
     /// Push the node's consensus catch-up state into every worker's RPC network shim.

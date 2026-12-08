@@ -224,19 +224,24 @@ impl ExecutionNodeInner {
         Ok(())
     }
 
-    /// Respawn one worker's peer-count task using that worker's epoch network handle.
+    /// Start the peer-count task of the worker `network_handle` belongs to, with that handle.
     ///
-    /// A handle for one worker must never drive another worker's RPC network shim.
-    pub(super) fn respawn_worker_network_tasks(
+    /// The task runs on the reth env's task spawner, which belongs to the node's task manager
+    /// (`EpochManager::create_engine`), so it lives as long as the process rather than an epoch.
+    /// Returns `false` when the worker's task already runs, which keeps one writer per worker.
+    /// The worker is the handle's own, so a handle for one worker can never drive another
+    /// worker's RPC network shim.
+    pub(super) fn spawn_worker_peer_count(
         &self,
-        worker_id: WorkerId,
         network_handle: WorkerNetworkHandle,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<bool> {
+        let worker_id = network_handle.worker_id();
         let worker = self.workers.get(usize::from(worker_id)).ok_or_else(|| {
-            eyre!("cannot respawn network tasks for uninitialized worker {worker_id}")
+            eyre!("cannot start the peer count of uninitialized worker {worker_id}")
         })?;
-        worker.worker_network().respawn_peer_count(network_handle);
-        Ok(())
+        Ok(worker
+            .worker_network()
+            .spawn_peer_count(self.reth_env.get_task_spawner(), network_handle))
     }
 
     /// Push the node's consensus catch-up state into each active worker's RPC network shim.

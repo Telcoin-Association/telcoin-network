@@ -61,7 +61,7 @@ Without `--external-*-addr` flags the listeners bind 127.0.0.1, so peers on othe
 | Flag                               | Default                    | Description                                                                                                           |
 | ---------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `--address`, `--execution-address` | required                   | EVM address for fee recipient. Pass `0` for the zero address. Env: `EXECUTION_ADDRESS`                                |
-| `--workers`                        | `1`                        | Number of workers for the primary (range: 1-4, must be 1 currently)                                                   |
+| `--workers`                        | `1`                        | Worker entries to write, with consecutive ids from 0 (range: 1-65536). Cover the count governance sets; see [Worker-count changes](../../docs/src/getting-started/validator-operations.md#worker-count-changes) |
 | `--force`, `--overwrite`           | `false`                    | Overwrite existing keys. Existing keys are lost permanently                                                           |
 | `--name`                           | auto-derived               | Human-readable node name written to `node-info.yaml` (logging/RPC only). Defaults to `node-<bs58 of BLS key>`         |
 | `--external-primary-addr`          | localhost with random port | External multiaddr for the primary P2P network. Format: `/ip4/HOST/udp/PORT/quic-v1`. Env: `TN_EXTERNAL_PRIMARY_ADDR` |
@@ -841,9 +841,9 @@ A Grafana dashboard covering both namespaces ships at
 If the address cannot be bound, node startup fails — the flag is an explicit request for
 the endpoint, not best-effort.
 
-Warning: like the health check, the endpoint answers any connection without limits or
-authentication. Bind to loopback and relay with a local collector (Prometheus, Grafana
-Alloy), or place the port behind a firewall.
+Warning: the endpoint answers any connection without limits or authentication. Bind to
+loopback and relay with a local collector (Prometheus, Grafana Alloy), or place the port
+behind a firewall.
 
 ### OpenTelemetry tracing
 
@@ -876,7 +876,9 @@ A bare port binds `127.0.0.1`; a socket address binds that interface; `0.0.0.0:<
 Network reachability is sampled every five seconds with bounded probes and served from a cache; it can recover after peers become reachable without restarting the node.
 It does not certify consensus or synchronization readiness, and is separate from transaction acceptance.
 
-Warning: This endpoint has no connection limits or rate limiting and exposes established-peer counts. Keep the bind private (loopback or an operator-selected interface); a firewall is defense in depth.
+The endpoint serves up to 64 connections at a time, and a client that sends no request holds its connection for at most 2 s, so idle clients do not hold up a probe.
+
+Warning: This endpoint has no authentication or rate limiting and exposes established-peer counts. Keep the bind private (loopback or an operator-selected interface); a firewall is defense in depth.
 
 Migration from the port-only flag:
 
