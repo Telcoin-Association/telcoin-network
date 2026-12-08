@@ -247,9 +247,9 @@ where
                 // If things go down at exactly the wrong time we might have to replay the epoch end
                 // so account for that.
                 self.close_epoch(None, &reth_env, &gas_accumulator, target_hash).await?;
-                // write the record before clearing tables: a crash after an epoch-0 replay-close
-                // that left no durable record 0 would trip the epoch-0 guard above on every
-                // restart (peers cannot backfill epoch 0), bricking the node
+                // write the record before clearing tables: a restart that finds the record
+                // missing rebuilds it and then clears the tables (`recover_previous_epoch_record`),
+                // which is safe only because every close writes the record first
                 self.write_epoch_record(committee.epoch(), engine).await?;
                 self.clear_consensus_db_for_next_epoch(committee.epoch())?;
                 return Ok(RunEpochMode::NewEpoch);
@@ -2775,7 +2775,7 @@ pub(super) mod tests {
         let poison_tx = governance.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
             Some(WORKER_CONFIGS_ADDRESS),
             U256::ZERO,
             WorkerConfigs::setWorkerConfigCall {
@@ -2896,15 +2896,19 @@ pub(super) mod tests {
     /// Epoch 0 runs at a preloaded `START_FEE` (accumulator slot and epoch-0 block headers
     /// carry the same value — the input-consistency production guarantees by pricing batches
     /// from the accumulator), standing in for any epoch N with a real fee so the ±12.5% moves
-    /// are exercised at full scale rather than degenerating to MIN±1. The second boundary is
-    /// fully organic: epoch 1 runs at the fee the FIRST close wrote on-chain, so boundary 2
-    /// starts from a written fee, not genesis defaults.
+    /// are exercised at full scale rather than clamping at the floor or degenerating to MIN±1.
+    /// `START_FEE` is twice [`MIN_PROTOCOL_BASE_FEE`] plus a margin, so both one-eighth falls
+    /// stay above the floor in every build. The second boundary is fully organic: epoch 1 runs
+    /// at the fee the FIRST close wrote on-chain, so boundary 2 starts from a written fee, not
+    /// genesis defaults.
     #[tokio::test]
     async fn close_record_adjust_and_entry_read_agree_across_boundaries() -> eyre::Result<()> {
         const TARGET_GAS: u64 = 1_000_000;
-        const START_FEE: u64 = 1_000_000;
+        const START_FEE: u64 = 2 * MIN_PROTOCOL_BASE_FEE + 1_000_000;
         const STATIC_FEE: u64 = 12_345;
-        const TX_GAS_PRICE: u128 = 2_000_000;
+        // above every block's base fee here: `START_FEE` and the fees it falls to,
+        // `MIN_PROTOCOL_BASE_FEE` and `STATIC_FEE`
+        const TX_GAS_PRICE: u128 = 2 * START_FEE as u128;
         let cfg0 = WorkerFeeConfig::Eip1559 { target_gas: TARGET_GAS };
 
         // fund an EOA so every epoch (and both closing blocks) carries real user-tx gas

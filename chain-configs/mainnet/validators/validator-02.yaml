@@ -1,0 +1,14 @@
+---
+name: node-Xn4kNxqQyNk
+bls_public_key: 26PJke849PJ78d3QHhiYAprGTKU5UAWxrp1ZqFmyB8Uj1pYtP1MhAxcBzvcEKBjU5qXziRRNEjpb91u6kQQ5cY9kJcjDz7z5FPZEKPEW2WLZi6GjGT9XJUb3NyYHyB8JxydG
+p2p_info:
+  primary:
+    network_address: /ip4/52.15.233.127/udp/49590/quic-v1/p2p/12D3KooWA2bxbW1xSiuem1C2xyw1LXhaH6hieEkQG2eBAaFQMv1u
+    network_key: 4XTTM1MHcSeV3463JnfeT61pqV8MEkmhAmTMdzF3wCorwKgo1
+    rpc: ~
+  workers:
+    - network_address: /ip4/52.15.233.127/udp/49594/quic-v1/p2p/12D3KooWKtYXDHEyVLNyAkhxQDZBuwf2WkKUiyuoAf6RMGrMZow9
+      network_key: 4XTTMBDEB4Ri46hWdCRANXFT24YJgzRJvrCX2tsWBPWTtXaiF
+      rpc: ~
+execution_address: "0x000000000000000000000000000007a00005eed2"
+proof_of_possession: 7JcRw57dpRm1AUnKWhcFkPqB94SizkixDHXWhXvTK8E7oKuAruCPgczA4denTTPH94

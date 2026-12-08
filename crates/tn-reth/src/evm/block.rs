@@ -2816,7 +2816,7 @@ mod tests {
         let begin_exit_a = exit_a_eoa.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
             Some(CONSENSUS_REGISTRY_ADDRESS),
             U256::ZERO,
             ConsensusRegistry::beginExitCall {}.abi_encode().into(),
@@ -2824,7 +2824,7 @@ mod tests {
         let begin_exit_b = exit_b_eoa.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
             Some(CONSENSUS_REGISTRY_ADDRESS),
             U256::ZERO,
             ConsensusRegistry::beginExitCall {}.abi_encode().into(),

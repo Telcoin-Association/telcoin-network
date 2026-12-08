@@ -637,7 +637,8 @@ where
     /// Refresh each active handle and initialize pools and RPC servers in id order to preserve the
     /// engine's contiguous worker indexing, then bring up the epoch networks concurrently.
     /// Extra configured swarms keep listening, so they get this epoch's admission window and its
-    /// renewal, but no worker node, until a future epoch activates their ids.
+    /// renewal, but no worker node and no batch-topic subscription, until a future epoch
+    /// activates their ids.
     /// Workers removed from the committee close transaction admission before the new epoch's
     /// workers start.
     #[allow(clippy::too_many_arguments)]
@@ -723,6 +724,11 @@ where
     /// admission falls back to Missing (startup) or Stale (after a shrink), and both map to Open
     /// under Closed. Each gets the same window as the active workers and its renewal on this
     /// epoch's spawner. No worker node, gossip subscription or dial starts for these ids.
+    ///
+    /// Each also drops its batch topic (#1459). A swarm subscribed while its id was active would
+    /// otherwise keep that epoch's publisher allowlist and relay batches from validators who have
+    /// since left the committee, with no worker node to deliver them to. A dropped topic is
+    /// logged at debug; dropping a topic the swarm never joined does nothing and logs nothing.
     async fn publish_inactive_worker_windows(
         &self,
         consensus_config: &ConsensusConfig<DB>,
@@ -742,7 +748,7 @@ where
                 .iter()
                 .skip(consensus_config.committee().number_of_workers())
                 .map(|handle| {
-                    Self::init_network_for_epoch(
+                    let window = Self::init_network_for_epoch(
                         handle.inner_handle(),
                         u64::from(consensus_config.committee().epoch()),
                         previous_committee_keys.clone(),
@@ -750,7 +756,23 @@ where
                         next_committee_keys.clone(),
                         epoch_task_spawner,
                         consensus_config.network_config().admission().refresh_interval(),
-                    )
+                    );
+                    let worker_id = handle.worker_id();
+                    let batch_topic = tn_config::LibP2pConfig::worker_batch_topic(
+                        consensus_config.chain_id(),
+                        worker_id,
+                    );
+                    async move {
+                        window.await?;
+                        if handle.inner_handle().unsubscribe(batch_topic).await? {
+                            debug!(
+                                target: "epoch-manager",
+                                worker_id,
+                                "dropped the batch topic of a worker outside the committee's worker range"
+                            );
+                        }
+                        Ok::<_, eyre::Report>(())
+                    }
                 }),
         )
         .await
@@ -1633,6 +1655,11 @@ mod tests {
         };
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+        /// The workers' base fees count up from twice [`MIN_PROTOCOL_BASE_FEE`], the pool's
+        /// minimum fee cap, so a transaction priced at that minimum is admitted yet parked below
+        /// every worker's fee, and `eth_gasPrice` reports a fee its floor does not lift.
+        const FEE: u64 = 2 * MIN_PROTOCOL_BASE_FEE;
+
         /// The topic operation observed on one worker's network command channel.
         #[derive(Debug, PartialEq)]
         enum BatchTopicChange {
@@ -1712,7 +1739,7 @@ mod tests {
         let regrow_config = epoch_config(3, count)?;
         let mut manager = EpochManager::new(builder, datadir.clone(), db, keys, "test").await?;
 
-        accumulator.base_fee(DEFAULT_WORKER_ID).set_base_fee(100_000_000);
+        accumulator.base_fee(DEFAULT_WORKER_ID).set_base_fee(FEE);
         // The startup listener needs no worker network or epoch tasks. It must report syncing
         // even though the node-mode watch has not yet identified this node's role.
         engine
@@ -1737,7 +1764,7 @@ mod tests {
                 .await?
                 .block_info()
                 .pending_basefee,
-            100_000_000
+            FEE
         );
 
         // Identify the role before worker startup, as create_consensus does in production.
@@ -1823,18 +1850,21 @@ mod tests {
             .map(|authority| *authority.protocol_key())
             .collect::<HashSet<_>>();
         let chain_id = consensus_config.chain_id();
+        // the active workers subscribe as validators and unsubscribe as observers; every
+        // configured worker above them drops its topic in either mode (#1459)
+        let configured_workers = WorkerId::try_from(count.get())?;
         let mut assert_topics = |active_workers: WorkerId| -> eyre::Result<()> {
-            let expected = (0..active_workers)
+            let expected = (0..configured_workers)
                 .map(|worker_id| {
                     let topic = format!("tn-worker-{chain_id}-{worker_id}");
-                    if mode.is_observer() {
+                    if mode.is_observer() || worker_id >= active_workers {
                         BatchTopicChange::Unsubscribe(worker_id, topic)
                     } else {
                         BatchTopicChange::Subscribe(worker_id, topic, Some(publishers.clone()))
                     }
                 })
                 .collect::<Vec<_>>();
-            let actual = (0..active_workers)
+            let actual = (0..configured_workers)
                 .map(|_| topic_receiver.try_recv().map_err(Into::into))
                 .collect::<eyre::Result<Vec<_>>>()?;
             assert!(
@@ -1861,8 +1891,8 @@ mod tests {
                 .clone(),
             version: "test",
         };
-        accumulator.base_fee(0).set_base_fee(100_000_001);
-        accumulator.base_fee(1).set_base_fee(100_000_002);
+        accumulator.base_fee(0).set_base_fee(FEE + 1);
+        accumulator.base_fee(1).set_base_fee(FEE + 2);
         assert_eq!(engine.worker_state(1).await, WorkerState::Uninitialized);
         let mut epoch_tasks = TaskManager::default();
         let workers = manager
@@ -1900,7 +1930,7 @@ mod tests {
                 .await?
                 .block_info()
                 .pending_basefee,
-            100_000_001
+            FEE + 1
         );
         let rpc_one = engine.worker_http_local_address(&1).await?;
         let worker_one_address = rpc_one.ok_or_else(|| eyre!("worker one address"))?;
@@ -1909,7 +1939,7 @@ mod tests {
         let pending = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain.clone(),
             None,
-            200_000_000,
+            u128::from(FEE) * 2,
             Some(Address::ZERO),
             U256::ZERO,
             Bytes::new(),
@@ -1919,7 +1949,7 @@ mod tests {
         let parked = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain.clone(),
             None,
-            50_000_000,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::ZERO,
             Bytes::new(),
@@ -1940,7 +1970,7 @@ mod tests {
         );
         assert_eq!(
             engine.get_worker_transaction_pool(&1).await?.block_info().pending_basefee,
-            100_000_002
+            FEE + 2
         );
 
         drop(workers);
@@ -1949,7 +1979,7 @@ mod tests {
         epoch_tasks.wait_for_task_shutdown().await;
         drop(epoch_tasks);
 
-        accumulator.base_fee(1).set_base_fee(100_000_003);
+        accumulator.base_fee(1).set_base_fee(FEE + 3);
         let mut repeat_tasks = TaskManager::default();
         let repeated = manager
             .spawn_worker_node_components(
@@ -1965,7 +1995,7 @@ mod tests {
         assert_topics(2)?;
         assert_eq!(engine.worker_http_local_address(&0).await?, rpc_zero);
         assert_eq!(engine.worker_http_local_address(&1).await?, rpc_one);
-        assert_eq!(retained_pool.block_info().pending_basefee, 100_000_003);
+        assert_eq!(retained_pool.block_info().pending_basefee, FEE + 3);
         drop(repeated);
         repeat_tasks.update_tasks();
         repeat_tasks.abort_all_tasks();
@@ -2050,7 +2080,7 @@ mod tests {
         let late = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain.clone(),
             None,
-            200_000_000,
+            u128::from(FEE) * 2,
             Some(Address::ZERO),
             U256::ZERO,
             Bytes::new(),
@@ -2088,7 +2118,7 @@ mod tests {
 
         accumulator.set_num_workers(2);
         let mut next_tasks = TaskManager::default();
-        accumulator.base_fee(1).set_base_fee(100_000_004);
+        accumulator.base_fee(1).set_base_fee(FEE + 4);
         let restarted = manager
             .spawn_worker_node_components(
                 &regrow_config,
@@ -2115,13 +2145,13 @@ mod tests {
         assert_eq!(engine.worker_http_local_address(&1).await?, rpc_one);
         assert_eq!(engine.worker_http_local_address(&0).await?, rpc_zero);
         assert_eq!(engine.worker_state(1).await, WorkerState::Running);
-        assert_eq!(retained_pool.block_info().pending_basefee, 100_000_004);
+        assert_eq!(retained_pool.block_info().pending_basefee, FEE + 4);
         assert!(retained_pool.pending_transactions().is_empty());
         assert!(retained_pool.queued_transactions().is_empty());
         let fresh = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain,
             None,
-            200_000_000,
+            u128::from(FEE) * 2,
             Some(Address::ZERO),
             U256::ZERO,
             Bytes::new(),
@@ -2151,7 +2181,7 @@ mod tests {
         );
         assert_eq!(
             engine.get_worker_transaction_pool(&1).await?.block_info().pending_basefee,
-            100_000_004
+            FEE + 4
         );
         let reactivated =
             engine.worker_http_client(&1).await?.ok_or_else(|| eyre!("reactivated worker RPC"))?;
@@ -2169,17 +2199,17 @@ mod tests {
                 .get("baseFeePerGas")
                 .and_then(serde_json::Value::as_array)
                 .and_then(|fees| fees.last()),
-            Some(&serde_json::Value::String(format!("0x{:x}", 100_000_004)))
+            Some(&serde_json::Value::String(format!("0x{:x}", FEE + 4)))
         );
         held_connection.write_all(request_body.as_bytes()).await?;
         let mut response = Vec::new();
         tokio::time::timeout(Duration::from_secs(5), held_connection.read_to_end(&mut response))
             .await??;
-        assert!(String::from_utf8(response)?.contains(&format!("0x{:x}", 100_000_004)));
+        assert!(String::from_utf8(response)?.contains(&format!("0x{:x}", FEE + 4)));
         // Simulate adjust_base_fees at close without the next entry's set_worker_base_fee.
-        accumulator.base_fee(1).set_base_fee(100_000_005);
+        accumulator.base_fee(1).set_base_fee(FEE + 5);
         retained_pool.update_canonical_state(&tip_header, Some(u128::MAX), vec![], vec![]).await?;
-        assert_eq!(retained_pool.block_info().pending_basefee, 100_000_005);
+        assert_eq!(retained_pool.block_info().pending_basefee, FEE + 5);
         regrow_config.shutdown().notify();
         assert_eq!(
             engine.worker_readiness(tn_types::NodeMode::CvvActive).await,

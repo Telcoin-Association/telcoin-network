@@ -1,0 +1,11 @@
+# Accounts that the mainnet regeneration merges into genesis.yaml.
+# `regenerate_mainnet_chain_configs` in crates/telcoin-network-cli/src/genesis/mod.rs passes
+# this file to the genesis ceremony as `--accounts`.
+# An entry replaces any account already at its address.
+# Balances are wei in hex: 0x10f0cf064dd59200000 is 5,000 TEL.
+# The two accounts below are the LayerZero bridge's accounts.
+---
+"0x9F403140Bc0574D7d36eA472b82DAa1Bbd4eF327":
+  balance: "0x10f0cf064dd59200000"
+"0xBaEb92889696217A3A6be2175E5a95dC4cFFC9f7":
+  balance: "0x10f0cf064dd59200000"

@@ -162,10 +162,9 @@ const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The epoch whose first record vote round the missed-round tests make fail.
 ///
-/// Not epoch 0: a node stopped after executing epoch 0's closing block and before persisting record
-/// 0 cannot restart ("We have epoch 0 in our database if we are past epoch 0", a known gap that
-/// `eject.rs` works around too), so the release would not bring the held members back.
-const MISSED_EPOCH: u32 = 1;
+/// Epoch 0, so the held members restart in epoch 1 without any record 0 and rebuild it from their
+/// closing block (issue #1856), and the fleet then certifies the rebuilt record.
+const MISSED_EPOCH: u32 = 0;
 
 /// The validators held out of the first vote round in the missed-round tests: with four members a
 /// record needs `floor(2 * 4 / 3) + 1 = 3` signers, so two fast members alone cannot certify it.
@@ -499,12 +498,14 @@ fn check_missed_round(
     }
     let gave_up_after = fast_closed.elapsed();
     for node in ROUND_FAST {
+        // the record before the missed one is certified, when there is one
+        let previous_certified = missed
+            .checked_sub(1)
+            .is_none_or(|previous| certified_record(&urls[node], previous).is_ok());
         eyre::ensure!(
-            certified_record(&urls[node], missed - 1).is_ok()
-                && certified_record(&urls[node], missed).is_err(),
+            previous_certified && certified_record(&urls[node], missed).is_err(),
             "fast member {node} serves a certified record {missed} although its vote round failed, \
-             or no certified record {}",
-            missed - 1
+             or no certified record of the epoch before it"
         );
     }
 

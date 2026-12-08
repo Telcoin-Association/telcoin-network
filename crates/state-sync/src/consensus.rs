@@ -235,6 +235,9 @@ impl Drop for PartialPackFlight {
 /// case on every attempt, so a retry could only succeed after the epoch's pack arrives, and that
 /// arrival raises the stream target on its own. `attempt` counts the consecutive failed attempts
 /// at this height and only rate-limits the retry warning.
+///
+/// Returns [`ConsensusHeaderResult::Done`] for `number` 0: epoch 0 starts at output 1, so no node
+/// holds an output 0, and a walk that reaches it has already fetched the first output.
 async fn get_consensus_output<DB: TNDatabase>(
     number: u64,
     hash: ConsensusHeaderDigest,
@@ -244,18 +247,18 @@ async fn get_consensus_output<DB: TNDatabase>(
     consensus_chain: &ConsensusChain,
     attempt: u64,
 ) -> ConsensusHeaderResult {
+    // Output 1's parent is no output: asking peers for 0 is denied by every one, forever. Below
+    // this, `number` is at least 1, so both `Continue(number - 1, ..)` exits are in range.
+    if number == 0 {
+        return ConsensusHeaderResult::Done;
+    }
     // Already in a pack file (chain/staging) -> done.
     if consensus_chain.consensus_header_by_number(number).await.ok().flatten().is_some() {
         return ConsensusHeaderResult::Done;
     }
     // Already cached (verified when inserted) -> continue from its parent.
     if let Ok(Some(output)) = db.get::<ConsensusCache>(&number) {
-        let header = output.consensus_header();
-        return if header.number > 0 {
-            ConsensusHeaderResult::Continue(header.number - 1, header.parent_hash)
-        } else {
-            ConsensusHeaderResult::Done
-        };
+        return ConsensusHeaderResult::Continue(number - 1, output.consensus_header().parent_hash);
     }
     // the same test `request_consensus_output` makes, done before any network round trip
     let epoch = consensus_chain.epochs().number_to_epoch(number);
@@ -284,11 +287,7 @@ async fn get_consensus_output<DB: TNDatabase>(
         error!(target: "state-sync", ?e, "error saving a consensus output to cache storage!");
     }
     consensus_bus.send_last_consensus_header_if_newer(header);
-    if number > 0 {
-        ConsensusHeaderResult::Continue(number - 1, parent)
-    } else {
-        ConsensusHeaderResult::Done
-    }
+    ConsensusHeaderResult::Continue(number - 1, parent)
 }
 
 /// Attempt to request epoch packs for every epoch from current_fetch_epoch to latest epoch
@@ -299,11 +298,19 @@ async fn get_consensus_output<DB: TNDatabase>(
 /// the highest complete epoch seen here, as a fetcher does after a download, so the stream task
 /// replays those packs locally. The stream stops at the first missing output and drains the rest
 /// once a requested pack below fills it.
+///
+/// Epoch 0 is not requested while its only record is the in-memory dummy. The dummy names no
+/// final header, so no peer can serve a pack for it. `current_fetch_epoch` stays at 0, and a later
+/// call requests the pack once the real record 0 is stored: a peer's certified copy, epoch 0's
+/// close, or the rebuild when the node enters epoch 1 (#1856).
 async fn request_epochs(
     current_fetch_epoch: &mut Epoch,
     consensus_chain: &ConsensusChain,
     consensus_bus: &ConsensusBusApp,
 ) {
+    if *current_fetch_epoch == 0 && consensus_chain.epochs().contains_dummy_epoch0().await {
+        return;
+    }
     // If we still have epochs to fetch then add to the queue until we are out of epoch records.
     // For epoch 0: `saturating_sub(1)` yields 0, so record_by_epoch(0) would return the
     // *real* epoch-0 record- use a synthetic epoch record instead.
@@ -581,9 +588,10 @@ pub async fn spawn_fetch_consensus(
                         }
                         break;
                     }
-                    // The epoch record may have been a dummy (final_consensus.number=0)
-                    // when first queued at startup. Refresh from DB so subsequent
-                    // retries use the real signed cert if it has since arrived.
+                    // Producers do not queue epoch 0 while only the dummy record is stored
+                    // (see `request_epochs`), so the queued record is normally the stored one.
+                    // Refresh from DB anyway, so a retry never uses a record that ends before the
+                    // stored one.
                     // The previous epoch's record is never refreshed: epoch records are
                     // checkpoints, final on this node once stored. A stored record could only
                     // differ from its peers' copies through malicious nodes or a
@@ -1029,30 +1037,37 @@ mod tests {
         chain.epochs().save_record(record).await.expect("save epoch 0 record");
     }
 
+    /// An epoch-0 output at `number` whose header names `parent_hash` as its parent.
+    fn test_output(
+        fixture: &CommitteeFixture<MemDatabase>,
+        number: u64,
+        parent_hash: ConsensusHeaderDigest,
+    ) -> ConsensusOutput {
+        // Round-1 headers with no payload: these outputs carry no batches, so their sub-dags may
+        // declare none (a saved output carries every batch its sub-dag declares).
+        let certificates: Vec<_> =
+            fixture.headers().iter().map(|h| fixture.certificate(h)).collect();
+        let leader = certificates.last().cloned().expect("a leader certificate");
+        let sub_dag = CommittedSubDag::new(
+            certificates,
+            leader,
+            number - 1,
+            ReputationScores::new(&fixture.committee()),
+            None,
+            EpochSeedChainValue::genesis_placeholder(),
+        );
+        ConsensusOutput::new(sub_dag, parent_hash, number, false, VecDeque::new(), vec![])
+    }
+
     /// Save chained outputs `1..=count` into the epoch-0 pack and return the last header's digest.
     async fn save_chained_outputs(
         chain: &ConsensusChain,
         fixture: &CommitteeFixture<MemDatabase>,
         count: u64,
     ) -> ConsensusHeaderDigest {
-        let committee = fixture.committee();
-        // Round-1 headers with no payload: these outputs carry no batches, so their sub-dags may
-        // declare none (a saved output carries every batch its sub-dag declares).
-        let headers = fixture.headers();
-        let certificates: Vec<_> = headers.iter().map(|h| fixture.certificate(h)).collect();
-        let leader = certificates.last().cloned().expect("a leader certificate");
         let mut parent_hash = ConsensusHeaderDigest::default();
         for number in 1..=count {
-            let sub_dag = CommittedSubDag::new(
-                certificates.clone(),
-                leader.clone(),
-                number - 1,
-                ReputationScores::new(&committee),
-                None,
-                EpochSeedChainValue::genesis_placeholder(),
-            );
-            let output =
-                ConsensusOutput::new(sub_dag, parent_hash, number, false, VecDeque::new(), vec![]);
+            let output = test_output(fixture, number, parent_hash);
             parent_hash = output.consensus_header_hash();
             chain.save_consensus_output(output).await.expect("save consensus output");
         }
@@ -1091,6 +1106,65 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Err(TryRecvError::Empty)),
             "the walk must not issue a network command"
+        );
+    }
+
+    /// A walk that reaches consensus number 0 ends there without asking a peer. Epoch 0 starts at
+    /// output 1, so every peer denies output 0, and before #1909 the walk retried it for as long
+    /// as the process ran.
+    #[tokio::test]
+    async fn backward_walk_ends_below_the_first_output() {
+        let dir = TempDir::new().expect("temp dir");
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let chain = test_chain(&dir, &fixture).await;
+        // never answered: a network call would hang the walk
+        let (network, mut rx) = test_network();
+        let db = MemDatabase::default();
+        let consensus_bus = ConsensusBusApp::new();
+
+        // where a walk down to 0 stands once it has fetched output 1
+        let walk = get_consensus_header_range(
+            0,
+            ConsensusHeaderDigest::default(),
+            &db,
+            &consensus_bus,
+            &network,
+            &chain,
+            0,
+        );
+        tokio::time::timeout(Duration::from_secs(1), walk)
+            .await
+            .expect("a walk at consensus number 0 must return");
+        assert!(
+            matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+            "the walk must not ask a peer for output 0"
+        );
+    }
+
+    /// A walk down to 0 that holds output 1 steps to its parent at 0 and ends there without
+    /// asking a peer. Before #1909 that step asked every peer for output 0, forever.
+    #[tokio::test]
+    async fn backward_walk_steps_from_the_first_output_and_ends() {
+        let dir = TempDir::new().expect("temp dir");
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let chain = test_chain(&dir, &fixture).await;
+        // never answered: a network call would hang the walk
+        let (network, mut rx) = test_network();
+        let db = MemDatabase::default();
+        let consensus_bus = ConsensusBusApp::new();
+        // output 1 as an earlier step of the walk fetched, verified and cached it
+        let first = test_output(&fixture, 1, ConsensusHeaderDigest::default());
+        let first_hash = first.consensus_header_hash();
+        db.insert::<ConsensusCache>(&1, &first).expect("cache output 1");
+
+        let walk =
+            get_consensus_header_range(1, first_hash, &db, &consensus_bus, &network, &chain, 0);
+        tokio::time::timeout(Duration::from_secs(1), walk)
+            .await
+            .expect("a walk from output 1 down to 0 must return");
+        assert!(
+            matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+            "the walk must not ask a peer for output 0"
         );
     }
 
@@ -1244,6 +1318,55 @@ mod tests {
             .is_err(),
             "exactly one request is queued"
         );
+    }
+
+    /// The epoch-0 dummy names no final header, so no peer can serve a pack for it. Before the
+    /// fix, startup queued one anyway, and the fetcher logged a failed attempt every few seconds
+    /// through a cold start in epoch 0 and after a restart from epoch 0's boundary window (#1856),
+    /// until the real record 0 was stored. Neither producer queues it now, and the next call
+    /// requests the pack once the real record is stored.
+    #[tokio::test]
+    async fn epoch_zero_pack_is_requested_once_the_real_record_is_stored() {
+        let dir = TempDir::new().expect("temp dir");
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let chain = test_chain(&dir, &fixture).await;
+        save_chained_outputs(&chain, &fixture, 3).await;
+        chain
+            .epochs()
+            .save_dummy_epoch0(EpochRecord { epoch: 0, ..EpochRecord::default() })
+            .await
+            .expect("save the dummy record 0");
+        let consensus_bus = ConsensusBusApp::new();
+        let mut current_fetch_epoch = chain.latest_consensus_epoch();
+
+        request_epochs(&mut current_fetch_epoch, &chain, &consensus_bus).await;
+        consensus_bus.request_epoch_pack_file_by_epoch(0, &chain).await;
+
+        assert_eq!(current_fetch_epoch, 0, "epoch 0 is left for a later call");
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                consensus_bus.get_next_epoch_pack_file_request()
+            )
+            .await
+            .is_err(),
+            "no pack is requested for the dummy"
+        );
+
+        // the record ends the epoch at 5, past the last local output
+        save_epoch0_record(&chain, 5, ConsensusHeaderDigest::default()).await;
+        request_epochs(&mut current_fetch_epoch, &chain, &consensus_bus).await;
+
+        assert_eq!(current_fetch_epoch, 1, "the real record 0 was visited");
+        let request = tokio::time::timeout(
+            Duration::from_millis(100),
+            consensus_bus.get_next_epoch_pack_file_request(),
+        )
+        .await
+        .expect("the real record's pack is requested")
+        .expect("request queue open");
+        assert_eq!(request.epoch(), 0);
+        assert_eq!(request.epoch_record().final_consensus.number, 5);
     }
 
     /// A fetch worker that gives up on an epoch while the request queue is full must keep taking

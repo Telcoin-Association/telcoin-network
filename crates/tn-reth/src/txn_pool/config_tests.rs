@@ -5,7 +5,13 @@ use crate::{test_utils::TransactionFactory, RethChainSpec, RethEnv};
 use clap::Parser;
 use reth_transaction_pool::{error::PoolErrorKind, TransactionEvent};
 use tempfile::TempDir;
-use tn_types::{test_genesis, Bytes, Encodable2718 as _, GenesisAccount, TaskManager};
+use tn_types::{
+    test_genesis, Bytes, Encodable2718 as _, GenesisAccount, TaskManager, MIN_PROTOCOL_BASE_FEE,
+};
+
+/// A fee cap 100 wei above [`MIN_PROTOCOL_BASE_FEE`], so admission turns on the setting under
+/// test and never on the pool's fee floor.
+const FEE_CAP: u128 = MIN_PROTOCOL_BASE_FEE as u128 + 100;
 
 /// Parse the same flattened reth arguments used by TN's node command.
 #[derive(Parser)]
@@ -63,7 +69,7 @@ async fn byte_limit_reaches_validator() -> eyre::Result<()> {
     let directory = TempDir::new()?;
     let tasks = TaskManager::default();
     let mut factory = TransactionFactory::new();
-    let exact = transaction(&mut factory, 100_000, 100, Bytes::new())?;
+    let exact = transaction(&mut factory, 100_000, FEE_CAP, Bytes::new())?;
     let limit = exact.encoded_length();
     let limit_arg = limit.to_string();
     let (_env, pool) = configured_pool(
@@ -73,7 +79,7 @@ async fn byte_limit_reaches_validator() -> eyre::Result<()> {
         &["tn", "--txpool.max-tx-input-bytes", &limit_arg],
     )?;
     pool.0.add_transaction(TransactionOrigin::External, exact).await?;
-    let oversized = transaction(&mut factory, 100_000, 100, Bytes::from(vec![1; 256]))?;
+    let oversized = transaction(&mut factory, 100_000, FEE_CAP, Bytes::from(vec![1; 256]))?;
     let result = pool.0.add_transaction(TransactionOrigin::External, oversized).await;
     assert!(matches!(result, Err(PoolError {
         kind: PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::OversizedData {
@@ -95,9 +101,9 @@ async fn gas_limit_reaches_validator() -> eyre::Result<()> {
         &tasks,
         &["tn", "--txpool.max-tx-gas", "21000"],
     )?;
-    let exact = transaction(&mut factory, 21_000, 100, Bytes::new())?;
+    let exact = transaction(&mut factory, 21_000, FEE_CAP, Bytes::new())?;
     pool.0.add_transaction(TransactionOrigin::External, exact).await?;
-    let oversized = transaction(&mut factory, 21_001, 100, Bytes::new())?;
+    let oversized = transaction(&mut factory, 21_001, FEE_CAP, Bytes::new())?;
     let result = pool.0.add_transaction(TransactionOrigin::External, oversized).await;
     assert!(matches!(
         result,
@@ -108,6 +114,31 @@ async fn gas_limit_reaches_validator() -> eyre::Result<()> {
             ..
         })
     ));
+    Ok(())
+}
+
+/// With `--txpool.minimal-protocol-fee` absent, the production pool enforces
+/// [`MIN_PROTOCOL_BASE_FEE`], the default that [`crate::init_reth_defaults`] seeds for the flag:
+/// a fee cap one wei below it is refused at insertion and the same transaction at it is accepted.
+#[tokio::test]
+async fn absent_minimal_protocol_fee_floors_the_pool_at_min_protocol_base_fee() -> eyre::Result<()>
+{
+    let directory = TempDir::new()?;
+    let tasks = TaskManager::default();
+    let mut factory = TransactionFactory::new();
+    let (_env, pool) = configured_pool(&[factory.address()], &directory, &tasks, &["tn"])?;
+    assert_eq!(pool.0.config().minimal_protocol_basefee, MIN_PROTOCOL_BASE_FEE);
+    let floor = u128::from(MIN_PROTOCOL_BASE_FEE);
+    let below = transaction(&mut factory, 21_000, floor - 1, Bytes::new())?;
+    let result = pool.0.add_transaction(TransactionOrigin::External, below).await;
+    assert!(matches!(
+        result,
+        Err(PoolError { kind: PoolErrorKind::FeeCapBelowMinimumProtocolFeeCap(fee_cap), .. })
+            if fee_cap == floor - 1
+    ));
+    factory.set_nonce(0);
+    let at_floor = transaction(&mut factory, 21_000, floor, Bytes::new())?;
+    pool.0.add_transaction(TransactionOrigin::External, at_floor).await?;
     Ok(())
 }
 
@@ -167,15 +198,18 @@ async fn lifetime_expires_parked_transactions_only() -> eyre::Result<()> {
         &tasks,
         &["tn", "--txpool.lifetime", "60"],
     )?;
+    // The parked transaction pays the floor, the lowest fee cap the pool admits, which is below
+    // the pending base fee.
+    let floor = u128::from(MIN_PROTOCOL_BASE_FEE);
     let mut info = pool.0.block_info();
-    info.pending_basefee = 50;
+    info.pending_basefee = MIN_PROTOCOL_BASE_FEE + 50;
     pool.0.set_block_info(info);
-    let pending = transaction(&mut factory, 21_000, 100, Bytes::new())?;
+    let pending = transaction(&mut factory, 21_000, floor + 100, Bytes::new())?;
     let pending_hash = pool.0.add_transaction(TransactionOrigin::External, pending).await?.hash;
     factory.set_nonce(2);
-    let queued = transaction(&mut factory, 21_000, 100, Bytes::new())?;
+    let queued = transaction(&mut factory, 21_000, floor + 100, Bytes::new())?;
     let queued_hash = pool.0.add_transaction(TransactionOrigin::External, queued).await?.hash;
-    let basefee = transaction(&mut underpriced, 21_000, 7, Bytes::new())?;
+    let basefee = transaction(&mut underpriced, 21_000, floor, Bytes::new())?;
     let basefee_hash = pool.0.add_transaction(TransactionOrigin::External, basefee).await?.hash;
     assert_eq!(pool.pool_size().pending, 1);
     assert_eq!(pool.pool_size().queued, 1);
@@ -217,7 +251,7 @@ async fn lifetime_honors_local_exemptions() -> eyre::Result<()> {
             &["tn", "--txpool.lifetime", "60"]
         };
         let (_env, pool) = configured_pool(&[factory.address()], &directory, &tasks, args)?;
-        let tx = transaction(&mut factory, 21_000, 100, Bytes::new())?;
+        let tx = transaction(&mut factory, 21_000, FEE_CAP, Bytes::new())?;
         let hash = pool.0.add_transaction(origin, tx).await?.hash;
         assert_eq!(pool.pool_size().queued, 1);
         let pooled = pool.get(&hash).ok_or_else(|| eyre::eyre!("queued transaction missing"))?;
@@ -244,7 +278,7 @@ async fn lifetime_timer_runs_on_an_idle_chain() -> eyre::Result<()> {
         &tasks,
         &["tn", "--txpool.lifetime", "0"],
     )?;
-    let tx = transaction(&mut factory, 21_000, 100, Bytes::new())?;
+    let tx = transaction(&mut factory, 21_000, FEE_CAP, Bytes::new())?;
     tokio::time::timeout(Duration::from_secs(10), async {
         let events = pool.0.add_transaction_and_subscribe(TransactionOrigin::External, tx).await?;
         let discarded = events

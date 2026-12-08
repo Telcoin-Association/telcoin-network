@@ -221,6 +221,34 @@ fn test_get_bounds_rejects_decompression_bomb() {
 
 #[test]
 // for primary::network::message
+fn test_get_bounds_rejects_run_encoded_skip_rounds() {
+    // GHSA-2x6m-43m8-h548: roaring 0.10 expands each run into an array or bitmap store, so a
+    // run-encoded bitmap is rejected even when its container count and cardinality are in bounds.
+    // Honest nodes write the same rounds with the no-run cookie, which is accepted.
+    let request = |serialized: Vec<u8>| MissingCertificatesRequest {
+        exclusive_lower_bound: 0,
+        skip_rounds: vec![(AuthorityIdentifier::dummy_for_test(0), serialized)],
+        max_response_size: 10,
+    };
+
+    let mut honest = Vec::new();
+    (0..10_u32).collect::<RoaringBitmap>().serialize_into(&mut honest).expect("serialize");
+    assert!(request(honest).get_bounds(1_000, 4).is_ok());
+
+    // 1 container, flagged as a run container, holding 1 run of the rounds 0..=9.
+    const RUN_COOKIE: u32 = 12347;
+    let mut run_encoded = RUN_COOKIE.to_le_bytes().to_vec();
+    run_encoded.push(0b1);
+    run_encoded.extend_from_slice(&[0, 0, 9, 0]);
+    run_encoded.extend_from_slice(&[1, 0, 0, 0, 9, 0]);
+    assert_matches!(
+        request(run_encoded).get_bounds(1_000, 4),
+        Err(PrimaryNetworkError::InvalidRequest(_))
+    );
+}
+
+#[test]
+// for primary::network::message
 fn test_get_bounds_rejects_oversized_cardinality() {
     // A well-formed bitmap whose cardinality exceeds the limit is rejected before the
     // `O(cardinality)` collect, even though it occupies a single cheap container.
@@ -3660,10 +3688,10 @@ fn signed_consensus_gossip(
     GossipMessage { source: None, data, sequence_number: None, topic }
 }
 
-/// A quorum (`1/3 + 1`) of distinct validators signing the same consensus result must cause
-/// the handler to publish it, and not before. This also pins the entry-creation path: the
-/// very first signature must be recorded (a regression here would mean a quorum is never
-/// reached and the result is never published).
+/// The validity threshold (`f + 1`) of distinct validators signing the same consensus result
+/// must cause the handler to publish it, and not before. This also pins the entry-creation
+/// path: the very first signature must be recorded (a regression here would mean the threshold
+/// is never reached and the result is never published).
 #[tokio::test]
 async fn test_consensus_result_publishes_on_quorum() -> eyre::Result<()> {
     let temp_dir = TempDir::new().unwrap();
@@ -3672,7 +3700,7 @@ async fn test_consensus_result_publishes_on_quorum() -> eyre::Result<()> {
 
     let (epoch, round, number) = (0u32, 1u32, 1u64);
     let hash = ConsensusHeaderDigest::from(B256::random());
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let authorities: Vec<_> = committee.authorities().collect();
     assert!(authorities.len() >= quorum, "need at least a quorum of authorities");
 
@@ -3699,8 +3727,60 @@ async fn test_consensus_result_publishes_on_quorum() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Feed a quorum (`1/3 + 1`) of distinct fixture signers of one consensus result through the
-/// handler, in committee order.
+/// The distinct signers a gossiped [`ConsensusResult`] needs before the handler publishes it:
+/// `f + 1` with `f = (n - 1) / 3`, so at least one signer is honest. Written as `f + 1` rather
+/// than as the handler's `n.div_ceil(3)` so these tests state the value instead of repeating the
+/// code.
+fn f_plus_one(committee: &CommitteeFixture<MemDatabase>) -> usize {
+    (committee.committee().size() - 1) / 3 + 1
+}
+
+/// Regression for issue #646: on committees whose size is a multiple of 3 the threshold is
+/// `f + 1`, not `n / 3 + 1` (which is `f + 2` there). The default four-member committee cannot
+/// tell the two apart, so this runs six- and nine-member committees: `f` signers must not publish,
+/// and the `f + 1`-th must.
+#[tokio::test]
+async fn test_consensus_result_publishes_at_f_plus_one_when_size_is_multiple_of_three(
+) -> eyre::Result<()> {
+    // (committee size, f + 1); `n / 3 + 1` would be 3 and 4
+    for (size, threshold) in [(6, 2), (9, 3)] {
+        let temp_dir = TempDir::new()?;
+        let TestTypes { committee, handler, consensus_bus, task_manager: _task_manager, .. } =
+            create_test_types_with_committee_size(
+                temp_dir.path(),
+                NonZeroUsize::new(size).expect("non-zero size"),
+            )
+            .await;
+        assert_eq!(f_plus_one(&committee), threshold, "f + 1 of a {size}-member committee");
+
+        let (epoch, round, number) = (0u32, 1u32, 1u64);
+        let hash = ConsensusHeaderDigest::from(B256::random());
+        let authorities: Vec<_> = committee.authorities().collect();
+        for auth in &authorities[..threshold - 1] {
+            handler
+                .process_gossip(&signed_consensus_gossip(auth, epoch, round, number, hash))
+                .await?;
+        }
+        assert_eq!(
+            consensus_bus.published_consensus_num_hash(),
+            (0, 0, ConsensusHeaderDigest::default()),
+            "{size} members: f = {} signers must not publish",
+            threshold - 1,
+        );
+
+        let last = &authorities[threshold - 1];
+        handler.process_gossip(&signed_consensus_gossip(last, epoch, round, number, hash)).await?;
+        assert_eq!(
+            consensus_bus.published_consensus_num_hash(),
+            (epoch, number, hash),
+            "{size} members: f + 1 = {threshold} signers must publish",
+        );
+    }
+    Ok(())
+}
+
+/// Feed the validity threshold (`f + 1`) of distinct fixture signers of one consensus result
+/// through the handler, in committee order.
 async fn gossip_consensus_result_quorum(
     handler: &RequestHandler<MemDatabase>,
     committee: &CommitteeFixture<MemDatabase>,
@@ -3709,7 +3789,7 @@ async fn gossip_consensus_result_quorum(
     number: u64,
     hash: ConsensusHeaderDigest,
 ) -> eyre::Result<()> {
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(committee);
     futures::stream::iter(committee.authorities().take(quorum))
         .then(|auth| async move {
             handler.process_gossip(&signed_consensus_gossip(auth, epoch, round, number, hash)).await
@@ -3862,7 +3942,7 @@ async fn test_consensus_result_duplicate_signature_counted_once() -> eyre::Resul
 
     let (epoch, round, number) = (0u32, 1u32, 1u64);
     let hash = ConsensusHeaderDigest::from(B256::random());
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let authorities: Vec<_> = committee.authorities().collect();
     assert!(authorities.len() >= quorum, "need at least a quorum of authorities");
 
@@ -3904,7 +3984,7 @@ async fn test_consensus_certs_same_number_flood_bounded() -> eyre::Result<()> {
         create_test_types(temp_dir.path()).await;
 
     let (epoch, round) = (0u32, 1u32);
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let authorities: Vec<_> = committee.authorities().collect();
     assert!(authorities.len() >= quorum, "need at least a quorum of authorities");
 
@@ -3960,7 +4040,7 @@ async fn test_consensus_certs_bounded_under_collusion() -> eyre::Result<()> {
         create_test_types_with_committee_size(temp_dir.path(), NonZeroUsize::new(7).unwrap()).await;
 
     let (epoch, round) = (0u32, 1u32);
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     assert!(quorum > 2, "collusion test needs quorum > 2 so two co-signers stay sub-quorum");
     let authorities: Vec<_> = committee.authorities().collect();
 
@@ -4014,7 +4094,7 @@ async fn test_consensus_certs_publisher_flood_cannot_evict_honest_tally() -> eyr
         create_test_types_with_committee_size(temp_dir.path(), NonZeroUsize::new(7).unwrap()).await;
 
     let (epoch, round) = (0u32, 1u32);
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let authorities: Vec<_> = committee.authorities().collect();
     assert!(authorities.len() > quorum, "need a flooder plus a distinct honest quorum");
 
@@ -4057,7 +4137,7 @@ async fn test_consensus_certs_honest_creator_across_numbers_not_dropped() -> eyr
     let TestTypes { committee, handler, consensus_bus, task_manager: _task_manager, .. } =
         create_test_types_with_committee_size(temp_dir.path(), NonZeroUsize::new(7).unwrap()).await;
     let (epoch, round) = (0u32, 1u32);
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let authorities: Vec<_> = committee.authorities().collect();
     let h = authorities[0];
 
@@ -4103,7 +4183,7 @@ async fn test_consensus_certs_large_committee_flood_survives() -> eyre::Result<(
             .await;
 
     let (epoch, round) = (0u32, 1u32);
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let f = (committee.committee().size() - 1) / 3;
     assert!(
         2 * f >= MAX_CONSENSUS_CERTS,

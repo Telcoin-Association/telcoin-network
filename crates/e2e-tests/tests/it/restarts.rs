@@ -3,14 +3,15 @@
 use super::common::{kill_child, ProcessGuard};
 use crate::common::{
     address_from_word, advertise_worker_rpc, assert_epoch_records_verify,
-    assert_nodes_agree_on_commit_times, call_rpc, epoch_seconds_remaining, get_balance,
-    get_balance_above_with_retry, get_block, get_block_number, get_key,
-    get_latest_consensus_header_number, get_node_info, get_node_mode,
+    assert_nodes_agree_on_commit_times, call_rpc, epoch_seconds_remaining,
+    fetch_verified_epoch_record, get_balance, get_balance_above_with_retry, get_block,
+    get_block_number, get_key, get_latest_consensus_header_number, get_node_info, get_node_mode,
     get_positive_balance_with_retry, log_field, log_line_matches, network_advancing,
     node_log_lines, node_log_path, plain_log_lines, scrape_metric_value, scrape_metrics,
     send_and_confirm, send_tel, start_observer, start_validator, start_validator_with_args,
     start_validator_with_env, wait_for_epoch_at_least, wait_for_node_log_line, wait_for_node_mode,
-    wait_for_rpc, walk_block_commit_times, EVM_TIMESTAMP_CLAMPED_SERIES, WEI_PER_TEL,
+    wait_for_rpc, walk_block_commit_times, EVM_TIMESTAMP_CLAMPED_SERIES, TEST_GAS_PRICE,
+    WEI_PER_TEL,
 };
 use alloy::{primitives::utils::parse_ether, providers::ProviderBuilder};
 use e2e_tests::{
@@ -25,6 +26,7 @@ use nix::{
 };
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     path::Path,
     process::{Child, ExitStatus},
     sync::{
@@ -245,7 +247,7 @@ fn run_restart_tests_lagged1(
     let current = get_balance(&client_urls[0], &to_account.to_string(), 1)?;
     let amount = 10 * WEI_PER_TEL; // 10 TEL
     let expected = current + amount;
-    send_tel(&client_urls[0], &key, to_account, amount, 250, 21000, 1)?;
+    send_tel(&client_urls[0], &key, to_account, amount, TEST_GAS_PRICE, 21000, 1)?;
     // Wait for the transfer to settle on the live network before restarting the lagged
     // node, so it must catch the balance up via sync. Event-driven (polls a live peer
     // until the balance lands) instead of a fixed 5s sleep.
@@ -758,6 +760,16 @@ const BOUNDARY_WINDOW_RECORD_SECS: u64 = 60;
 /// [`BOUNDARY_WINDOW_EPOCH`] + 2: 24 epochs' worth for two closes.
 const BOUNDARY_WINDOW_RECOVERY_SECS: u64 = 120;
 
+/// Epoch duration (seconds) for [`test_restarts_cohort_exits_in_epoch_zero_boundary_window`]. The
+/// hook stops every validator at epoch 0's close, so epoch 0 must last until all four serve RPC
+/// and the test has seen epoch 0 on validator-1, both from a cold boot. 40 s leaves room for a
+/// loaded runner, and a slower boot fails loudly on the `already in epoch` check.
+const EPOCH_ZERO_WINDOW_SECS: u32 = 40;
+
+/// How long the cohort restarted from epoch 0's boundary window gets to reach epoch 2: six epochs'
+/// worth for two closes.
+const EPOCH_ZERO_WINDOW_RECOVERY_SECS: u64 = 240;
+
 /// The test-utils hook that stops a node at the live close of the named epoch, after the closing
 /// block is executed and before the epoch record is written (`tn_types::test_hooks`).
 const EXIT_BEFORE_EPOCH_RECORD_ENV: &str = "TN_TEST_EXIT_BEFORE_EPOCH_RECORD";
@@ -842,6 +854,12 @@ struct BoundaryWindow {
     /// Whether the restart finds the record missing and rebuilds it, rather than finding it
     /// written and the epoch tables stale.
     rebuilds_record: bool,
+    /// The epoch whose close every validator stops in.
+    epoch: Epoch,
+    /// The epoch duration in seconds.
+    epoch_secs: u32,
+    /// How long the restarted cohort gets to reach `epoch` + 2.
+    recovery_secs: u64,
 }
 
 /// After the closing block is executed and before the epoch record is written.
@@ -850,6 +868,9 @@ const BEFORE_EPOCH_RECORD: BoundaryWindow = BoundaryWindow {
     hook_log: EXIT_HOOK_LOG,
     name: "boundary",
     rebuilds_record: true,
+    epoch: BOUNDARY_WINDOW_EPOCH,
+    epoch_secs: BOUNDARY_WINDOW_EPOCH_SECS,
+    recovery_secs: BOUNDARY_WINDOW_RECOVERY_SECS,
 };
 
 /// After the epoch record is written and before the epoch tables are cleared.
@@ -858,6 +879,20 @@ const AFTER_EPOCH_RECORD: BoundaryWindow = BoundaryWindow {
     hook_log: EXIT_AFTER_HOOK_LOG,
     name: "recorded",
     rebuilds_record: false,
+    epoch: BOUNDARY_WINDOW_EPOCH,
+    epoch_secs: BOUNDARY_WINDOW_EPOCH_SECS,
+    recovery_secs: BOUNDARY_WINDOW_RECOVERY_SECS,
+};
+
+/// After epoch 0's closing block is executed and before record 0 is written.
+const BEFORE_EPOCH_ZERO_RECORD: BoundaryWindow = BoundaryWindow {
+    env: EXIT_BEFORE_EPOCH_RECORD_ENV,
+    hook_log: EXIT_HOOK_LOG,
+    name: "boundary0",
+    rebuilds_record: true,
+    epoch: 0,
+    epoch_secs: EPOCH_ZERO_WINDOW_SECS,
+    recovery_secs: EPOCH_ZERO_WINDOW_RECOVERY_SECS,
 };
 
 /// Stop the whole cohort inside the epoch-boundary window, restart it on its own datadirs, and
@@ -906,6 +941,36 @@ fn test_restarts_cohort_exits_in_epoch_boundary_window() -> eyre::Result<()> {
     runtime.block_on(restarts_cohort_in_epoch_boundary_window(BEFORE_EPOCH_RECORD))
 }
 
+/// Stop the whole cohort inside epoch 0's boundary window, restart it on its own datadirs, and
+/// require the network to keep closing epochs (issue #1856).
+///
+/// Every node of a new chain passes this window once. A node stopped in it holds no epoch record
+/// at all, and its chain has entered epoch 1. Before the fix such a node refused every later
+/// start ("We have epoch 0 in our database if we are past epoch 0, on 1"): startup would seed its
+/// in-memory epoch-0 record only in epoch 0, and it checked that before the entry into epoch 1
+/// that rebuilds a missing record. Now it seeds that record from the genesis committee, and the
+/// entry rebuilds record 0 from the closing block as it rebuilds any other epoch's record.
+///
+/// Every validator runs with [`EXIT_BEFORE_EPOCH_RECORD_ENV`] set to 0 and stops at its close of
+/// epoch 0. The checks after the restart are those of
+/// [`test_restarts_cohort_exits_in_epoch_boundary_window`] with E = 0: each validator logs the
+/// rebuild of record 0, and the cohort reaches epoch 2 with one certified record per epoch across
+/// all four.
+///
+/// The epochs last [`EPOCH_ZERO_WINDOW_SECS`] s, so that all four validators serve RPC before
+/// epoch 0 closes.
+#[test]
+#[ignore = "should not run with a default cargo test, run restart tests as seperate step"]
+fn test_restarts_cohort_exits_in_epoch_zero_boundary_window() -> eyre::Result<()> {
+    let _permit = super::common::acquire_test_permit();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(restarts_cohort_in_epoch_boundary_window(BEFORE_EPOCH_ZERO_RECORD))
+}
+
 /// Stop the whole cohort after the epoch record is written and before the epoch tables are
 /// cleared, restart it on its own datadirs, and require the network to keep closing epochs.
 ///
@@ -942,11 +1007,12 @@ fn test_restarts_cohort_exits_after_epoch_record() -> eyre::Result<()> {
     runtime.block_on(restarts_cohort_in_epoch_boundary_window(AFTER_EPOCH_RECORD))
 }
 
-/// The body of [`test_restarts_cohort_exits_in_epoch_boundary_window`] and
+/// The body of [`test_restarts_cohort_exits_in_epoch_boundary_window`],
+/// [`test_restarts_cohort_exits_in_epoch_zero_boundary_window`] and
 /// [`test_restarts_cohort_exits_after_epoch_record`], which stop the cohort inside `window`.
 async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyre::Result<()> {
-    const E: Epoch = BOUNDARY_WINDOW_EPOCH;
     const REFERENCE: usize = 0;
+    let e = window.epoch;
     let test = window.name;
     let temp_dir = tempfile::TempDir::with_prefix(test)?;
     let temp_path = temp_dir.path();
@@ -955,12 +1021,12 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
         Some("restart_test".to_string()),
         None,
         RESTART_TEST_GC_DEPTH,
-        BOUNDARY_WINDOW_EPOCH_SECS,
+        window.epoch_secs,
     )?;
     let bin = e2e_tests::get_telcoin_network_binary();
     let free_port =
         || get_available_tcp_port("127.0.0.1").ok_or_else(|| eyre::eyre!("no free local port"));
-    let hook_epoch = E.to_string();
+    let hook_epoch = e.to_string();
 
     // run 0: every validator carries the hook, so each stops itself inside E's close
     let mut guard = ProcessGuard::empty();
@@ -1000,14 +1066,14 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
     let to_account = address_from_word("testing");
 
     // the nodes stop at E's close, so the wait runs from inside E to two epochs past its close
-    let in_e = wait_for_epoch_at_least(&providers[REFERENCE], E).await?;
+    let in_e = wait_for_epoch_at_least(&providers[REFERENCE], e).await?;
     eyre::ensure!(
-        in_e.epoch_id == E,
-        "validator-1 was already in epoch {} when the test looked, past the epoch {E} close the \
+        in_e.epoch_id == e,
+        "validator-1 was already in epoch {} when the test looked, past the epoch {e} close the \
          hook stops every node at",
         in_e.epoch_id
     );
-    let epoch_secs = u64::from(BOUNDARY_WINDOW_EPOCH_SECS);
+    let epoch_secs = u64::from(window.epoch_secs);
     let exit_window =
         Duration::from_secs(epoch_seconds_remaining(&rpc_urls[REFERENCE], &in_e)? + 2 * epoch_secs);
     let deadline = Instant::now() + exit_window;
@@ -1022,7 +1088,7 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
     }
     // every slot leaves the guard here: an exited child is reaped and its pid may be reused, and a
     // straggler is stopped by hand
-    let hook_fields = [format!("epoch={E}")];
+    let hook_fields = [format!("epoch={e}")];
     let mut hooked = Vec::with_capacity(exits.len());
     for (instance, exit) in exits.iter().enumerate() {
         let mut child = guard
@@ -1032,7 +1098,7 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
             error!(
                 target: "restart-test",
                 instance,
-                "validator-{} did not stop itself in the epoch {E} window within {exit_window:?}; \
+                "validator-{} did not stop itself in the epoch {e} window within {exit_window:?}; \
                  stopping it",
                 instance + 1
             );
@@ -1042,14 +1108,14 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
         let log = node_log_lines(test, instance, 0)?;
         eyre::ensure!(
             log.iter().any(|line| log_line_matches(line, window.hook_log, &hook_fields)),
-            "validator-{} exited ({status}) without the hook's `{}` line for epoch {E}: \
+            "validator-{} exited ({status}) without the hook's `{}` line for epoch {e}: \
              test_logs/{test}/node{instance}-run0.stderr.log carries its fatal error",
             instance + 1,
             window.hook_log
         );
         eyre::ensure!(
             status.success(),
-            "validator-{} stopped at the epoch {E} hook but exited with {status}, not the graceful \
+            "validator-{} stopped at the epoch {e} hook but exited with {status}, not the graceful \
              exit a SIGTERM gives",
             instance + 1
         );
@@ -1059,7 +1125,7 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
     // the proof wants all four, and one straggler is the most a deterministic hook should leave
     eyre::ensure!(
         hooked.len() >= 3,
-        "only validators at indices {hooked:?} stopped themselves inside the epoch {E} window \
+        "only validators at indices {hooked:?} stopped themselves inside the epoch {e} window \
          within {exit_window:?}"
     );
     info!(target: "restart-test", ?hooked, "validators stopped inside the epoch boundary window");
@@ -1084,8 +1150,8 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
     }
     futures::future::try_join_all(providers.iter().map(wait_for_rpc)).await?;
 
-    let window_fields = [format!("previous_epoch={E}"), format!("current_epoch={}", E + 1)];
-    let stale_fields = [format!("stale_epoch={E}"), format!("current_epoch={}", E + 1)];
+    let window_fields = [format!("previous_epoch={e}"), format!("current_epoch={}", e + 1)];
+    let stale_fields = [format!("stale_epoch={e}"), format!("current_epoch={}", e + 1)];
     if window.rebuilds_record {
         // the proof the window was hit: record E is missing on restart and rebuilt from the
         // closing block, which the engine had already executed into epoch E + 1
@@ -1130,24 +1196,25 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
     // header was refused); from the after-record window the restarted primaries start from epoch
     // E's certificates instead, which the DAG check below catches
     match tokio::time::timeout(
-        Duration::from_secs(BOUNDARY_WINDOW_RECOVERY_SECS),
-        wait_for_epoch_at_least(&providers[REFERENCE], E + 2),
+        Duration::from_secs(window.recovery_secs),
+        wait_for_epoch_at_least(&providers[REFERENCE], e + 2),
     )
     .await
     {
         Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
-            return Err(e.wrap_err(format!(
-                "the cohort restarted from the epoch {E} window did not reach epoch {}: {}",
-                E + 2,
+        Ok(Err(err)) => {
+            return Err(err.wrap_err(format!(
+                "the cohort restarted from the epoch {e} window did not reach epoch {}: {}",
+                e + 2,
                 restart_halt_evidence(test, 1)
             )))
         }
         Err(_) => {
             return Err(eyre::eyre!(
-                "the cohort restarted from the epoch {E} window did not reach epoch {} within \
-                 {BOUNDARY_WINDOW_RECOVERY_SECS} s: {}",
-                E + 2,
+                "the cohort restarted from the epoch {e} window did not reach epoch {} within \
+                 {} s: {}",
+                e + 2,
+                window.recovery_secs,
                 restart_halt_evidence(test, 1)
             ))
         }
@@ -1167,7 +1234,7 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
             let after = &log[rederive..];
             eyre::ensure!(
                 after.iter().any(|line| log_line_matches(line, RECORD_CLEAR_LOG, &window_fields)),
-                "validator-{} rebuilt the epoch {E} record without `{RECORD_CLEAR_LOG}`",
+                "validator-{} rebuilt the epoch {e} record without `{RECORD_CLEAR_LOG}`",
                 instance + 1
             );
             after
@@ -1186,9 +1253,9 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
             .ok_or_else(|| eyre::eyre!("validator-{} logged no DAG restore", instance + 1))?;
         eyre::ensure!(
             dag.contains(&format!("{DAG_RESTORED_LOG} 0 certs")),
-            "validator-{}'s epoch {} primary restored epoch {E}'s certificates into its DAG: {dag}",
+            "validator-{}'s epoch {} primary restored epoch {e}'s certificates into its DAG: {dag}",
             instance + 1,
-            E + 1
+            e + 1
         );
     }
     for instance in 0..rpc_urls.len() {
@@ -1204,7 +1271,25 @@ async fn restarts_cohort_in_epoch_boundary_window(window: BoundaryWindow) -> eyr
     for url in &rpc_urls {
         wait_for_node_mode(url, NodeMode::CvvActive)?;
     }
-    assert_epoch_records_verify(&endpoints, 0..=E + 1, BOUNDARY_WINDOW_RECORD_SECS).await?;
+    assert_epoch_records_verify(&endpoints, 0..=e + 1, BOUNDARY_WINDOW_RECORD_SECS).await?;
+    // a rebuilt record is the one the network certified: every node serves one record per epoch.
+    // The check above already waited for each of these records on each node, so every fetch here
+    // returns at once.
+    for epoch in 0..=e + 1 {
+        let mut digests = BTreeSet::new();
+        for url in &rpc_urls {
+            digests.insert(
+                fetch_verified_epoch_record(url, epoch, BOUNDARY_WINDOW_RECORD_SECS)
+                    .await?
+                    .digest(),
+            );
+        }
+        eyre::ensure!(
+            digests.len() == 1,
+            "the four validators serve {} different records of epoch {epoch}: {digests:?}",
+            digests.len()
+        );
+    }
     test_blocks_same(&rpc_urls)?;
     let mut walks = Vec::with_capacity(rpc_urls.len());
     for (provider, url) in providers.iter().zip(&rpc_urls) {
@@ -1806,7 +1891,7 @@ fn spawn_load(
         let sink = address_from_word("load-sink");
         std::iter::successors(Some(0u128), |&nonce| {
             (!stop.load(Ordering::Relaxed)).then(|| {
-                send_tel(&node, &key, sink, 1, 250, 21000, nonce).map_or_else(
+                send_tel(&node, &key, sink, 1, TEST_GAS_PRICE, 21000, nonce).map_or_else(
                     |_| {
                         std::thread::sleep(Duration::from_millis(100));
                         pending_nonce(&node, source).unwrap_or(nonce)

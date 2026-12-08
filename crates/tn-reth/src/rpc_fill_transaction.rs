@@ -96,8 +96,8 @@ impl<Api> FillTransactionWithEpochBaseFee<Api> {
 ///
 /// Mirrors the fee block of reth's `fill_transaction` with TN's sources: a missing tip
 /// becomes zero instead of the oracle's suggestion, and a missing fee cap becomes
-/// twice the floored epoch base fee plus the tip. The floor is the protocol constant,
-/// equal to the pool's default admission minimum, as `crate::rpc_gas_price` documents.
+/// twice the floored epoch base fee plus the tip. The floor is [`MIN_PROTOCOL_BASE_FEE`],
+/// which [`crate::init_reth_defaults`] seeds as the pool's default admission minimum.
 /// Explicit client fields survive, and a legacy `gasPrice` request receives no
 /// EIP-1559 fee defaults. Reth may still fill its blob-fee default.
 ///
@@ -178,12 +178,16 @@ where
 mod tests {
     use super::*;
 
+    /// An epoch base fee above [`MIN_PROTOCOL_BASE_FEE`] in either build, so the fill uses it
+    /// unclamped.
+    const EPOCH_FEE: u64 = MIN_PROTOCOL_BASE_FEE + 12_345;
+
     /// A bare EIP-1559 request fills tip zero and twice the epoch base fee as its cap.
     #[test]
     fn test_fill_defaults_zero_tip_and_epoch_fee_cap() {
-        let subject = fill_fee_defaults(TransactionRequest::default(), 12_345);
+        let subject = fill_fee_defaults(TransactionRequest::default(), EPOCH_FEE);
         assert_eq!(subject.max_priority_fee_per_gas, Some(0));
-        assert_eq!(subject.max_fee_per_gas, Some(24_690));
+        assert_eq!(subject.max_fee_per_gas, Some(2 * u128::from(EPOCH_FEE)));
     }
 
     /// An explicit client tip survives, and the missing cap adds it to twice the
@@ -192,9 +196,9 @@ mod tests {
     fn test_fill_preserves_an_explicit_client_tip() {
         let request =
             TransactionRequest { max_priority_fee_per_gas: Some(5), ..Default::default() };
-        let subject = fill_fee_defaults(request, 12_345);
+        let subject = fill_fee_defaults(request, EPOCH_FEE);
         assert_eq!(subject.max_priority_fee_per_gas, Some(5));
-        assert_eq!(subject.max_fee_per_gas, Some(24_695));
+        assert_eq!(subject.max_fee_per_gas, Some(2 * u128::from(EPOCH_FEE) + 5));
     }
 
     /// Explicit client fee fields pass through untouched.

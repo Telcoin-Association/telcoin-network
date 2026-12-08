@@ -54,7 +54,8 @@ fn worker_server(
     Ok((server, pool))
 }
 
-/// A signed transfer at 7 wei/gas from the factory's funded account: raw bytes and hash.
+/// A signed transfer at [`MIN_PROTOCOL_BASE_FEE`] per gas from the factory's funded account:
+/// raw bytes and hash. The local pool would admit it, so only forwarding keeps it out.
 fn transfer(
     chain: &Arc<RethChainSpec>,
     factory: &mut TransactionFactory,
@@ -63,7 +64,7 @@ fn transfer(
     let tx = factory.create_eip1559(
         chain.clone(),
         Some(gas_limit),
-        7,
+        MIN_PROTOCOL_BASE_FEE.into(),
         Some(Address::ZERO),
         U256::from(100),
         Bytes::new(),
@@ -345,14 +346,14 @@ async fn test_fee_cap_applies_before_forward_without_sanitize() -> eyre::Result<
     let task_manager = TaskManager::default();
     let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
     let mut factory = TransactionFactory::new();
-    // cap 200,000 wei: 21,000 gas at 7 wei/gas is under it, 1,000,000 gas is over
+    // cap `TX_FEE_CAP`: 21,000 gas at the minimum fee is under it, 1,000,000 gas is over
     let (under_raw, under_hash) = transfer(&chain, &mut factory, 21_000);
     let (over_raw, _) = transfer(&chain, &mut factory, 1_000_000);
     let upstream = FakeUpstream::start(Reply::Hash(under_hash)).await?;
     let reth_env = forwarding_env(
         chain,
         &upstream.url,
-        200_000,
+        TX_FEE_CAP,
         false,
         Default::default(),
         &task_manager,
@@ -364,8 +365,11 @@ async fn test_fee_cap_applies_before_forward_without_sanitize() -> eyre::Result<
         .call::<_, B256>("eth_sendRawTransaction", rpc_params![over_raw.clone()])
         .await
         .expect_err("over the cap");
+    let over_cap_fee = 1_000_000 * u128::from(MIN_PROTOCOL_BASE_FEE);
     assert!(
-        err.to_string().contains("tx fee (7000000 wei) exceeds the configured cap (200000 wei)"),
+        err.to_string().contains(&format!(
+            "tx fee ({over_cap_fee} wei) exceeds the configured cap ({TX_FEE_CAP} wei)"
+        )),
         "unexpected error: {err}"
     );
     let err = methods
@@ -442,7 +446,7 @@ fn high_s_transfer(
     let signed = factory.create_eip1559(
         chain.clone(),
         Some(gas_limit),
-        7,
+        MIN_PROTOCOL_BASE_FEE.into(),
         Some(Address::ZERO),
         U256::from(100),
         Bytes::new(),
@@ -457,12 +461,15 @@ fn high_s_transfer(
 
 /// A signed EIP-7702 transaction from the factory's account.
 fn eip7702(chain: &Arc<RethChainSpec>, factory: &mut TransactionFactory) -> Bytes {
-    Bytes::from(factory.create_eip7702(chain.chain.id(), None, 7).encoded_2718())
+    Bytes::from(
+        factory.create_eip7702(chain.chain.id(), None, MIN_PROTOCOL_BASE_FEE.into()).encoded_2718(),
+    )
 }
 
 /// A signed EIP-4844 transaction in its network form, sidecar attached.
 fn eip4844(chain: &Arc<RethChainSpec>, factory: &mut TransactionFactory) -> Bytes {
-    let mut pooled = factory.create_eip4844_pooled(chain.clone(), None, 7);
+    let mut pooled =
+        factory.create_eip4844_pooled(chain.clone(), None, MIN_PROTOCOL_BASE_FEE.into());
     let EthBlobTransactionSidecar::Present(sidecar) = pooled.take_blob() else {
         panic!("the factory attaches a sidecar");
     };
@@ -476,7 +483,7 @@ fn wrong_chain_transfer(factory: &mut TransactionFactory) -> Bytes {
         Some(1),
         None,
         None,
-        Some(7),
+        Some(MIN_PROTOCOL_BASE_FEE.into()),
         Some(21_000),
         Some(Address::ZERO),
         Some(U256::from(100)),
@@ -491,7 +498,7 @@ fn legacy_without_chain_id() -> Bytes {
     let tx = TxLegacy {
         chain_id: None,
         nonce: 0,
-        gas_price: 7,
+        gas_price: MIN_PROTOCOL_BASE_FEE.into(),
         gas_limit: 21_000,
         to: TxKind::Call(Address::ZERO),
         value: U256::from(100),
@@ -627,12 +634,13 @@ async fn test_fee_cap_applies_before_forward_with_sanitize() -> eyre::Result<()>
     let task_manager = TaskManager::default();
     let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
     let mut factory = TransactionFactory::new();
-    // cap 200,000 wei: 21,000 gas at 7 wei/gas is under it, 1,000,000 gas is over
+    // cap `TX_FEE_CAP`: 21,000 gas at the minimum fee is under it, 1,000,000 gas is over
     let (under_raw, under_hash) = transfer(&chain, &mut factory, 21_000);
     let (over_raw, _) = transfer(&chain, &mut factory, 1_000_000);
     let high_s_over = high_s_transfer(&chain, &mut factory, 1_000_000);
     let upstream = FakeUpstream::start(Reply::Hash(under_hash)).await?;
-    let methods = sanitizing_methods(chain, &upstream, 200_000, &task_manager, &tmp_dir)?;
+    let methods = sanitizing_methods(chain, &upstream, TX_FEE_CAP, &task_manager, &tmp_dir)?;
+    let over_cap_fee = 1_000_000 * u128::from(MIN_PROTOCOL_BASE_FEE);
 
     for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
         let err = methods
@@ -640,8 +648,9 @@ async fn test_fee_cap_applies_before_forward_with_sanitize() -> eyre::Result<()>
             .await
             .expect_err("over the cap");
         assert!(
-            err.to_string()
-                .contains("tx fee (7000000 wei) exceeds the configured cap (200000 wei)"),
+            err.to_string().contains(&format!(
+                "tx fee ({over_cap_fee} wei) exceeds the configured cap ({TX_FEE_CAP} wei)"
+            )),
             "{method}: unexpected error: {err}"
         );
     }

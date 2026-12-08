@@ -22,13 +22,26 @@ Permissionless observers need public entry points. Provide those through sentrie
 
 The node has no default consensus ports: it takes them from the primary and worker addresses recorded in `node-info.yaml` at key generation. By convention, validators use UDP 49590 for the primary network and UDP 49594 for the worker network. RPC and metrics ports are TCP and should remain private unless a dedicated gateway protects them.
 
+A gateway in front of the node (see [Advertising an RPC endpoint](#advertising-an-rpc-endpoint)) needs two node ports: the RPC port, and the health listener, whose `/health/workers` route tells it whether the worker takes submissions. Bind the health listener to an address the gateway can reach, `--healthcheck <private-ip>:<port>`, and admit only the gateway hosts to it. A bare port (`--healthcheck <port>`) binds 127.0.0.1 (see [Bind forms](observability-listeners.md#bind-forms)): a gateway on another host then never sees the worker as ready and answers every submission with `503`, while its `/ready/any` probe, which passes on reads alone with `--redirect-queries`, keeps it in rotation.
+
+The gateway itself needs these outbound paths:
+
+- TCP to the node's RPC port and `--healthcheck` port;
+- TCP 443 to the `--redirect-queries` host, for an `https://` URL that names no port;
+- DNS on port 53, over UDP and TCP, unless every upstream URL is an IP literal.
+
+The gateway's [Firewalling](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/README.md#firewalling) rules and its [deployment notes](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/deploy/README.md#placeholders-to-replace) cover the same ports from the gateway's side.
+
 Apply these controls outside the node process:
 
 - allow core validator P2P ingress only from the current validator and sentry address set;
 - allow management and metrics ingress only from operator networks;
 - give public observers and gateways their own security group or firewall policy;
 - restrict core validator egress to approved peers, DNS, time sources, telemetry, and release infrastructure where the platform supports it;
+- keep a gateway's probe port (`--probe-addr`), which has no connection cap, on loopback or a private address, or allow TCP to it only from whatever runs the probes: the orchestrator, or on bare metal the monitoring host;
 - log rejected traffic and alert on sustained scans, unexpected destinations, and connection exhaustion.
+
+Host firewall rules can miss a container's published ports. Docker DNATs each published port (`docker run -p`, or `ports:` in compose) to the container, so those packets take the host's forward path, and input-path rules, such as ufw rules or an nft `input` chain like the [counter example](host-network-observability.md#textfile-collector), never see them. For a node or gateway in a container with published ports, put the rules in Docker's `DOCKER-USER` chain (iptables backend, the default), which Docker evaluates before its own forwarding rules. That chain sees packets after DNAT, so match the container's port, or the published port with `-m conntrack --ctorigdstport`. A container on the host network (`--network host`) is not DNATed, and input rules apply to it.
 
 Treat DHT records, peer exchange messages, and advertised RPC endpoints as untrusted network data. Never use them to add firewall rules or cloud security group entries.
 
@@ -38,7 +51,7 @@ Distribute validator and sentry addresses through an authenticated operator chan
 
 Validators should advertise a JSON-RPC endpoint. Observers do not gossip the transactions they accept. They forward each one over JSON-RPC to the endpoint advertised by the committee validator whose slot owns the sender's account, and fall back to another validator's endpoint when that one has none or cannot be reached (see [Observer](../architecture/network.md#observer)). A validator without an endpoint receives no forwarded transactions, and if no committee validator advertises one, observers cannot forward at all.
 
-Serve the endpoint from a gateway, as [Network topology](#network-topology) recommends: bind the node's RPC server to a private interface that only the gateway can reach, terminate TLS on the gateway, and keep the validator host off the public internet. A TLS reverse proxy on the validator host itself, in front of an RPC server on loopback (`--http.addr 127.0.0.1`, the default), also works, but it exposes the validator host to the internet. Either way, advertise the gateway's or proxy's `https://` URL, never the node's own RPC ports:
+Serve the endpoint from a gateway, as [Network topology](#network-topology) recommends: bind the node's RPC server to a private interface that only the gateway can reach, and keep the validator host off the public internet. The repository's [worker gateway](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/README.md) serves plain HTTP only, so TLS ends at a front ahead of it, such as Caddy; [Behind a reverse proxy](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/README.md#behind-a-reverse-proxy) has a Caddyfile. Start every gateway in front of a validator with `--redirect-queries` set to a public RPC for the same chain, so the worker receives only submissions and the few reads only its pool can answer (see [Validators: always redirect queries](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/README.md#validators-always-redirect-queries)). A TLS reverse proxy on the validator host itself, in front of an RPC server on loopback (`--http.addr 127.0.0.1`, the default), also works, but it exposes the validator host to the internet. Either way, advertise the `https://` URL of the TLS front or proxy, never the gateway's own port or the node's RPC ports:
 
 ```bash
 telcoin-network keytool set-rpc \
@@ -85,7 +98,7 @@ There is no automatic update: operators decide when to install a release.
 
 A release provides:
 
-- a git tag signed with a maintainer key from `.github/maintainer-gpg-keys/`;
+- a git tag signed with a maintainer key from the allowlist in [`tn-release-signing`](https://github.com/Telcoin-Association/tn-release-signing), at the commit `main` records for the `release` submodule;
 - a `SHA256SUMS` file covering the tarball and the `IMAGE_DIGEST` file, with detached maintainer signatures in `SHA256SUMS.asc`;
 - the image digest in `IMAGE_DIGEST`, so the image can be pulled by digest instead of by tag;
 - the changelog section for that tag, also shown on the release notes page.

@@ -22,6 +22,9 @@
 //!   to committee validators over JSON-RPC (see `forward.rs`) — never via devp2p gossip.
 //! - The per-sender slot default is 256 (`TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER` in `src/cli.rs`,
 //!   seeded process-wide by `init_reth_defaults`) instead of reth's 16.
+//! - The minimal protocol fee default is `MIN_PROTOCOL_BASE_FEE` (seeded by `init_reth_defaults` as
+//!   well) instead of reth's 7 wei, so the pool refuses a fee cap below the protocol's minimum base
+//!   fee.
 //! - Blob (EIP-4844) transactions are unsupported in batches: the batch builder strips them via
 //!   [`TxPool::remove_eip4844_txs`] (removes descendants and deletes sidecars from the blob store),
 //!   and every canonical pool update — `process_canon_state_update` here and the batch builder's
@@ -1330,7 +1333,7 @@ mod tests {
         let tx = factory.create_eip1559(
             chain.clone(),
             Some(21_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1369,7 +1372,7 @@ mod tests {
         let tx = factory.create_eip1559(
             chain,
             Some(21_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1413,7 +1416,7 @@ mod tests {
         let tx = factory.create_eip1559(
             chain.clone(),
             Some(21_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1490,7 +1493,7 @@ mod tests {
         let tx = tx_factory.create_eip1559(
             chain,
             None,
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1512,13 +1515,14 @@ mod tests {
         let tasks = TaskManager::default();
         let mut factory = TransactionFactory::new();
         let (chain, env, source) = funded_pool_for_test(&factory, &tmp_dir, &tasks);
-        source.set_epoch_base_fee(100);
+        // every fee sits above the floor, below which the pool refuses a fee cap outright
+        source.set_epoch_base_fee(MIN_PROTOCOL_BASE_FEE + 100);
         let destination = env.init_txn_pool(BaseFeeContainer::default())?;
-        destination.set_epoch_base_fee(150);
+        destination.set_epoch_base_fee(MIN_PROTOCOL_BASE_FEE + 150);
         let pending = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain.clone(),
             None,
-            200,
+            u128::from(MIN_PROTOCOL_BASE_FEE + 200),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1533,7 +1537,7 @@ mod tests {
         let parked = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain.clone(),
             None,
-            50,
+            u128::from(MIN_PROTOCOL_BASE_FEE + 50),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1544,7 +1548,7 @@ mod tests {
         let queued = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain,
             None,
-            200,
+            u128::from(MIN_PROTOCOL_BASE_FEE + 200),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1573,7 +1577,7 @@ mod tests {
         assert_eq!(destination.pool_size().pending, 1);
         assert_eq!(destination.pool_size().basefee, 1);
         assert_eq!(destination.pool_size().queued, 1);
-        assert_eq!(destination.block_info().pending_basefee, 150);
+        assert_eq!(destination.block_info().pending_basefee, MIN_PROTOCOL_BASE_FEE + 150);
         Ok(())
     }
 
@@ -1588,7 +1592,7 @@ mod tests {
         let retired = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain.clone(),
             None,
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1599,7 +1603,7 @@ mod tests {
         let active = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain,
             None,
-            14,
+            u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
             Some(Address::ZERO),
             U256::from(200),
             Bytes::new(),
@@ -1635,7 +1639,7 @@ mod tests {
         let recovered = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain,
             None,
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1701,7 +1705,7 @@ mod tests {
             factory.create_eip1559(
                 chain.clone(),
                 Some(21_000),
-                7,
+                u128::from(MIN_PROTOCOL_BASE_FEE),
                 Some(Address::ZERO),
                 U256::from(100),
                 Bytes::new(),
@@ -1760,7 +1764,7 @@ mod tests {
                     .create_eip1559(
                         chain.clone(),
                         None,
-                        7,
+                        u128::from(MIN_PROTOCOL_BASE_FEE),
                         Some(Address::ZERO),
                         U256::from(100),
                         Bytes::new(),
@@ -1803,7 +1807,7 @@ mod tests {
         let tx = tx_factory.create_eip1559(
             chain.clone(),
             Some(21_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -1893,7 +1897,7 @@ mod tests {
                     .create_eip1559(
                         chain.clone(),
                         Some(21_000),
-                        7,
+                        u128::from(MIN_PROTOCOL_BASE_FEE),
                         Some(Address::ZERO),
                         U256::from(100),
                         Bytes::new(),
@@ -1996,7 +2000,7 @@ mod tests {
         let tx = tx_factory.create_eip1559(
             chain.clone(),
             Some(21_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -2040,7 +2044,8 @@ mod tests {
         let tmp_dir = TempDir::new().unwrap();
         let task_manager = TaskManager::default();
         let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
-        // 1,000 wei cap: a 21,000-gas transfer at 7 wei/gas costs at most 147,000 wei.
+        // 1,000 wei cap: a 21,000-gas transfer at `MIN_PROTOCOL_BASE_FEE` costs at most 21,000
+        // times the floor, 147,000 wei at the adiri build's 7 wei and far more in the default.
         let rpc_args =
             reth_node_core::args::RpcServerArgs { rpc_tx_fee_cap: 1_000, ..Default::default() };
         let reth_env = RethEnv::new_for_temp_chain_with_rpc_args(
@@ -2057,7 +2062,7 @@ mod tests {
         let tx = tx_factory.create_eip1559(
             chain,
             Some(21_000),
-            7,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),

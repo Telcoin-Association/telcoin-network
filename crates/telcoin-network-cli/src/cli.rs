@@ -96,10 +96,11 @@ pub struct Cli<Ext: clap::Args + fmt::Debug = NoArgs> {
 impl<Ext: clap::Args + fmt::Debug> Cli<Ext> {
     /// Parsers only the default CLI arguments
     ///
-    /// Seeds reth's process-global defaults first: the clap default for
-    /// `--txpool.max-account-slots` is resolved while the command is built, so seeding after the
-    /// parse would be too late. Prefer this over [`clap::Parser::parse`] for that reason, and note
-    /// that it is generic over `Ext` so an extended binary gets the same defaults as `tn` itself.
+    /// Seeds reth's process-global defaults first: the clap defaults for
+    /// `--txpool.max-account-slots` and `--txpool.minimal-protocol-fee` are resolved while the
+    /// command is built, so seeding after the parse would be too late. Prefer this over
+    /// [`clap::Parser::parse`] for that reason, and note that it is generic over `Ext` so an
+    /// extended binary gets the same defaults as `tn` itself.
     pub fn parse_args() -> Self {
         init_reth_defaults();
         Self::parse()
@@ -273,7 +274,6 @@ pub fn exit_status(error: &eyre::Report) -> i32 {
 mod tests {
     use super::*;
     use clap::CommandFactory;
-    use tn_config::Config;
     use tn_reth::ColorMode;
     use tn_types::{TaskError, TaskJoinError};
 
@@ -362,8 +362,13 @@ mod tests {
         assert!(log_dir.as_ref().ends_with(end), "{log_dir:?}");
     }
 
+    /// Not built with `adiri`: an adiri build refuses to start a node on any chain but adiri, and
+    /// this test starts one on the default test chain.
+    #[cfg(not(feature = "adiri"))]
     #[test]
     fn parse_env_filter_directives() {
+        use tn_config::Config;
+
         // held to the end: `set_var` below and `run` reading `RUST_LOG` both touch the
         // process environment
         let _env = crate::passphrase::env_lock();
