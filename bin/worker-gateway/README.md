@@ -297,9 +297,11 @@ Between requests, a kept-alive connection has `--header-read-timeout` (10 s by d
 What a front that pools its connections to the gateway has to set for these closes is in [Behind a reverse proxy](#behind-a-reverse-proxy).
 
 The gateway is itself a pooling client of the worker and of the `--redirect-queries` URL.
-It sets only connect and read timeouts on those clients, so their pools keep reqwest's defaults: an idle connection is kept for up to 90 s, with TCP keepalive probes after 15 s idle and every 15 s after that.
-A firewall, NAT or conntrack table on the gateway-to-worker path that forgets an idle connection sooner, despite the probes, leaves the gateway sending its next request on a connection the worker no longer knows, and that request can wait out `--upstream-request-timeout` (35 s by default) before it fails; passive health does not count that failure (see [Passive health on the RPC path](#passive-health-on-the-rpc-path)).
-Keep idle timeouts on that path above 90 s.
+It sets only connect and read timeouts on those clients, so they keep reqwest's defaults: an idle connection stays in the pool for up to 90 s, TCP keepalive probes start after 15 s idle and repeat every 15 s, and on Linux `TCP_USER_TIMEOUT` is 30 s.
+A firewall, NAT or conntrack table on the gateway-to-worker path that counts the probes as traffic and keeps an idle connection for more than 15 s therefore never forgets a pooled one.
+On a path that drops the probes, the socket fails about 30 s into the idle period on Linux, where the user timeout takes over from the probe count (after three unanswered probes, about 60 s in, on other systems), and the pool then discards the connection.
+Before that, or on a path that forgets a connection in under 15 s or ignores the probes, the gateway can send its next request on a connection the path no longer carries, and that request can wait until `TCP_USER_TIMEOUT` (Linux) or `--upstream-request-timeout` (35 s by default) ends it; passive health does not count that failure (see [Passive health on the RPC path](#passive-health-on-the-rpc-path)).
+Idle timeouts above 90 s on that path rule this out whatever a middlebox does with the probes, since the pool reuses no connection idle that long.
 
 Every request forwarded to a worker carries the `X-TN-Gateway` hop marker (calls
 sent to the `--redirect-queries` URL carry `X-TN-Gateway-Redirect` instead, see

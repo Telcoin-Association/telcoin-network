@@ -38,6 +38,7 @@ Apply these controls outside the node process:
 - allow management and metrics ingress only from operator networks;
 - give public observers and gateways their own security group or firewall policy;
 - restrict core validator egress to approved peers, DNS, time sources, telemetry, and release infrastructure where the platform supports it;
+- keep a gateway's probe port (`--probe-addr`), which has no connection cap, on loopback or a private address, or allow TCP to it only from whatever runs the probes: the orchestrator, or on bare metal the monitoring host;
 - log rejected traffic and alert on sustained scans, unexpected destinations, and connection exhaustion.
 
 Host firewall rules can miss a container's published ports. Docker DNATs each published port (`docker run -p`, or `ports:` in compose) to the container, so those packets take the host's forward path, and input-path rules, such as ufw rules or an nft `input` chain like the [counter example](host-network-observability.md#textfile-collector), never see them. For a node or gateway in a container with published ports, put the rules in Docker's `DOCKER-USER` chain (iptables backend, the default), which Docker evaluates before its own forwarding rules. That chain sees packets after DNAT, so match the container's port, or the published port with `-m conntrack --ctorigdstport`. A container on the host network (`--network host`) is not DNATed, and input rules apply to it.
