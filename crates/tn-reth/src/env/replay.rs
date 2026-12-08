@@ -1353,6 +1353,93 @@ mod tests {
         Ok(())
     }
 
+    /// A close made while the registry still carries the pre-fork `adiri` code replays as the
+    /// legacy pair, `applyIncentives` then `concludeEpoch`, both to the registry: no
+    /// `applySlashes` and no base-fee write.
+    ///
+    /// The close concludes epoch 3 over the committed `adiri` genesis, as
+    /// `test_pre_fork_epoch_close_uses_legacy_registry_read` builds it, and again over that
+    /// genesis without the `WorkerConfigs` account. The replay reads the fee words from the
+    /// closing block's post-state before it executes and keeps a chain-global failure of that
+    /// read for the base-fee write, the only step that consumes the words. Only a pre-fork close
+    /// can meet that failure, since every post-fork close reads `WorkerConfigs` itself, and a
+    /// pre-fork close never makes the write, so its replay must succeed with the read failing. On
+    /// the committed genesis the pre-fork `WorkerConfigs` code answers the read, so only the
+    /// second chain reaches the kept error.
+    #[cfg(feature = "adiri")]
+    #[tokio::test]
+    async fn test_replay_epoch_close_adiri_pre_fork_close_is_the_legacy_pair() -> eyre::Result<()> {
+        let mut without_worker_configs = tn_types::test_genesis();
+        assert!(without_worker_configs.alloc.remove(&WORKER_CONFIGS_ADDRESS).is_some());
+        let chains = [
+            ("committed genesis", tn_types::test_genesis(), false),
+            ("no WorkerConfigs", without_worker_configs, true),
+        ];
+
+        for (case, genesis, fee_read_fails) in chains {
+            let chain = TestChain::new(genesis, None)?;
+            let closing = chain.execute(chain.spec.sealed_genesis_header(), 3, 1, true)?;
+            let closing_hash = closing.recovered_block.hash();
+
+            let fee_read = chain.env.get_worker_fee_configs_at_block(closing_hash);
+            assert_eq!(
+                matches!(fee_read, Err(StateReadError::ChainGlobal(_))),
+                fee_read_fails,
+                "{case}: fee read at the closing block: {fee_read:?}"
+            );
+
+            let traces = match chain.env.replay_epoch_close(closing_hash) {
+                Ok(traces) => traces,
+                Err(err) => panic!("{case}: the pre-fork close must replay: {err:?}"),
+            };
+            assert_eq!(
+                labels(&traces),
+                ["apply_incentives", "conclude_epoch"],
+                "{case}: the legacy pair: {traces:#?}"
+            );
+            assert!(
+                traces.iter().all(|trace| trace.target == CONSENSUS_REGISTRY_ADDRESS),
+                "{case}: both calls go to the registry: {traces:#?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// On the `adiri` registry fork block the replay runs `migrateValidatorSets` first, as the
+    /// block did, then the four post-fork close calls on the swapped-in code. The base-fee write
+    /// is among them because the committed genesis's worker 0 uses EIP-1559 fees. The two code
+    /// swaps write state directly, so they leave no trace.
+    #[cfg(feature = "adiri")]
+    #[tokio::test]
+    async fn test_replay_epoch_close_adiri_fork_block_migrates_first() -> eyre::Result<()> {
+        let chain = TestChain::new(tn_types::test_genesis(), None)?;
+        let concluding = tn_types::forks::CONSENSUS_REGISTRY_FORK_EPOCH - 1;
+        let closing = chain.execute(chain.spec.sealed_genesis_header(), concluding, 1, true)?;
+
+        let traces = chain.env.replay_epoch_close(closing.recovered_block.hash())?;
+        assert_eq!(labels(&traces).first(), Some(&"registry_migration"), "{traces:#?}");
+        assert_eq!(
+            labels(&traces),
+            [
+                "registry_migration",
+                "apply_incentives",
+                "apply_slashes",
+                "conclude_epoch",
+                "record_base_fees"
+            ],
+            "canonical order on the fork block: {traces:#?}"
+        );
+        assert_eq!(traces[0].target, CONSENSUS_REGISTRY_ADDRESS);
+        assert_eq!(
+            traces[0].calldata.as_ref(),
+            ConsensusRegistry::migrateValidatorSetsCall::SELECTOR.as_slice(),
+            "the migration calls migrateValidatorSets"
+        );
+
+        Ok(())
+    }
+
     fn withdrawal(address_byte: u8, amount: u64) -> Withdrawal {
         Withdrawal {
             index: 0,
