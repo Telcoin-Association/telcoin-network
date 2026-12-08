@@ -196,8 +196,9 @@ impl<Api, Mode> EthSubmitWithCap<Api, Mode> {
 
 /// The refusal a worker removed from this epoch's slots answers every submission with.
 ///
-/// The observer forwarder reads it as node-local and tries the next validator
-/// (`forward::NODE_LOCAL_MESSAGES`).
+/// The observer forwarder lists it in `forward::INACTIVE_WORKER_MESSAGES`: it tries the next
+/// validator, and counts the answer as one that could not judge the transaction (#1928), so a
+/// lone rejection from another validator does not decide while this one is inactive.
 pub(crate) fn inactive_worker_error() -> jsonrpsee::types::ErrorObjectOwned {
     jsonrpsee::types::ErrorObjectOwned::owned(
         -32000,

@@ -291,8 +291,10 @@ pub struct RpcServerArgs {
     /// pool.
     ///
     /// Ordered failover list: the next target is tried on a transport failure (unreachable,
-    /// timeout, a non-2xx status other than 413, an oversized or malformed reply) or a -32003
-    /// "txpool is full" reply, never on another JSON-RPC error reply. Accepts a URL, ip:port, a
+    /// timeout, a non-2xx status other than 413, an oversized or malformed reply) or any -32003
+    /// reply, never on another JSON-RPC error reply. -32003 is reth's "txpool is full", and also
+    /// its code for some invalid transactions (insufficient funds, for example), which every
+    /// target then repeats once. Accepts a URL, ip:port, a
     /// bare IPv6 address, [IPv6]:port, or host[:port]; no scheme means http://, and no port
     /// means 8545 (a URL keeps its scheme's default port). Reads and every other method are
     /// served locally. Targets are never shown to clients.
