@@ -6,22 +6,27 @@
 //! root, and returns each system call it made. The node never calls it.
 
 use crate::{
-    error::{StateReadError, TnRethError, TnRethResult},
+    error::{EpochCloseStateDiff, StateReadError, TnRethError, TnRethResult},
     evm::{receipts_root_and_logs_bloom, EpochCloseReplay},
     system_calls::SystemCallTrace,
     RethEnv,
 };
+use reth_db::models::{AccountBeforeTx, BlockNumberAddress};
 use reth_evm::{
     block::{BlockExecutionResult, BlockExecutor as _},
     ConfigureEvm as _,
 };
-use reth_primitives_traits::proofs::calculate_withdrawals_root;
-use reth_provider::{HashedPostStateProvider as _, ProviderError, StateRootProvider as _};
-use reth_revm::db::states::bundle_state::BundleRetention;
+use reth_primitives_traits::{proofs::calculate_withdrawals_root, Account};
+use reth_provider::{
+    AccountReader as _, BlockNumReader as _, ChangeSetReader as _, ChangesetEntry,
+    DatabaseProviderFactory as _, ProviderError, ProviderResult, StateProvider as _,
+    StorageChangeSetReader as _,
+};
+use reth_revm::db::{states::bundle_state::BundleRetention, BundleState};
 use std::{collections::BTreeMap, sync::Arc};
 use tn_types::{
-    gas_accumulator::GasAccumulator, Address, BlockHashOrNumber, ExecHeader, Receipt, Withdrawals,
-    B256,
+    gas_accumulator::GasAccumulator, Address, BlockHashOrNumber, BlockNumber, ExecHeader, Receipt,
+    Withdrawals, B256, U256,
 };
 use tracing::info_span;
 
@@ -90,8 +95,8 @@ impl RethEnv {
     ///   closing block reverted or has no row for a worker the close updates.
     /// - [`TnRethError::EpochCloseHeaderMismatch`]: the replay's gas total, receipts root or logs
     ///   bloom differs from the header's `gas_used`, `receipts_root` or `logs_bloom`.
-    /// - [`TnRethError::EpochCloseStateRootMismatch`]: the replayed post-state root differs from
-    ///   the header's `state_root`.
+    /// - [`TnRethError::EpochCloseStateMismatch`]: an account or storage slot holds after the
+    ///   replay a value other than this node stored after the block; the error names the first.
     ///
     /// One exception: a database fault met while the block executes also surfaces as
     /// [`TnRethError::BlockExecution`], because the executor does not keep it apart from a failed
@@ -186,27 +191,167 @@ impl RethEnv {
         let executed =
             evm_config.create_executor(evm, ctx).execute_block(block.transactions_recovered())?;
 
-        // these checks are cheap next to the state root, so a block that fails one is refused
-        // before that cost
+        // these come with the execution result, so a block that fails one is refused before the
+        // stored state is read
         if let Some(reason) = header_mismatch(header, &executed) {
             return Err(TnRethError::EpochCloseHeaderMismatch { block: closing, reason });
         }
 
-        // the same retention reth's block builder uses before computing the root
-        db.merge_transitions(BundleRetention::Reverts);
-        let parent_state = &db.database.0;
-        let got = parent_state.state_root(parent_state.hashed_post_state(&db.bundle_state))?;
-        if got != header.state_root {
-            return Err(TnRethError::EpochCloseStateRootMismatch {
-                block: closing,
-                expected: header.state_root,
-                got,
-            });
-        }
+        // the check reads only the bundle's post-state, so no reverts are built
+        db.merge_transitions(BundleRetention::PlainState);
+        let bundle = db.take_bundle();
+        // the execution's read transaction closes before the check opens its own
+        drop(db);
+        self.verify_against_stored_changes(closing, header.number, &bundle)?;
 
         let recorded = std::mem::take(&mut *traces.lock());
         Ok(recorded)
     }
+
+    /// Check a replay's post-state `bundle` against what this node stored for the closing block
+    /// `closing`, number `number`: every account and storage slot the replay touched or the
+    /// stored block changed must hold, after the replay, the value this node stored after the
+    /// block.
+    ///
+    /// A key in neither set is one the replay read at its parent value and the stored block did
+    /// not change, so it agrees without a read. Each lookup costs the same at any distance from
+    /// the tip, and every read shares one read transaction.
+    fn verify_against_stored_changes(
+        &self,
+        closing: B256,
+        number: BlockNumber,
+        bundle: &BundleState,
+    ) -> TnRethResult<()> {
+        let provider = self.inner.blockchain_provider.database_provider_ro()?;
+
+        // a block that is canonical but whose output is not yet committed is not in the
+        // database, and the same call succeeds once it is
+        provider
+            .block_number(closing)?
+            .filter(|stored| *stored == number)
+            .ok_or(ProviderError::BlockHashNotFound(closing))?;
+
+        // a historical provider built directly reads keys untouched since a restore as missing
+        let post = provider.history_by_block_hash(closing)?;
+        let accounts = provider.account_block_changeset(number)?;
+        let storage = provider.storage_changeset(number)?;
+
+        let (want_accounts, want_slots) = replay_post_values(closing, bundle, accounts, storage)?;
+        let diff = first_difference(
+            &want_accounts,
+            &want_slots,
+            |address| post.basic_account(address),
+            |address, slot| Ok(post.storage(address, slot)?.unwrap_or_default()),
+        )?;
+
+        match diff {
+            Some(diff) => {
+                Err(TnRethError::EpochCloseStateMismatch { block: closing, diff: Box::new(diff) })
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// Account values after a block, by address; `None` is no account.
+type AccountValues = BTreeMap<Address, Option<Account>>;
+
+/// Storage values after a block, by address and slot; zero is an empty slot.
+type SlotValues = BTreeMap<(Address, B256), U256>;
+
+/// The account and slot values a replay's post-state `bundle` holds after the closing block
+/// `closing`, for every key the replay touched and every key the block's stored changes list
+/// (`accounts` and `storage`, each row holding its key's value before the block).
+///
+/// A key in the bundle takes the bundle's value: its account info, or its slot's present value.
+/// A key only in the stored changes is one the replay did not write, so the replay left it at
+/// its parent value, which is the row's before-value; a slot of an account whose storage the
+/// replay wiped is zero instead.
+///
+/// Refuses a block with no stored changes at all: every epoch close writes the registry's
+/// storage, so its rows are missing (a storage-v2 changeset past its static file's tip reads as
+/// empty, not as an error).
+fn replay_post_values(
+    closing: B256,
+    bundle: &BundleState,
+    accounts: Vec<AccountBeforeTx>,
+    storage: Vec<(BlockNumberAddress, ChangesetEntry)>,
+) -> ProviderResult<(AccountValues, SlotValues)> {
+    if accounts.is_empty() && storage.is_empty() {
+        return Err(ProviderError::StateForHashNotFound(closing));
+    }
+
+    let mut want_accounts: AccountValues = bundle
+        .state
+        .iter()
+        .map(|(address, account)| (*address, account.info.as_ref().map(Account::from)))
+        .collect();
+    for AccountBeforeTx { address, info } in accounts {
+        want_accounts.entry(address).or_insert(info);
+    }
+
+    let mut want_slots: SlotValues = bundle
+        .state
+        .iter()
+        .flat_map(|(address, account)| {
+            account
+                .storage
+                .iter()
+                .map(|(slot, value)| ((*address, B256::from(*slot)), value.present_value))
+        })
+        .collect();
+    for (BlockNumberAddress((_, address)), ChangesetEntry { key, value }) in storage {
+        let wiped =
+            bundle.state.get(&address).is_some_and(|account| account.status.was_destroyed());
+        let value = if wiped { U256::ZERO } else { value };
+        want_slots.entry((address, key.as_b256())).or_insert(value);
+    }
+
+    Ok((want_accounts, want_slots))
+}
+
+/// The first key whose value in `accounts` or `slots` differs from what this node stored after
+/// the block, read through `account_at` and `slot_at`, or `None` when every key agrees.
+///
+/// Accounts are checked before slots, each in key order, so the same mismatch reports the same
+/// key on every call. Two accounts agree when both are absent, or both are present with the same
+/// nonce, balance and code hash: a stored account may record the empty code hash where the
+/// replay's has none, and the two are the same account. An absent account and an empty one
+/// differ.
+fn first_difference(
+    accounts: &AccountValues,
+    slots: &SlotValues,
+    mut account_at: impl FnMut(&Address) -> ProviderResult<Option<Account>>,
+    mut slot_at: impl FnMut(Address, B256) -> ProviderResult<U256>,
+) -> ProviderResult<Option<EpochCloseStateDiff>> {
+    for (address, replay) in accounts {
+        let stored = account_at(address)?;
+        let same = match (replay, &stored) {
+            (None, None) => true,
+            (Some(replay), Some(stored)) => {
+                replay.nonce == stored.nonce
+                    && replay.balance == stored.balance
+                    && replay.get_bytecode_hash() == stored.get_bytecode_hash()
+            }
+            _ => false,
+        };
+        if !same {
+            return Ok(Some(EpochCloseStateDiff::Account {
+                address: *address,
+                replay: *replay,
+                stored,
+            }));
+        }
+    }
+
+    for (&(address, slot), &replay) in slots {
+        let stored = slot_at(address, slot)?;
+        if replay != stored {
+            return Ok(Some(EpochCloseStateDiff::Storage { address, slot, replay, stored }));
+        }
+    }
+
+    Ok(None)
 }
 
 /// The first of the header's `gas_used`, `receipts_root` and `logs_bloom` that a replay's
@@ -296,9 +441,15 @@ mod tests {
         ExecutedBlock, NewCanonicalChain, OutputTrieOverlay, RethChainSpec,
     };
     use alloy::{
+        consensus::constants::KECCAK_EMPTY,
         primitives::{aliases::U184, Bloom},
         rpc::types::Withdrawal,
         sol_types::{SolCall as _, SolEventInterface as _},
+    };
+    use reth_primitives_traits::StorageSlotKey;
+    use reth_revm::{
+        db::{states::StorageSlot, AccountStatus, BundleAccount},
+        state::AccountInfo,
     };
     use tempfile::TempDir;
     use tn_config::WORKER_CONFIGS_ADDRESS;
@@ -579,36 +730,40 @@ mod tests {
         Ok(())
     }
 
-    /// A closing block whose header commits to a state root its execution does not produce fails
-    /// as a root mismatch, and the replay reports the root the block's execution actually wrote.
+    /// A closing block whose header commits to a state root its execution does not produce still
+    /// replays, to the honest block's traces: the replay checks its post-state against what this
+    /// node stored for the block, not against the header's `state_root`.
     ///
     /// The block is committed with a re-sealed header (wrong `state_root`) over its honest
     /// execution output, so the replay reads it from the database like any other block and
-    /// reaches the real check after executing it.
+    /// reaches the stored-state check after executing it. The honest block replays on a chain
+    /// of its own.
     #[tokio::test]
-    async fn test_replay_epoch_close_fails_closed_on_state_root_mismatch() -> eyre::Result<()> {
-        let chain = TestChain::new(test_genesis_with_consensus_registry(5), None)?;
+    async fn test_replay_epoch_close_header_state_root_is_not_checked() -> eyre::Result<()> {
+        let genesis = test_genesis_with_consensus_registry(5);
+        let chain = TestChain::new(genesis.clone(), None)?;
         let output = consensus_output_for_tests(2, 0, 1, true);
         let payload = TNPayload::new_for_test(chain.spec.sealed_genesis_header(), &output);
 
         let wrong_root = B256::repeat_byte(0xee);
         let (honest, tampered) =
-            commit_tampered(&chain.env, payload, |header| header.state_root = wrong_root)?;
-        let honest_root = honest.recovered_block.state_root;
+            commit_tampered(&chain.env, payload.clone(), |header| header.state_root = wrong_root)?;
         let hash = tampered.recovered_block.hash();
-        assert_ne!(honest_root, wrong_root);
+        assert_ne!(honest.recovered_block.state_root, wrong_root);
         assert_ne!(hash, honest.recovered_block.hash(), "the tampered block is re-sealed");
         assert_eq!(tampered.recovered_block.extra_data.len(), 32, "still a closing block");
         assert_eq!(chain.env.canonical_tip().hash(), hash, "the tampered block is committed");
 
-        match chain.env.replay_epoch_close(hash) {
-            Err(TnRethError::EpochCloseStateRootMismatch { block, expected, got }) => {
-                assert_eq!(block, hash);
-                assert_eq!(expected, wrong_root, "expected is the header's root");
-                assert_eq!(got, honest_root, "got is the root the block's execution produced");
-            }
-            other => panic!("expected a state root mismatch, got {other:?}"),
-        }
+        let honest_chain = TestChain::new(genesis, None)?;
+        let committed =
+            execute_payload_and_update_canonical_chain(&honest_chain.env, payload, vec![])?;
+        assert_eq!(committed.recovered_block.hash(), honest.recovered_block.hash());
+        let honest_traces =
+            honest_chain.env.replay_epoch_close(committed.recovered_block.hash())?;
+
+        let traces = chain.env.replay_epoch_close(hash)?;
+        assert_eq!(labels(&traces), POST_FORK_CLOSE, "{traces:#?}");
+        assert_eq!(traces, honest_traces, "the header's state root does not reach the replay");
 
         Ok(())
     }
@@ -777,7 +932,7 @@ mod tests {
 
     /// The replay depends only on the block. The close ran with live leader counts, fee and gas
     /// that differ from a fresh accumulator's, so a replay that priced the fee from its detached
-    /// accumulator instead of the block would write another word and fail its root check. Moving
+    /// accumulator instead of the block would write another word and fail its state check. Moving
     /// the live counts, fee and gas afterwards, and then executing a later block, leaves the
     /// traces unchanged.
     #[tokio::test]
@@ -803,7 +958,8 @@ mod tests {
             "the live accumulator must not reach the replay"
         );
 
-        // a later block moves the tip, so the replay's root now unwinds a changeset above it
+        // a later block moves the tip, so the closing block's stored state is read from history
+        // rather than as the latest state
         let later = closed.chain.execute(
             closed.closing.recovered_block.clone_sealed_header(),
             1,
@@ -884,9 +1040,9 @@ mod tests {
     }
 
     /// Replay inputs on a context that executes the block being produced are inert: the close
-    /// takes the live leader counts and fee, reaches the state root it reaches without them, and
-    /// records no trace. The inputs hold a count and a fee word the live accumulator does not, so
-    /// a close that took them would write different state.
+    /// takes the live leader counts and fee, leaves the state it leaves without them, and records
+    /// no trace. The inputs hold a count and a fee word the live accumulator does not, so a close
+    /// that took them would write different state.
     #[tokio::test]
     async fn test_epoch_close_replay_inputs_are_inert_outside_a_replay() -> eyre::Result<()> {
         let accumulator = GasAccumulator::new(1);
@@ -924,9 +1080,10 @@ mod tests {
             .execute_block(canonical.recovered_block.transactions_recovered())?;
 
         db.merge_transitions(BundleRetention::Reverts);
-        let parent_state = &db.database.0;
-        let root = parent_state.state_root(parent_state.hashed_post_state(&db.bundle_state))?;
-        assert_eq!(root, canonical.recovered_block.state_root, "the close ignored the inputs");
+        assert_eq!(
+            db.bundle_state.state, canonical.execution_output.state.state,
+            "the close ignored the inputs"
+        );
         assert!(traces.lock().is_empty(), "nothing is traced outside a replay");
 
         Ok(())
@@ -1159,5 +1316,315 @@ mod tests {
         let err = rewards_from_withdrawals(&header_for(&withdrawals), Some(&withdrawals))
             .expect_err("an amount above u32::MAX must fail");
         assert!(err.contains("above u32::MAX"), "{err}");
+    }
+
+    /// The closing block the stored-changes unit tests name.
+    const CLOSING: B256 = B256::repeat_byte(0xc1);
+
+    /// An account with `nonce` and `balance` and no code.
+    fn account(nonce: u64, balance: u64) -> Account {
+        Account { nonce, balance: U256::from(balance), bytecode_hash: None }
+    }
+
+    /// A bundle account the replay left at `info`, with each `(slot, value)` of `slots` written,
+    /// in `status`. Its original info and each slot's previous value differ from the present
+    /// ones, so only the present values can pass the tests.
+    fn bundle_account(
+        info: Option<Account>,
+        slots: &[(u64, u64)],
+        status: AccountStatus,
+    ) -> BundleAccount {
+        BundleAccount::new(
+            Some(AccountInfo::from_balance(U256::from(0xdead)).with_nonce(99)),
+            info.map(AccountInfo::from),
+            slots
+                .iter()
+                .map(|&(slot, value)| {
+                    (
+                        U256::from(slot),
+                        StorageSlot::new_changed(U256::from(0xdead), U256::from(value)),
+                    )
+                })
+                .collect(),
+            status,
+        )
+    }
+
+    fn bundle(accounts: Vec<(Address, BundleAccount)>) -> BundleState {
+        BundleState { state: accounts.into_iter().collect(), ..Default::default() }
+    }
+
+    fn slot_key(slot: u64) -> B256 {
+        B256::from(U256::from(slot))
+    }
+
+    /// A stored storage-changeset row: `slot` of `address` held `before` ahead of the block.
+    fn slot_row(address: Address, slot: u64, before: u64) -> (BlockNumberAddress, ChangesetEntry) {
+        (
+            BlockNumberAddress((1, address)),
+            ChangesetEntry {
+                key: StorageSlotKey::Plain(slot_key(slot)),
+                value: U256::from(before),
+            },
+        )
+    }
+
+    /// Expected slot values from `(address, slot, value)` triples.
+    fn slots(entries: &[(Address, u64, u64)]) -> SlotValues {
+        entries
+            .iter()
+            .map(|&(address, slot, value)| ((address, slot_key(slot)), U256::from(value)))
+            .collect()
+    }
+
+    /// Every account and slot in the replay's bundle is expected at its present value.
+    #[test]
+    fn test_replay_post_values_take_bundle_info_and_slots() -> eyre::Result<()> {
+        let (a, b) = (Address::repeat_byte(0x11), Address::repeat_byte(0x22));
+        let bundle = bundle(vec![(
+            a,
+            bundle_account(Some(account(1, 10)), &[(1, 5), (2, 0)], AccountStatus::Changed),
+        )]);
+
+        let (accounts, slot_values) =
+            replay_post_values(CLOSING, &bundle, vec![], vec![slot_row(b, 7, 3)])?;
+        assert_eq!(accounts, BTreeMap::from([(a, Some(account(1, 10)))]));
+        assert_eq!(slot_values, slots(&[(a, 1, 5), (a, 2, 0), (b, 7, 3)]));
+
+        Ok(())
+    }
+
+    /// A key the replay wrote and the stored block changed is expected at the replay's value, not
+    /// at the row's before-value.
+    #[test]
+    fn test_replay_post_values_bundle_wins_over_a_row() -> eyre::Result<()> {
+        let a = Address::repeat_byte(0x11);
+        let bundle = bundle(vec![(
+            a,
+            bundle_account(Some(account(2, 20)), &[(1, 5)], AccountStatus::Changed),
+        )]);
+
+        let (accounts, slot_values) = replay_post_values(
+            CLOSING,
+            &bundle,
+            vec![AccountBeforeTx { address: a, info: Some(account(1, 10)) }],
+            vec![slot_row(a, 1, 7)],
+        )?;
+        assert_eq!(accounts, BTreeMap::from([(a, Some(account(2, 20)))]));
+        assert_eq!(slot_values, slots(&[(a, 1, 5)]));
+
+        Ok(())
+    }
+
+    /// An account the stored block changed and the replay did not touch is expected at its value
+    /// before the block, including an account that did not exist.
+    #[test]
+    fn test_changeset_only_account_expects_its_before_value() -> eyre::Result<()> {
+        let (a, b, c) =
+            (Address::repeat_byte(0x11), Address::repeat_byte(0x22), Address::repeat_byte(0x33));
+        let bundle =
+            bundle(vec![(a, bundle_account(Some(account(1, 10)), &[], AccountStatus::Changed))]);
+
+        let (accounts, _) = replay_post_values(
+            CLOSING,
+            &bundle,
+            vec![
+                AccountBeforeTx { address: b, info: Some(account(3, 30)) },
+                AccountBeforeTx { address: c, info: None },
+            ],
+            vec![],
+        )?;
+        assert_eq!(
+            accounts,
+            BTreeMap::from([(a, Some(account(1, 10))), (b, Some(account(3, 30))), (c, None)])
+        );
+
+        Ok(())
+    }
+
+    /// A slot the stored block changed and the replay did not write is expected at its value
+    /// before the block, whether or not the replay touched the slot's account.
+    #[test]
+    fn test_changeset_only_slot_expects_its_before_value() -> eyre::Result<()> {
+        let (a, b) = (Address::repeat_byte(0x11), Address::repeat_byte(0x22));
+        let bundle = bundle(vec![(
+            a,
+            bundle_account(Some(account(1, 10)), &[(1, 5)], AccountStatus::Changed),
+        )]);
+
+        let (_, slot_values) = replay_post_values(
+            CLOSING,
+            &bundle,
+            vec![],
+            vec![slot_row(a, 4, 8), slot_row(b, 3, 9)],
+        )?;
+        assert_eq!(slot_values, slots(&[(a, 1, 5), (a, 4, 8), (b, 3, 9)]));
+
+        Ok(())
+    }
+
+    /// Once the replay wiped an account's storage, a slot of it the stored block changed and the
+    /// replay did not write again is expected empty, not at its value before the block.
+    #[test]
+    fn test_wiped_account_unlisted_slot_expects_zero() -> eyre::Result<()> {
+        let (a, b) = (Address::repeat_byte(0x11), Address::repeat_byte(0x22));
+        for status in [
+            AccountStatus::Destroyed,
+            AccountStatus::DestroyedChanged,
+            AccountStatus::DestroyedAgain,
+        ] {
+            // `a` was destroyed, and slot 2 written again after it
+            let bundle = bundle(vec![(a, bundle_account(Some(account(1, 0)), &[(2, 3)], status))]);
+
+            let (_, slot_values) = replay_post_values(
+                CLOSING,
+                &bundle,
+                vec![],
+                vec![slot_row(a, 1, 7), slot_row(a, 2, 4), slot_row(b, 1, 6)],
+            )?;
+            assert_eq!(slot_values, slots(&[(a, 1, 0), (a, 2, 3), (b, 1, 6)]), "{status:?}");
+        }
+
+        Ok(())
+    }
+
+    /// A block with neither account nor storage changes stored is refused as missing state; either
+    /// changeset alone is enough.
+    #[test]
+    fn test_no_stored_changes_is_refused() {
+        let a = Address::repeat_byte(0x11);
+        let bundle = bundle(vec![(
+            a,
+            bundle_account(Some(account(1, 10)), &[(1, 5)], AccountStatus::Changed),
+        )]);
+
+        match replay_post_values(CLOSING, &bundle, vec![], vec![]) {
+            Err(ProviderError::StateForHashNotFound(hash)) => assert_eq!(hash, CLOSING),
+            other => panic!("expected the block's state to be missing, got {other:?}"),
+        }
+        let account_row = AccountBeforeTx { address: a, info: None };
+        assert!(replay_post_values(CLOSING, &bundle, vec![account_row], vec![]).is_ok());
+        assert!(replay_post_values(CLOSING, &bundle, vec![], vec![slot_row(a, 1, 7)]).is_ok());
+    }
+
+    /// An account stored with the empty code hash is the same account as one with no code hash,
+    /// while another code hash is a difference.
+    #[test]
+    fn test_first_difference_explicit_empty_code_hash_equals_none() -> eyre::Result<()> {
+        let a = Address::repeat_byte(0x11);
+        let none = account(1, 10);
+        let explicit = Account { bytecode_hash: Some(KECCAK_EMPTY), ..none };
+        let code = Account { bytecode_hash: Some(B256::repeat_byte(0xcc)), ..none };
+
+        for (replay, stored) in [(none, explicit), (explicit, none)] {
+            let diff = first_difference(
+                &BTreeMap::from([(a, Some(replay))]),
+                &BTreeMap::new(),
+                |_| Ok(Some(stored)),
+                |_, _| Ok(U256::ZERO),
+            )?;
+            assert_eq!(diff, None, "replay {replay:?}, stored {stored:?}");
+        }
+
+        let diff = first_difference(
+            &BTreeMap::from([(a, Some(none))]),
+            &BTreeMap::new(),
+            |_| Ok(Some(code)),
+            |_, _| Ok(U256::ZERO),
+        )?;
+        assert_eq!(
+            diff,
+            Some(EpochCloseStateDiff::Account {
+                address: a,
+                replay: Some(none),
+                stored: Some(code)
+            })
+        );
+
+        Ok(())
+    }
+
+    /// No account and an empty account differ, either way round, and the report names the
+    /// address and both sides.
+    #[test]
+    fn test_first_difference_none_differs_from_empty_account() -> eyre::Result<()> {
+        let a = Address::repeat_byte(0x11);
+        let empty = Some(Account::default());
+
+        for (replay, stored) in [(None, empty), (empty, None)] {
+            let diff = first_difference(
+                &BTreeMap::from([(a, replay)]),
+                &BTreeMap::new(),
+                |_| Ok(stored),
+                |_, _| Ok(U256::ZERO),
+            )?;
+            assert_eq!(diff, Some(EpochCloseStateDiff::Account { address: a, replay, stored }));
+        }
+
+        let diff = EpochCloseStateDiff::Account { address: a, replay: None, stored: empty };
+        assert_eq!(
+            diff.to_string(),
+            format!(
+                "account {a}: replay none, stored (nonce 0, balance 0, code hash {KECCAK_EMPTY})"
+            )
+        );
+
+        Ok(())
+    }
+
+    /// With several values differing, the report is the first: accounts before slots, accounts
+    /// by address, slots by address and then slot.
+    #[test]
+    fn test_first_difference_reports_the_first_key() -> eyre::Result<()> {
+        let (a, b, c) =
+            (Address::repeat_byte(0x11), Address::repeat_byte(0x22), Address::repeat_byte(0x33));
+        let bundle = bundle(vec![
+            (a, bundle_account(Some(account(1, 10)), &[(1, 5), (2, 6)], AccountStatus::Changed)),
+            (b, bundle_account(Some(account(2, 20)), &[(1, 7)], AccountStatus::Changed)),
+            (c, bundle_account(Some(account(3, 30)), &[], AccountStatus::Changed)),
+        ]);
+        let (accounts, slot_values) =
+            replay_post_values(CLOSING, &bundle, vec![], vec![slot_row(a, 1, 0)])?;
+
+        // what this node stored: accounts `b` and `c` differ, and so do slot 2 of `a` and slot 1
+        // of `b`
+        let stored_accounts =
+            BTreeMap::from([(a, account(1, 10)), (b, account(2, 21)), (c, account(3, 31))]);
+        let stored_slots = slots(&[(a, 1, 5), (a, 2, 9), (b, 1, 8)]);
+        let slot_at =
+            |address, slot| Ok(stored_slots.get(&(address, slot)).copied().unwrap_or_default());
+
+        let diff = first_difference(
+            &accounts,
+            &slot_values,
+            |address| Ok(stored_accounts.get(address).copied()),
+            slot_at,
+        )?;
+        assert_eq!(
+            diff,
+            Some(EpochCloseStateDiff::Account {
+                address: b,
+                replay: Some(account(2, 20)),
+                stored: Some(account(2, 21)),
+            })
+        );
+
+        let diff =
+            first_difference(&accounts, &slot_values, |address| Ok(accounts[address]), slot_at)?;
+        assert_eq!(
+            diff,
+            Some(EpochCloseStateDiff::Storage {
+                address: a,
+                slot: slot_key(2),
+                replay: U256::from(6),
+                stored: U256::from(9),
+            })
+        );
+        assert_eq!(
+            diff.map(|diff| diff.to_string()),
+            Some(format!("slot {} of {a}: replay 0x6, stored 0x9", slot_key(2)))
+        );
+
+        Ok(())
     }
 }

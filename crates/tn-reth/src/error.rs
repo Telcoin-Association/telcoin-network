@@ -1,7 +1,8 @@
 //! Error type to wrap various Reth errors.
 
-use alloy::primitives::{Bytes, B256};
+use alloy::primitives::{Address, Bytes, B256, U256};
 use reth_errors::BlockExecutionError;
+use reth_primitives_traits::Account;
 use reth_provider::ProviderError;
 use reth_rpc_builder::error::RpcError;
 use reth_rpc_eth_types::EthApiError;
@@ -207,19 +208,77 @@ pub enum TnRethError {
         /// Which value differed, with the header's and the replay's.
         reason: String,
     },
-    /// Re-executing an epoch-closing block over its parent's state produced a different state
-    /// root than the one its header commits to.
+    /// Re-executing an epoch-closing block over its parent's state left an account or a storage
+    /// slot other than this node stored for the block.
     #[error(
-        "epoch close replay: state root mismatch for block {block}: header {expected}, replay {got}"
+        "epoch close replay: block {block} replays to a different state than this node stored: \
+         {diff}"
     )]
-    EpochCloseStateRootMismatch {
+    EpochCloseStateMismatch {
         /// The block being replayed.
         block: B256,
-        /// The header's `state_root`.
-        expected: B256,
-        /// The state root the replay computed.
-        got: B256,
+        /// The first value that differs, in address order with accounts before slots.
+        diff: Box<EpochCloseStateDiff>,
     },
+}
+
+/// A value after an epoch-closing block that its replay left other than this node stored, as
+/// [`TnRethError::EpochCloseStateMismatch`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EpochCloseStateDiff {
+    /// An account. `None` is no account; two accounts are the same when their nonce, balance and
+    /// code hash are, with no code and the empty code hash taken as one.
+    Account {
+        /// The account's address.
+        address: Address,
+        /// The account the replay left.
+        replay: Option<Account>,
+        /// The account this node stored.
+        stored: Option<Account>,
+    },
+    /// A storage slot. Zero is an empty slot.
+    Storage {
+        /// The address whose storage holds the slot.
+        address: Address,
+        /// The slot.
+        slot: B256,
+        /// The value the replay left.
+        replay: U256,
+        /// The value this node stored.
+        stored: U256,
+    },
+}
+
+impl std::fmt::Display for EpochCloseStateDiff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        /// An account as `(nonce, balance, code hash)`, or `none`.
+        fn account(account: &Option<Account>) -> String {
+            account.map_or_else(
+                || "none".to_string(),
+                |account| {
+                    format!(
+                        "(nonce {}, balance {}, code hash {})",
+                        account.nonce,
+                        account.balance,
+                        account.get_bytecode_hash()
+                    )
+                },
+            )
+        }
+
+        match self {
+            Self::Account { address, replay, stored } => write!(
+                f,
+                "account {address}: replay {}, stored {}",
+                account(replay),
+                account(stored)
+            ),
+            Self::Storage { address, slot, replay, stored } => {
+                write!(f, "slot {slot} of {address}: replay {replay:#x}, stored {stored:#x}")
+            }
+        }
+    }
 }
 
 impl From<TnRethError> for EthApiError {
