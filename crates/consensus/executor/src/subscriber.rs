@@ -2252,8 +2252,10 @@ mod tests {
             .map(|output| future::ready(Ok::<_, SubscriberError>(output)))
             .collect();
 
+        // any finite bound catches a drain that waits on the full queue, which never returns; a
+        // wide one keeps ten pack and slot-file fsyncs on a loaded runner from failing the test
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             drain_pending_on_shutdown(
                 &consensus_bus,
                 &mut consensus_chain,
@@ -2838,24 +2840,34 @@ mod tests {
         /// fetched output still waiting saved, and the queue holds the outputs before the unsent
         /// one and nothing past it, so the leftover drain forwards the rest from the consensus DB
         /// without a gap. When the send was not raced it waited until the abort, and the waiting
-        /// outputs were lost. The timeout is wider than the epoch manager's 200 ms grace
-        /// (`EPOCH_TASK_EXIT_GRACE`) so that slow fsyncs on a loaded runner do not fail the test;
-        /// without the race `run` never returns at all.
+        /// outputs were lost.
+        ///
+        /// That holds even when the epoch manager frees a slot after the send was dropped: here it
+        /// takes output 1 while the outputs behind the unsent one wait for execution block 2, and
+        /// none of them is queued once they complete. A drain that started with forwarding on
+        /// would queue the first of them after the unsent output, a gap the leftover drain's
+        /// Phase 1 would forward past.
+        ///
+        /// The timeout is wider than the epoch manager's 200 ms grace (`EPOCH_TASK_EXIT_GRACE`) so
+        /// that slow fsyncs on a loaded runner do not fail the test; without the race `run` never
+        /// returns at all.
         #[tokio::test]
         async fn run_saves_waiting_outputs_when_shutdown_meets_a_full_queue() {
             const WAITING: u64 = 5;
             let (fixture, _temp_dir, chain, bus) = setup().await;
             let subscriber = sync_subscriber(&fixture, chain.clone(), &bus);
-            // held and never read, as by the epoch manager during teardown
+            // held and read only once, as by the epoch manager during teardown
             let mut rx_consensus_output = bus.subscribe_consensus_output();
             let capacity = u64::try_from(fill_consensus_output(&bus, &fixture)).unwrap();
             while rx_consensus_output.try_recv().is_ok() {}
 
-            // the queue's worth, the output whose send waits, and the outputs behind it
+            // the queue's worth and the output whose send waits, led at block 1, then the outputs
+            // behind it, led at block 2, whose fetches wait until the test executes block 2
             let total = capacity + 1 + WAITING;
             let (tx_sequence, rx_sequence) = mpsc::channel(usize::try_from(total).unwrap());
-            for _ in 0..total {
-                let sub_dag = led_at(&fixture, BlockNumHash::new(1, local_hash(1)), false);
+            for index in 0..total {
+                let block = if index <= capacity { 1 } else { 2 };
+                let sub_dag = led_at(&fixture, BlockNumHash::new(block, local_hash(block)), false);
                 tx_sequence.send(sub_dag).await.unwrap();
             }
             let shutdown = Notifier::new();
@@ -2878,6 +2890,16 @@ mod tests {
             );
 
             shutdown.notify();
+            // the dropped send ends the loop, and the drain waits on the fetches behind it
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                chain.latest_consensus_number(),
+                capacity + 1,
+                "the outputs behind the unsent one wait for block 2"
+            );
+            // the epoch manager frees a slot after the send was dropped
+            assert_eq!(rx_consensus_output.try_recv().map(|output| output.number()).ok(), Some(1));
+            execute(&bus, 2);
             tokio::time::timeout(Duration::from_secs(5), &mut run)
                 .await
                 .expect("run returns once shutdown drops the waiting send")
@@ -2890,8 +2912,8 @@ mod tests {
                 .collect();
             assert_eq!(
                 queued,
-                (1..=capacity).collect::<Vec<_>>(),
-                "the queue ends before the first unsent output"
+                (2..=capacity).collect::<Vec<_>>(),
+                "the queue ends before the first unsent output, though it has room"
             );
             drop(tx_sequence);
         }
