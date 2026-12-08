@@ -102,6 +102,8 @@ Use this rollout order:
 2. Upgrade an observer or sentry canary and check sync, RPC, metrics, and peer behavior.
 3. Upgrade one validator and observe at least one normal consensus cycle.
 4. Continue in stake-weighted batches without taking enough stake offline to break quorum.
+   Before restarting the next batch, wait until every validator restarted in this one reports `"signing": true` from [tn\_signingStatus](../rpc-methods/tn/tn_signingstatus.md) on its loopback RPC listener.
+   A restarted validator that comes back behind the committee catches up as `CvvInactive` first and signs nothing until it rejoins, which under sustained load can take many minutes; until then its stake is as good as offline.
 5. Compare every node's running version, configuration digest, peer set, and chain progress with the release's signed checksums and release notes.
 6. Stop before the rollback cutoff if acceptance checks fail, restore the prior artifact and configuration, and verify recovery.
 
