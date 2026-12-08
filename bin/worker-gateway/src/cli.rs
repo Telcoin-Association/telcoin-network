@@ -1532,9 +1532,14 @@ fn resolve_rate_limit(rate: u32, burst: u32) -> Option<RateLimit> {
 ///
 /// Without the budget, enough clients each within the per-IP limit (30 at the default rates) can
 /// empty the global bucket with reads, and every single submission is then refused with `429`
-/// (#1902). The copy keeps every request that sharing the global bucket admitted: submissions
-/// get the rate the global limit gave them, and reads keep the whole global bucket. The default
-/// stays off where the budget would change more than that:
+/// (#1902). The copy keeps the rates that sharing the global bucket gave: submissions get the
+/// rate the global limit gave them, and reads keep the whole global bucket. A refusal costs a
+/// client more, though: the class charge comes after the body is read and keeps the edge's per-IP
+/// token spent, where the global refusal at the edge refunded it. So a client that keeps retrying
+/// refused requests while reads have emptied the global bucket spends its own per-IP burst, and
+/// its later requests, submissions included, can then be refused at the edge. A client within its
+/// per-IP rate, refusals included, sees no change. The default stays off where the budget would
+/// change more:
 ///
 /// - Without a redirect every read reaches the worker too, and the global limit is the rate the
 ///   worker receives; a second bucket would let reads and submissions together reach it at twice
