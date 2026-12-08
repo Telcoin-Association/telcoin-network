@@ -1459,9 +1459,15 @@ enum Forward {
 /// `deadline` passes the drain stops pulling new outputs, but the drain itself never drops an
 /// output it has dequeued before saving it. What bounds the drain at an epoch teardown is the
 /// epoch manager's abort of the epoch's tasks, 200 ms after it notifies shutdown: the outputs saved
-/// by then are kept, and a later one, including one whose save the abort cuts off, is not. The
-/// saved chain stays contiguous either way, and a restart commits the rest again (from the
-/// certificate DAG, or from peers once it is behind) and fetches their batches again.
+/// by then are kept, and none after the save the abort cuts off is saved. That save's output still
+/// reaches the pack if its append was already handed to the blocking pool. If the append lands
+/// before `finish_epoch` reads the pack's tip, `finish_epoch` makes it durable and raises the
+/// latest consensus number to that tip, so the leftover drain forwards it too. If it lands later,
+/// or `finish_epoch` does not run because the epoch's tasks outlive `run_epoch`'s 500 ms wait for
+/// them, the output stays in the pack past the latest number until a later run forwards it, at the
+/// latest the restart's replay. The saved chain stays contiguous either way, and a restart commits
+/// the rest again (from the certificate DAG, or from peers once it is behind) and fetches their
+/// batches again.
 ///
 /// Sending never waits. Nothing reads the `consensus_output` queue during teardown, so a send into
 /// a full queue would wait until the epoch's tasks are aborted, and no output behind it would be

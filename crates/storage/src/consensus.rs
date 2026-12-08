@@ -8,7 +8,8 @@
 //!   - import and staging (`stream_import`, `import_sealed`, `import_partial_to_staging`,
 //!     `recover_incomplete_installs`, `install_imported_epoch_dir`); the at-rest import of one past
 //!     epoch's pack from a copy (`import_epoch_at_rest`) is in `consensus/at_rest_import.rs`;
-//!   - save and persist (`save_consensus_output`, `persist_current_timed`, `clamp_latest_to_pack`);
+//!   - save and persist (`save_consensus_output`, `persist_current_timed`, `clamp_latest_to_pack`,
+//!     `raise_latest_to_pack`);
 //!   - the reads (`with_consensus_header_by_digest` and the recent-header cache,
 //!     `consensus_output_by_number`, `get_batches`);
 //!   - the static-pack cache and its read-side heal (`get_static`, `heal_static`).
@@ -2013,6 +2014,49 @@ impl ConsensusChain {
         Ok(())
     }
 
+    /// Reconcile the `LatestConsensus` hint up to the current pack's tip once the epoch's tasks
+    /// have ended: persist the pack up to that tip, then the raised hint.
+    ///
+    /// The hint can end up BEHIND the pack when a save is cut off after it handed its append to
+    /// the blocking pool: [`Self::save_consensus_output`] raises the hint only once the append
+    /// returns, and aborting the task that awaits it does not stop the append. Output k is then in
+    /// the pack, not necessarily durable yet, while the hint still says k-1, so a reader that takes
+    /// the hint as the latest saved output (the node's leftover drain, which forwards up to it)
+    /// misses k. This only raises the hint; lowering it is [`Self::clamp_latest_to_pack`]'s job, at
+    /// open. A static (imported) current pack is left alone: its saves never append, and an
+    /// imported suffix past the hint may hold outputs nothing has executed (see
+    /// [`Self::recover_latest_consensus_from_execution`]).
+    ///
+    /// Call it once the epoch's tasks have ended, after [`Self::persist_current`] and before
+    /// anything reads the hint as the latest saved output (the node's leftover drain). A cut-off
+    /// append can take the pack's writer lock after that persist, so when the tip is ahead of the
+    /// hint this persists the pack before it raises the hint, and the hint never names an output
+    /// that is not durable. An append still queued when the tip is read lands after that read and
+    /// stays past the hint. Apart from such an append, no save may run meanwhile: the check and
+    /// the raise are not atomic against one.
+    pub async fn raise_latest_to_pack(&self) -> Result<(), ConsensusChainError> {
+        let pack = self.current_pack();
+        if pack.is_static() {
+            return Ok(());
+        }
+        let pack_latest = pack.latest_consensus_number().await?;
+        let hint = self.latest_consensus.number();
+        if pack_latest > hint {
+            warn!(
+                target: "consensus_chain",
+                hint, pack = pack_latest,
+                "LatestConsensus hint is behind the writable pack's tip; raising it to the pack tip"
+            );
+            // A cut-off append can take the pack's writer lock after the caller's persist: persist
+            // the pack before the hint names its tip; never leave a durable pointer to unflushed
+            // data.
+            pack.persist().await?;
+            self.latest_consensus.update(pack.epoch(), pack_latest).await;
+            self.latest_consensus.persist().await;
+        }
+        Ok(())
+    }
+
     /// Return the last consensus epoch that was processed.
     pub fn latest_consensus_epoch(&self) -> Epoch {
         self.latest_consensus.epoch()
@@ -3211,6 +3255,7 @@ mod test {
     };
 
     use crate::{
+        archive::data_file::disk_model,
         consensus::{ConsensusChain, ConsensusChainError},
         consensus_pack::{
             test::{compare_outputs, make_test_output},
@@ -3725,6 +3770,215 @@ mod test {
             consensus_chain.latest_consensus.number(),
             0,
             "meta-only pack: hint clamped to start_consensus_number - 1"
+        );
+    }
+
+    /// A chain whose epoch 0 holds outputs 1..=3 and whose current pack is epoch 1's, still
+    /// meta-only (its latest number is 3), with the hint left at epoch 0's last output. Returns
+    /// the chain, epoch 1's committee and output 3's digest.
+    async fn chain_entered_epoch1(
+        temp_dir: &TempDir,
+        chain: &Arc<RethChainSpec>,
+    ) -> (ConsensusChain, Committee, ConsensusHeaderDigest) {
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let committee = fixture.committee();
+        let (consensus_chain, record0, parent) =
+            chain_with_epoch0_outputs(temp_dir, &committee, chain).await;
+        consensus_chain.persist_current().await.unwrap();
+        let committee1 = committee.advance_epoch_for_test(1);
+        consensus_chain.new_epoch(record0, committee1.clone()).await.unwrap();
+        (consensus_chain, committee1, parent)
+    }
+
+    /// A save cut off after it handed its append to the blocking pool leaves its output in the
+    /// pack and the hint one behind it. Here that output is epoch 1's first, so the hint still
+    /// names epoch 0. `raise_latest_to_pack` moves the hint to the pack's tip and epoch, and the
+    /// slot files already hold it when it returns.
+    #[tokio::test]
+    async fn test_raise_latest_to_pack_raises_a_hint_behind_the_pack() {
+        let temp_dir = TempDir::with_prefix("test_raise_behind").expect("temp dir");
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let (consensus_chain, committee1, parent) = chain_entered_epoch1(&temp_dir, &chain).await;
+
+        // the pack's append without the hint update that ends a save
+        let output4 = make_test_output(&committee1, 0, chain.clone(), 4, parent);
+        consensus_chain.current_pack().save_consensus_output(output4).await.unwrap();
+        consensus_chain.persist_current().await.unwrap();
+        assert_eq!(consensus_chain.current_pack().latest_consensus_number().await.unwrap(), 4);
+        assert_eq!(consensus_chain.latest_consensus_epoch(), 0);
+        assert_eq!(consensus_chain.latest_consensus_number(), 3);
+
+        tokio::time::timeout(Duration::from_secs(10), consensus_chain.raise_latest_to_pack())
+            .await
+            .expect("the raise returns")
+            .expect("raise");
+        assert_eq!(consensus_chain.latest_consensus_epoch(), 1, "the pack's epoch");
+        assert_eq!(consensus_chain.latest_consensus_number(), 4, "the pack's tip");
+        assert_eq!(
+            LatestConsensus::read_point(temp_dir.path()),
+            (1, 4),
+            "the slot files hold the raised hint"
+        );
+        consensus_chain.close().await;
+    }
+
+    /// A hint at the pack's tip is left as it is.
+    #[tokio::test]
+    async fn test_raise_latest_to_pack_keeps_a_hint_at_the_pack_tip() {
+        let temp_dir = TempDir::with_prefix("test_raise_at_tip").expect("temp dir");
+        let (consensus_chain, _) = chain_with_outputs(temp_dir.path(), 3).await;
+        assert_eq!(consensus_chain.current_pack().latest_consensus_number().await.unwrap(), 3);
+
+        tokio::time::timeout(Duration::from_secs(10), consensus_chain.raise_latest_to_pack())
+            .await
+            .expect("the raise returns")
+            .expect("raise no-op");
+        assert_eq!(consensus_chain.latest_consensus_epoch(), 0);
+        assert_eq!(consensus_chain.latest_consensus_number(), 3);
+        assert_eq!(LatestConsensus::read_point(temp_dir.path()), (0, 3));
+        consensus_chain.close().await;
+    }
+
+    /// A meta-only current pack's latest number is the previous epoch's last output, which the
+    /// hint already names: the hint keeps that epoch, and nothing is written.
+    #[tokio::test]
+    async fn test_raise_latest_to_pack_keeps_the_hint_over_a_meta_only_pack() {
+        let temp_dir = TempDir::with_prefix("test_raise_meta_only").expect("temp dir");
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let (consensus_chain, _, _) = chain_entered_epoch1(&temp_dir, &chain).await;
+        assert_eq!(consensus_chain.current_pack().latest_consensus_number().await.unwrap(), 3);
+
+        tokio::time::timeout(Duration::from_secs(10), consensus_chain.raise_latest_to_pack())
+            .await
+            .expect("the raise returns")
+            .expect("raise no-op");
+        assert_eq!(consensus_chain.latest_consensus_epoch(), 0, "the hint keeps epoch 0");
+        assert_eq!(consensus_chain.latest_consensus_number(), 3);
+        assert_eq!(LatestConsensus::read_point(temp_dir.path()), (0, 3));
+        consensus_chain.close().await;
+    }
+
+    /// A static (imported) current pack is never appended to, and its tip may be past what the
+    /// node executed, so a hint behind that tip stays where it is.
+    #[tokio::test]
+    async fn test_raise_latest_to_pack_leaves_a_static_pack_alone() {
+        let temp_dir = TempDir::with_prefix("test_raise_static").expect("temp dir");
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let (consensus_chain, _, _) = chain_entered_epoch1(&temp_dir, &chain).await;
+        // the sealed epoch-0 pack as the current one, as an imported epoch is, with the hint
+        // behind its tip
+        let imported = crate::consensus_pack::ConsensusPack::open_static(temp_dir.path(), 0)
+            .expect("open static");
+        assert!(imported.is_static());
+        let replaced = std::mem::replace(&mut *consensus_chain.current_pack.lock(), imported);
+        replaced.close().await;
+        consensus_chain.latest_consensus.update(0, 1).await;
+        assert_eq!(consensus_chain.current_pack().latest_consensus_number().await.unwrap(), 3);
+
+        tokio::time::timeout(Duration::from_secs(10), consensus_chain.raise_latest_to_pack())
+            .await
+            .expect("the raise returns")
+            .expect("raise no-op");
+        assert_eq!(consensus_chain.latest_consensus_epoch(), 0);
+        assert_eq!(consensus_chain.latest_consensus_number(), 1, "the hint stays behind the tip");
+        consensus_chain.close().await;
+    }
+
+    /// The raise never lowers the hint: one ahead of a writable pack's tip (only a power loss
+    /// leaves it there, and `clamp_latest_to_pack` lowers it at open) stays where it is.
+    #[tokio::test]
+    async fn test_raise_latest_to_pack_never_lowers_a_hint_ahead_of_the_pack() {
+        let temp_dir = TempDir::with_prefix("test_raise_ahead").expect("temp dir");
+        let (consensus_chain, _) = chain_with_outputs(temp_dir.path(), 3).await;
+        consensus_chain.latest_consensus.update(0, 5).await;
+        assert_eq!(consensus_chain.current_pack().latest_consensus_number().await.unwrap(), 3);
+
+        tokio::time::timeout(Duration::from_secs(10), consensus_chain.raise_latest_to_pack())
+            .await
+            .expect("the raise returns")
+            .expect("raise no-op");
+        assert_eq!(consensus_chain.latest_consensus_number(), 5, "an ahead hint is not lowered");
+        assert_eq!(consensus_chain.latest_consensus_epoch(), 0);
+        consensus_chain.close().await;
+    }
+
+    /// A same-epoch raise writes its slot without the per-epoch fsync, so only the raise's own
+    /// persist makes it durable: after a power loss the slot files still hold the raised hint.
+    #[tokio::test]
+    async fn test_raise_latest_to_pack_makes_a_same_epoch_raise_durable() {
+        let temp_dir = TempDir::with_prefix("test_raise_same_epoch_durable").expect("temp dir");
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let committee = fixture.committee();
+        let (consensus_chain, _record0, parent) =
+            chain_with_epoch0_outputs(&temp_dir, &committee, &chain).await;
+        // a cut-off save's append: output 4 in epoch 0's pack, the hint still (0, 3)
+        let output4 = make_test_output(&committee, 0, chain.clone(), 4, parent);
+        consensus_chain.current_pack().save_consensus_output(output4).await.unwrap();
+        consensus_chain.persist_current().await.unwrap();
+        assert_eq!(LatestConsensus::read_point(temp_dir.path()), (0, 3));
+        let slots = ["consensus_slot1", "consensus_slot2"].map(|name| temp_dir.path().join(name));
+        slots.iter().for_each(|slot| disk_model::track(slot));
+
+        tokio::time::timeout(Duration::from_secs(10), consensus_chain.raise_latest_to_pack())
+            .await
+            .expect("the raise returns")
+            .expect("raise");
+        // the slot write lands with or without the persist (only later without it): wait for it,
+        // so the power loss below cannot race it
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while LatestConsensus::read_point(temp_dir.path()) != (0, 4) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the raised slot is written");
+        slots.iter().for_each(|slot| disk_model::power_loss(slot));
+        slots.iter().for_each(|slot| disk_model::untrack(slot));
+        assert_eq!(
+            LatestConsensus::read_point(temp_dir.path()),
+            (0, 4),
+            "the raise survives a power loss"
+        );
+        consensus_chain.close().await;
+    }
+
+    /// The raise never names an output the pack could not make durable: with the tip ahead of the
+    /// hint and a pack that can no longer persist, it returns the persist's error and leaves the
+    /// hint where it was, in memory and in the slot files.
+    #[tokio::test]
+    async fn test_raise_latest_to_pack_keeps_the_hint_when_the_pack_cannot_persist() {
+        let temp_dir = TempDir::with_prefix("test_raise_unpersistable").expect("temp dir");
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let committee = fixture.committee();
+        let (consensus_chain, _record0, parent) =
+            chain_with_epoch0_outputs(&temp_dir, &committee, &chain).await;
+        consensus_chain.persist_current().await.unwrap();
+        // a cut-off save's append that lands after the caller's persist, on a pack whose syncs
+        // fail from here on
+        let output4 = make_test_output(&committee, 0, chain.clone(), 4, parent);
+        consensus_chain.current_pack().save_consensus_output(output4).await.unwrap();
+        consensus_chain.poison_current_pack_for_test();
+        assert_eq!(
+            consensus_chain.current_pack().latest_consensus_number().await.unwrap(),
+            4,
+            "the poisoned pack's tip is still readable"
+        );
+
+        let err =
+            tokio::time::timeout(Duration::from_secs(10), consensus_chain.raise_latest_to_pack())
+                .await
+                .expect("the raise returns")
+                .expect_err("a pack that cannot persist fails the raise");
+        // the tip read fails only with `SendFailed` (a closed pack); a failed sync is an IO error
+        assert!(matches!(err, ConsensusChainError::PackError(PackError::IO(_))), "{err}");
+        assert_eq!(consensus_chain.latest_consensus_number(), 3, "the hint is not raised");
+        assert_eq!(consensus_chain.latest_consensus_epoch(), 0);
+        assert_eq!(
+            LatestConsensus::read_point(temp_dir.path()),
+            (0, 3),
+            "the slot files keep the hint"
         );
     }
 

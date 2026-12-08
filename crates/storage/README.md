@@ -317,7 +317,11 @@ length from a pack handle but opens the data log by path, so it serves the file 
 the epoch ran meanwhile and the file is the handle's (same device and inode); otherwise it answers
 `StreamUnavailable` and the requester retries.
 `LatestConsensus` persists the tip `(epoch, number)` in double-buffered, CRC-checked
-`consensus_slot{1,2}` files — a non-authoritative hint; the pack files are ground truth.
+`consensus_slot{1,2}` files — a non-authoritative hint; the pack files are ground truth. A save moves
+the hint only after its append returns, so a save aborted in between leaves the pack one output ahead
+of the hint. `raise_latest_to_pack`, which the node calls once an epoch's tasks have ended, persists
+the pack and raises the hint to its tip (never over a static pack); `clamp_latest_to_pack` lowers a
+hint that is ahead of the pack at open.
 
 **Pack retention (invariant).** Packs are never pruned: no code deletes an `epoch-{N}` pack that
 holds outputs, but for one its own failed import just created (`db load-state` refuses a datadir

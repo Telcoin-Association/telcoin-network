@@ -668,7 +668,12 @@ where
     ///    failure that only a task masked by the epoch's shutdown saw. It runs before the leftover
     ///    drain: a save advances `latest_consensus_number` before its persist, and the drain
     ///    forwards every output up to that number, read back from the pack (reads ignore a failed
-    ///    sync), so without it an output whose persist failed could be executed.
+    ///    sync), so without it an output whose persist failed could be executed. Then that number
+    ///    is raised to the pack's tip (`raise_latest_to_pack`): a save the abort cut off after it
+    ///    handed its append to the blocking pool can still land in the pack, before or after this
+    ///    persist, and the raise persists the pack again before the number names that output. An
+    ///    append that lands only after the raise reads the tip stays past the number, and the
+    ///    leftover drain does not forward it.
     /// 2. On an exit without the boundary, drain leftover output to the engine; if the drain
     ///    reaches the boundary, close the epoch and write its [`EpochRecord`] here too. A gap in
     ///    the drained numbers is returned and stops the node before the engine gets past it.
@@ -696,6 +701,11 @@ where
             .persist_current()
             .await
             .wrap_err("the consensus pack can no longer make writes durable; stopping the node")?;
+        // a save the abort cut off can still have appended its output, leaving the latest number
+        // one behind the pack, and the leftover drain forwards only up to that number
+        self.consensus_chain.raise_latest_to_pack().await.wrap_err(
+            "the consensus pack's tip could not be read or made durable; stopping the node",
+        )?;
 
         // the epoch tables are cleared when a boundary was crossed, here or by the boundary arm
         let mut clear_tables_for_next_epoch = epoch_boundary_reached;
@@ -1546,6 +1556,7 @@ pub(super) mod tests {
         GenesisAccount, HeaderBuilder, ReputationScores, SolCall as _, WorkerId, B256,
         MIN_PROTOCOL_BASE_FEE, U256,
     };
+    use tokio::{sync::oneshot, task::JoinError};
 
     /// A node that can no longer write to one of its consensus stores stops rather than run
     /// another epoch on it: the probe passes on healthy stores and fails, naming the store, once
@@ -1717,6 +1728,143 @@ pub(super) mod tests {
             panic!("a pack that cannot persist must stop the node");
         };
         assert!(format!("{err:#}").contains("the consensus pack"), "{err:#}");
+        assert!(engine_rx.try_recv().is_err(), "nothing reaches the engine");
+        Ok(())
+    }
+
+    /// Save `output` to `chain` and abort the save once it has handed its pack append to the
+    /// blocking pool, as the epoch's teardown aborts the subscriber in the middle of a save, then
+    /// let the append run to its end. Returns the aborted save's join error.
+    ///
+    /// The save runs on a current-thread runtime of its own whose one blocking thread is held, so
+    /// the append waits in the pool's queue until the abort is over. The append still runs: a task
+    /// on the blocking pool is not cancelled with the task that awaits it.
+    async fn save_cut_off_after_its_append(
+        chain: ConsensusChain,
+        output: ConsensusOutput,
+    ) -> eyre::Result<JoinError> {
+        let (cut_tx, cut_rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .expect("a runtime for the save");
+            let cut = runtime.block_on(async move {
+                let (held_tx, held_rx) = oneshot::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let holder = tokio::task::spawn_blocking(move || {
+                    let _ = held_tx.send(());
+                    let _ = release_rx.recv();
+                });
+                held_rx.await.expect("the blocking thread is held");
+                let (polled_tx, polled_rx) = oneshot::channel();
+                let save = tokio::spawn(async move {
+                    let _ = polled_tx.send(());
+                    chain.save_consensus_output(output).await
+                });
+                // on a current-thread runtime this resumes only after the save's first poll, which
+                // runs until the save waits for its queued append: nothing in it awaits before that
+                polled_rx.await.expect("the save started");
+                save.abort();
+                let cut = save.await.expect_err("the save was aborted before its append returned");
+                release_tx.send(()).expect("the holder waits for its release");
+                holder.await.expect("the holder ends");
+                // one blocking thread runs its queue in order, so this no-op ends after the append
+                tokio::task::spawn_blocking(|| ()).await.expect("the append ran");
+                cut
+            });
+            let _ = cut_tx.send(cut);
+        });
+        Ok(tokio::time::timeout(Duration::from_secs(30), cut_rx).await??)
+    }
+
+    /// The epoch's teardown aborts the subscriber, and the abort can land in a save that already
+    /// handed its pack append to the blocking pool. The append still runs, so the output is in the
+    /// pack while the latest consensus number stays one behind it. `finish_epoch` raises that
+    /// number to the pack's tip before its leftover drain, so the drain forwards the output to the
+    /// engine and the epoch ends as a mode change with nothing left behind.
+    #[tokio::test]
+    async fn finish_epoch_forwards_an_output_whose_save_was_cut_off_after_its_append(
+    ) -> eyre::Result<()> {
+        let temp = TempDir::with_prefix("finish_epoch_cut_save")?;
+        let (mut manager, engine, reth_env, _tasks, committee) = manager_with_engine(&temp).await?;
+        let outputs: Vec<_> = (1..=4).map(|number| member_output_at(&committee, number)).collect();
+        let (to_engine, mut engine_rx) = mpsc::channel(8);
+        for output in &outputs[..3] {
+            manager.consensus_chain.save_consensus_output(output.clone()).await?;
+            manager.process_output(&to_engine, output.clone()).await?;
+        }
+        let forwarded: Vec<_> = std::iter::from_fn(|| engine_rx.try_recv().ok())
+            .map(|output| output.number())
+            .collect();
+        assert_eq!(forwarded, [1, 2, 3], "outputs 1 to 3 are saved and forwarded");
+
+        let cut =
+            save_cut_off_after_its_append(manager.consensus_chain.clone(), outputs[3].clone())
+                .await?;
+        assert!(cut.is_cancelled(), "the save of output 4 was aborted: {cut}");
+        assert_eq!(
+            manager.consensus_chain.latest_consensus_number(),
+            3,
+            "the aborted save did not raise the latest number"
+        );
+        let pack_latest = manager.consensus_chain.latest_consensus_header_from_pack(0).await?;
+        assert_eq!(pack_latest.map(|header| header.number), Some(4), "output 4 is in the pack");
+
+        let mode = tokio::time::timeout(
+            Duration::from_secs(30),
+            finish_mode_change(&mut manager, &engine, &reth_env, &to_engine, None),
+        )
+        .await??;
+        assert!(matches!(mode, RunEpochMode::ModeChange), "{mode:?}");
+        let received: Vec<_> = std::iter::from_fn(|| engine_rx.try_recv().ok())
+            .map(|output| (output.number(), output.consensus_header_hash()))
+            .collect();
+        assert_eq!(
+            received,
+            [(4, outputs[3].consensus_header_hash())],
+            "the leftover drain forwards output 4, and only it"
+        );
+        assert_eq!(manager.consensus_chain.latest_consensus_number(), 4);
+        let pack_latest = manager.consensus_chain.latest_consensus_header_from_pack(0).await?;
+        assert_eq!(pack_latest.map(|header| header.number), Some(4));
+        assert_eq!(manager.last_forwarded_consensus_number, 4);
+        Ok(())
+    }
+
+    /// The raise runs only after the pack persisted: a cut-off save on a pack that can no longer
+    /// persist stops the node with the latest number still behind the pack, so the number never
+    /// names an output the persist could not make durable.
+    #[tokio::test]
+    async fn finish_epoch_raises_the_latest_number_only_after_the_pack_persists() -> eyre::Result<()>
+    {
+        let temp = TempDir::with_prefix("finish_epoch_cut_save_poisoned")?;
+        let (mut manager, engine, reth_env, _tasks, committee) = manager_with_engine(&temp).await?;
+        let outputs: Vec<_> = (1..=4).map(|number| member_output_at(&committee, number)).collect();
+        for output in &outputs[..3] {
+            manager.consensus_chain.save_consensus_output(output.clone()).await?;
+        }
+        let cut =
+            save_cut_off_after_its_append(manager.consensus_chain.clone(), outputs[3].clone())
+                .await?;
+        assert!(cut.is_cancelled(), "the save of output 4 was aborted: {cut}");
+        assert_eq!(manager.consensus_chain.latest_consensus_number(), 3);
+        manager.consensus_chain.poison_current_pack_for_test();
+
+        let (to_engine, mut engine_rx) = mpsc::channel(8);
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            finish_mode_change(&mut manager, &engine, &reth_env, &to_engine, None),
+        )
+        .await?;
+        let Err(err) = result else { panic!("a pack that cannot persist must stop the node") };
+        assert!(format!("{err:#}").contains("can no longer make writes durable"), "{err:#}");
+        assert_eq!(
+            manager.consensus_chain.latest_consensus_number(),
+            3,
+            "the number is not raised over a failed persist"
+        );
         assert!(engine_rx.try_recv().is_err(), "nothing reaches the engine");
         Ok(())
     }

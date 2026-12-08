@@ -2050,7 +2050,11 @@ where
     /// read and without a wait. The caller holds a sync-stream permit, so a wait here would hold
     /// that permit while it waits. The requester retries the output (with its own backoff) at
     /// another peer. The storage layer saves an output before it advances the latest consensus
-    /// number, so this check never hides a saved output.
+    /// number, so an output can be in the pack and still past that number for a while. That
+    /// happens during its save, for instance, and after the epoch's teardown cut its save off:
+    /// until the epoch manager's `finish_epoch` raises the number to the pack's tip, or, where that
+    /// raise does not run or misses the output, until a later save reaches it or the restart's
+    /// replay saves it again. The requester's retry covers that window.
     pub(super) async fn consensus_output_bytes(
         &self,
         number: u64,
