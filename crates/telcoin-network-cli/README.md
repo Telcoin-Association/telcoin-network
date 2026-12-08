@@ -562,6 +562,7 @@ Enable the HTTP and WebSocket RPC servers with `--http` and `--ws`. By default, 
 | `--rpc.txfeecap`                         | `0` (no cap)          | Max transaction fee via RPC (0 = no cap)                        |
 | `--forward-txs`                          | none                  | Forward `eth_sendRawTransaction` and `eth_sendRawTransactionSync` to an ordered failover list of validator RPC targets instead of the local pool. Env: `TN_FORWARD_TXS`. See [Public RPC nodes](../../docs/src/getting-started/public-rpc-nodes.md) |
 | `--sanitize-txs`                         | `false`               | Decode each transaction, recover its signer, and check the transaction type and chain id before forwarding (requires `--forward-txs`). See [Public RPC nodes](../../docs/src/getting-started/public-rpc-nodes.md#sanitizing-submissions) |
+| `--forward-txs-mirror`                   | `false`               | After a target accepts a forwarded transaction, also insert it into this node's pool, so `eth_getTransactionByHash` and the `pending` nonce see it before it executes; the copy is never batched or forwarded again (requires `--forward-txs`). See [Public RPC nodes](../../docs/src/getting-started/public-rpc-nodes.md#pool-mirror) |
 
 ### available RPC namespaces
 

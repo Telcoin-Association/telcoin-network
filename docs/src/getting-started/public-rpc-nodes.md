@@ -14,7 +14,7 @@ With `--forward-txs`, the client waits for the validator's verdict, and the vali
 The node replaces the two submission methods on every transport that serves the `eth` namespace: HTTP, WebSocket and IPC.
 Every other method is served locally, as on any observer.
 
-- `eth_sendRawTransaction`: the node runs its local checks (the `--rpc.txfeecap` guard, plus the [sanitize checks](#sanitizing-submissions) when enabled), then sends the client's bytes to the first target as `eth_sendRawTransaction`. The target's hash or error object goes back to the client. The node's own transaction pool is never touched.
+- `eth_sendRawTransaction`: the node runs its local checks (the `--rpc.txfeecap` guard, plus the [sanitize checks](#sanitizing-submissions) when enabled), then sends the client's bytes to the first target as `eth_sendRawTransaction`. The target's hash or error object goes back to the client. The node's own transaction pool is not touched unless the [pool mirror](#pool-mirror) is on.
 - `eth_sendRawTransactionSync`: the node runs the same checks, forwards a plain `eth_sendRawTransaction`, then waits up to 30 seconds for the transaction's receipt on its own chain. The validator only ever receives `eth_sendRawTransaction`, so a client cannot hold a validator connection open for the confirmation wait.
 
 ## Validator side
@@ -49,6 +49,7 @@ Over plain `http://` those credentials travel in cleartext too.
 | --- | --- | --- |
 | `--forward-txs <TARGET[,TARGET...]>` | none | Comma-separated, ordered failover list of validator RPC targets. Also read from `TN_FORWARD_TXS`. |
 | `--sanitize-txs` | `false` | Decode and check each transaction locally before forwarding. Requires `--forward-txs`. |
+| `--forward-txs-mirror` | `false` | After a target accepts a transaction, also insert it into this node's pool (see [Pool mirror](#pool-mirror)). Requires `--forward-txs`. |
 
 The list is one value.
 Passing `--forward-txs` twice is an error rather than a merge.
@@ -70,7 +71,7 @@ A malformed list stops the node at startup.
 The error names the faulty entry by its position in the list, but the command-line parser also quotes the whole value it refused, whether it came from the flag or from `TN_FORWARD_TXS`.
 A list that carries `user:password@` credentials therefore prints them to stderr, so keep that output out of shared logs and support tickets.
 The node does not dial any target at startup, so an unreachable target does not stop it; the first submission that reaches it fails over.
-At startup the node logs one `info` line, `forwarding raw transaction submissions`, with the number of targets and the sanitize setting.
+At startup the node logs one `info` line, `forwarding raw transaction submissions`, with the number of targets and the sanitize and mirror settings.
 The node's own log lines and its metrics name a target by its index in the list, never by its URL, and no client response names a target at all.
 The HTTP library underneath does log the address it dials: each new connection to a target writes `connecting to <ip:port>` and `connected to <ip:port>` at `debug`.
 The default `--log.file.filter debug` puts those lines in the node's log file, and stdout carries them too whenever it logs at `debug`, through `-vvvv` or a `RUST_LOG` that enables `debug`.
@@ -168,6 +169,21 @@ Sanitizing costs one decode and one signature recovery per submission on the pub
 In return the validator receives only well-formed, signed transactions of an allowed type for this chain.
 Turn it on for any node that faces the internet.
 
+## Pool mirror
+
+By default a forwarded transaction never enters the public node's pool, so the node cannot report it until it executes (see [Limitations](#limitations)).
+With `--forward-txs-mirror`, each transaction a target accepts is also inserted into the pool of the worker lane that took the submission.
+`eth_getTransactionByHash` then returns it, with a `null` block number, and `eth_getTransactionCount` with the `pending` tag counts it, before it executes.
+
+- The copy is made only after a target returns a hash. A transaction that a target refuses, including with `already known`, or that no target answers for, never reaches the pool, so a spammer cannot fill the pool through it.
+- The insert runs in the background, so the client's answer is not delayed. It costs one decode and one signature recovery per accepted transaction, even with `--sanitize-txs` off.
+- A newly accepted transaction replaces an earlier copy with the same sender and nonce, even without the fee bump a replacement normally needs: the target accepted the new one, so the old copy is stale.
+- An insert can fail for other reasons, for example when the node's pool is full or its chain lags the validator's. The failure is logged at `debug` under `tn::rpc::forward` and nothing else happens: the validator already holds the transaction.
+- The copy is a private transaction. The public node's batch builder never packs a private transaction while `--forward-txs` is set, so the copy is never sent to a validator a second time, even if the node later joins the committee.
+- A private transaction is never announced, so `eth_subscribe` with `newPendingTransactions` and `eth_newPendingTransactionFilter` on the public node do not report the copy. Read it with `eth_getTransactionByHash` or the `pending` nonce instead.
+- The copy leaves the pool when the transaction executes. If it never executes, it expires after `--txpool.lifetime` (default 3 hours), whether or not it is pending; other pool transactions expire that way only while they are parked.
+- The copy counts toward the pool's limits like any other transaction, including the per-sender slot limit.
+
 ## Errors
 
 | Situation | Client receives |
@@ -195,7 +211,8 @@ If the retry lands on a different validator, both may hold the transaction; it s
 
 ## Limitations
 
-- A forwarded transaction is not in the public node's pool. Until it executes, `eth_getTransactionByHash` on that node returns `null` for it, and `eth_getTransactionCount` with the `pending` tag does not count it. A wallet that takes its next nonce from the `pending` count on the same node reuses a nonce when it sends a second transaction before the first executes, so send several transactions in a row only from a client that tracks its own nonces.
+- Without `--forward-txs-mirror`, a forwarded transaction is not in the public node's pool. Until it executes, `eth_getTransactionByHash` on that node returns `null` for it, and `eth_getTransactionCount` with the `pending` tag does not count it. A wallet that takes its next nonce from the `pending` count on the same node reuses a nonce when it sends a second transaction before the first executes, so send several transactions in a row only from a client that tracks its own nonces, or turn on the [pool mirror](#pool-mirror).
+- With `--forward-txs-mirror`, the copy sits in the pool of the worker lane that took the submission, so only that lane's `pending` count sees it. A transaction whose insert failed is missing on the public node, as without the mirror. A copy of a transaction the validator later dropped stays visible on the public node until it expires, or until a target accepts another transaction with the same sender and nonce through this node.
 - `eth_sendTransaction` is not forwarded. It fails with `unknown account`, as on every Telcoin Network node (see [eth\_sendTransaction](../rpc-methods/eth_sendtransaction.md)).
 - Every worker lane on the public node forwards to the same list, and a target is the validator's worker 0 endpoint, so the validator's worker 0 receives every forwarded transaction.
 - On a public node with several workers, lane `k`'s `eth_gasPrice` quotes worker `k`'s base fee, but the transaction lands on the validator's worker 0 lane, whose base fee may differ. A transaction priced for lane `k` can sit below worker 0's base fee: the client receives a hash, and `eth_sendRawTransactionSync` times out.
@@ -241,8 +258,3 @@ Two other designs were considered.
 A gateway process in front of the observer would put a buffering HTTP/1-only hop in front of every read, with no WebSocket and no HTTP/2, and it would need its own signer recovery, request routing, batch splitting and TLS client.
 A separate public-RPC binary would duplicate both the gateway and the node.
 Forwarding inside the node changes only the two submission methods, keeps reads on HTTP, WebSocket and IPC exactly as before, reuses the fee-cap guard and the node's decode helpers, and runs as one process per public node.
-
-## Possible extension
-
-An opt-in pool mirror could also insert each forwarded transaction into the public node's own pool, without that pool forwarding it a second time, so `eth_getTransactionByHash` and the `pending` nonce on the public node see it before it executes.
-It is not built.

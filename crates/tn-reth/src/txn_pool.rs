@@ -25,6 +25,9 @@
 //! - The minimal protocol fee default is `MIN_PROTOCOL_BASE_FEE` (seeded by `init_reth_defaults` as
 //!   well) instead of reth's 7 wei, so the pool refuses a fee cap below the protocol's minimum base
 //!   fee.
+//! - Private-origin transactions are `--forward-txs-mirror` copies of transactions a validator
+//!   already accepted. A forwarding node's batch builder never packs them, and unlike reth they
+//!   expire after `--txpool.lifetime` in every subpool, pending included.
 //! - Blob (EIP-4844) transactions are unsupported in batches: the batch builder strips them via
 //!   [`TxPool::remove_eip4844_txs`] (removes descendants and deletes sidecars from the blob store),
 //!   and every canonical pool update — `process_canon_state_update` here and the batch builder's
@@ -50,7 +53,7 @@ use reth_transaction_pool::{
     blobstore::DiskFileBlobStore,
     error::{
         Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
-        PoolError, PoolTransactionError,
+        PoolError, PoolErrorKind, PoolTransactionError,
     },
     AddedTransactionOutcome, BestTransactions, BlockInfo as RethBlockInfo, CanonicalStateUpdate,
     EthPooledTransaction, EthTransactionPool, PoolSize, PoolTransaction, PoolUpdateKind,
@@ -66,7 +69,7 @@ use std::{
 use tn_types::{
     gas_accumulator::BaseFeeContainer, min_batch_size, Address, BlockBody, BlsPublicKey,
     Decodable2718 as _, EnvKzgSettings, Recovered, SealedBlock, SealedHeader, TaskError,
-    TaskSpawner, TransactionSigned, TxHash, U256,
+    TaskSpawner, TransactionSigned, TransactionTrait as _, TxHash, U256,
 };
 use tokio::{task::JoinError, time::MissedTickBehavior};
 use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream, IntervalStream};
@@ -411,23 +414,35 @@ impl WorkerTxPool {
         });
     }
 
-    /// Remove expired queued and basefee transactions using the pool's configured lifetime.
+    /// Remove expired queued and basefee transactions, and expired private transactions from
+    /// every subpool, using the pool's configured lifetime.
     ///
     /// Reth timestamps admission with `std::time::Instant`; accepting `now` explicitly
-    /// keeps boundary tests deterministic. Local and private origins retain reth's
-    /// exemption unless `--txpool.nolocals` is set. Blob transactions cannot enter this pool.
+    /// keeps boundary tests deterministic. Local origins retain reth's exemption unless
+    /// `--txpool.nolocals` is set. Blob transactions cannot enter this pool.
+    ///
+    /// Private transactions differ from reth here on purpose. The only private transactions are
+    /// `--forward-txs-mirror` copies of transactions a validator already holds
+    /// ([`Self::add_forwarded_private`]). The batch builder never packs them, so a copy the
+    /// validator dropped would otherwise stay pending here until its sender's nonce moved on,
+    /// and keep raising this node's `pending` nonce for that sender. Reth exempts private
+    /// transactions from this sweep; TN expires them, pending ones included, after the same
+    /// lifetime.
     fn evict_stale_transactions(&self, now: Instant) {
         let config = self.0.config();
-        let stale = self
+        let expired = |tx: &Arc<PoolTxn>| {
+            now.saturating_duration_since(tx.timestamp) >= config.max_queued_lifetime
+        };
+        let parked = self.0.queued_transactions().into_iter().filter(|tx| {
+            (!tx.origin.is_local() || config.local_transactions_config.no_exemptions) && expired(tx)
+        });
+        // queued and pending are disjoint, so no hash is listed twice
+        let mirrored = self
             .0
-            .queued_transactions()
+            .get_pending_transactions_by_origin(TransactionOrigin::Private)
             .into_iter()
-            .filter(|tx| {
-                (tx.origin.is_external() || config.local_transactions_config.no_exemptions)
-                    && now.saturating_duration_since(tx.timestamp) >= config.max_queued_lifetime
-            })
-            .map(|tx| *tx.hash())
-            .collect();
+            .filter(expired);
+        let stale = parked.chain(mirrored).map(|tx| *tx.hash()).collect();
         let removed = self.0.remove_transactions(stale);
         RETH_METRICS.record_txpool_expired_transactions(removed.len());
     }
@@ -1001,6 +1016,51 @@ impl WorkerTxPool {
         self.0.add_transaction(TransactionOrigin::External, eth_tx).await
     }
 
+    /// Insert the signed bytes of a transaction a `--forward-txs` target accepted, as
+    /// [`TransactionOrigin::Private`] (`--forward-txs-mirror`).
+    ///
+    /// The copy serves this node's reads only. On a forwarding node the batch builder never packs
+    /// a private transaction ([`BestTxns::forwarded_private`]), so neither a batch nor the
+    /// observer forwarder (`forward.rs`) sends it a second time. Canonical updates remove it once
+    /// it executes, and [`Self::evict_stale_transactions`] expires it after `--txpool.lifetime`
+    /// whichever subpool it sits in. Reth gives a private transaction none of the exemptions a
+    /// local one gets (`LocalTransactionConfig::is_local` keys on `Local` only), so the
+    /// per-sender slot limit and pool eviction apply to it as to any external one.
+    ///
+    /// A private copy already pooled at the same sender and nonce is stale: the target just
+    /// accepted a different transaction there. When the pool refuses the insert as an
+    /// underpriced replacement of such a copy, the copy is removed and the insert retried, so
+    /// this node does not serve the old transaction and its nonce until `--txpool.lifetime`. A
+    /// conflicting transaction of any other origin stays, and the refusal is returned.
+    pub(crate) async fn add_forwarded_private(
+        &self,
+        bytes: &[u8],
+    ) -> eyre::Result<AddedTransactionOutcome> {
+        let recovered = recover_raw_transaction(bytes)?;
+        let hash = *recovered.hash();
+        let eth_tx = EthPooledTransaction::try_from_consensus(recovered)
+            .map_err(|_| PoolError::other(hash, "Failed to create pooled tx".to_string()))?;
+        let (sender, nonce) = (eth_tx.sender(), eth_tx.nonce());
+        match self.0.add_transaction(TransactionOrigin::Private, eth_tx.clone()).await {
+            Err(error) if matches!(error.kind, PoolErrorKind::ReplacementUnderpriced) => {
+                let stale = self
+                    .0
+                    .get_transaction_by_sender_and_nonce(sender, nonce)
+                    .filter(|pooled| pooled.origin.is_private())
+                    .ok_or(error)?;
+                debug!(
+                    target: "tn::rpc::forward",
+                    stale = ?stale.hash(),
+                    accepted = ?hash,
+                    "replacing a stale mirror copy at the accepted transaction's nonce"
+                );
+                self.0.remove_transactions(vec![*stale.hash()]);
+                Ok(self.0.add_transaction(TransactionOrigin::Private, eth_tx).await?)
+            }
+            added => Ok(added?),
+        }
+    }
+
     /// Adds a local (NOT external) transaction to the pool and subscribes to transaction events.
     pub async fn add_transaction_and_subscribe_local(
         &self,
@@ -1017,6 +1077,16 @@ impl WorkerTxPool {
     /// Retrieve the pool size stats for the pool.
     pub fn pool_size(&self) -> PoolSize {
         self.0.pool_size()
+    }
+
+    /// The number of private transactions in the pending subpool.
+    ///
+    /// Walks the whole pending subpool. On a node that forwards its RPC submissions the private
+    /// transactions are `--forward-txs-mirror` copies that the batch builder never packs, so the
+    /// builder subtracts them from [`Self::pool_size`]'s pending count on each wake. Only such a
+    /// node calls this, and its pool holds little besides the copies.
+    pub fn pending_private_count(&self) -> usize {
+        self.0.get_pending_transactions_by_origin(TransactionOrigin::Private).len()
     }
 
     /// The shared window of transactions seen inside a validated peer batch.
@@ -1162,6 +1232,16 @@ impl BestTxns {
             &InvalidPoolTransactionError::Other(Box::new(PeerBatchDeferred)),
         );
     }
+
+    /// Skip a `--forward-txs-mirror` copy of a transaction a validator already accepted.
+    ///
+    /// Like [`Self::peer_deferred`], this skips the sender's later nonces for this build and is
+    /// not a rejection: the transaction stays in the pool for this node's reads until it
+    /// executes or expires.
+    pub fn forwarded_private(&mut self, pool_tx: &Arc<PoolTxn>) {
+        self.inner
+            .mark_invalid(pool_tx, &InvalidPoolTransactionError::Other(Box::new(ForwardedPrivate)));
+    }
 }
 
 /// The pool error reported when the builder skips a transaction already packed by a validated
@@ -1181,6 +1261,32 @@ impl std::fmt::Display for PeerBatchDeferred {
 impl std::error::Error for PeerBatchDeferred {}
 
 impl PoolTransactionError for PeerBatchDeferred {
+    fn is_bad_transaction(&self) -> bool {
+        false
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// The pool error reported when the builder of a forwarding node skips a private transaction, a
+/// `--forward-txs-mirror` copy of one a validator already accepted.
+///
+/// A local scheduling decision like [`PeerBatchDeferred`]: `is_bad_transaction` is false, so
+/// nothing is penalized and the transaction stays in the pool.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ForwardedPrivate;
+
+impl std::fmt::Display for ForwardedPrivate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "transaction skipped: a forwarding node's local copy is never batched")
+    }
+}
+
+impl std::error::Error for ForwardedPrivate {}
+
+impl PoolTransactionError for ForwardedPrivate {
     fn is_bad_transaction(&self) -> bool {
         false
     }
@@ -1725,6 +1831,59 @@ mod tests {
             destination.get(&hash).map(|transaction| transaction.origin),
             Some(TransactionOrigin::Private)
         );
+        Ok(())
+    }
+
+    /// A mirror insert at the sender and nonce of an older private copy replaces the copy, even
+    /// without the price bump a replacement needs, since a target accepted the new transaction.
+    /// A conflicting transaction of another origin is not a copy: it stays and the insert fails.
+    #[tokio::test]
+    async fn forwarded_private_replaces_a_stale_private_copy() -> eyre::Result<()> {
+        let tmp_dir = TempDir::new()?;
+        let tasks = TaskManager::default();
+        let mut factory = TransactionFactory::new();
+        let (chain, _env, pool) = funded_pool_for_test(&factory, &tmp_dir, &tasks);
+        // same fee cap at the same nonce: the pool refuses the second as an underpriced
+        // replacement
+        let mut transfer = |nonce: u64, value: u64| {
+            factory.set_nonce(nonce);
+            factory.create_eip1559_encoded(
+                chain.clone(),
+                None,
+                u128::from(MIN_PROTOCOL_BASE_FEE),
+                Some(Address::ZERO),
+                U256::from(value),
+                Bytes::new(),
+            )
+        };
+        let (stale, accepted) = (transfer(0, 100), transfer(0, 200));
+        let (external, refused) = (transfer(1, 300), transfer(1, 400));
+
+        let stale_hash = pool.add_forwarded_private(&stale).await?.hash;
+        let accepted_hash = pool.add_forwarded_private(&accepted).await?.hash;
+        assert!(pool.get(&stale_hash).is_none(), "the stale copy must be replaced");
+        assert_eq!(
+            pool.get(&accepted_hash).map(|pooled| pooled.origin),
+            Some(TransactionOrigin::Private)
+        );
+
+        let external_hash = pool
+            .add_recovered_transaction_external(recover_raw_transaction(&external)?)
+            .await?
+            .hash;
+        let error = pool
+            .add_forwarded_private(&refused)
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("an external transaction at the nonce must stay"))?;
+        assert!(
+            error
+                .downcast_ref::<PoolError>()
+                .is_some_and(|error| matches!(error.kind, PoolErrorKind::ReplacementUnderpriced)),
+            "{error:?}"
+        );
+        assert!(pool.get(&external_hash).is_some());
+        assert_eq!(pool.pool_size().pending, 2);
         Ok(())
     }
 

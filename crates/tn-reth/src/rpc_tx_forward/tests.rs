@@ -662,7 +662,7 @@ async fn test_forward_metrics_count_outcomes() -> eyre::Result<()> {
     relay.submit(&raw_tx()).await.expect("second target accepts");
     forwarder(&[&rejecting.url])?.submit(&raw_tx()).await.expect_err("upstream error");
     forwarder(&[&closed])?.submit(&raw_tx()).await.expect_err("unavailable");
-    let handler = EthSubmitForwarded::new((), Arc::new(relay), TxFeeCapWei::new(1));
+    let handler = EthSubmitForwarded::new((), Arc::new(relay), TxFeeCapWei::new(1), None);
     handler.local_check(b"not a transaction").expect_err("over the cap check");
 
     let counters = Counters::take(&snapshotter);

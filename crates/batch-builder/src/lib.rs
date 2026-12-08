@@ -17,7 +17,7 @@
 // it tests
 #![allow(unused_crate_dependencies)]
 
-pub use batch::{build_batch, BatchBuilderOutput};
+pub use batch::{build_batch, BatchBuilderOutput, PrivateTxPolicy};
 use error::{BatchBuilderError, BatchBuilderResult};
 use futures_util::{future::OptionFuture, FutureExt as _, Stream, StreamExt};
 use std::{
@@ -251,6 +251,9 @@ pub struct BatchBuilder {
     arrivals: Arrivals,
     /// The fill delay armed by the first arrival at an idle builder, `None` while disarmed.
     fill_delay: Option<Pin<Box<Sleep>>>,
+    /// Whether builds skip private transactions: they do on a node that forwards its RPC
+    /// submissions (`--forward-txs`), whose private transactions are mirror copies.
+    private_txs: PrivateTxPolicy,
 }
 
 impl BatchBuilder {
@@ -291,6 +294,7 @@ impl BatchBuilder {
             refusal_backoff: None,
             arrivals,
             fill_delay: None,
+            private_txs: PrivateTxPolicy::for_node(reth_env.forwards_transactions()),
         })
     }
 
@@ -316,6 +320,7 @@ impl BatchBuilder {
         let (result, done) = oneshot::channel();
         let worker_id = self.worker_id;
         let base_fee = self.base_fee;
+        let private_txs = self.private_txs;
         let metrics = self.metrics.clone();
         let build_counters = self.build_counters.clone();
 
@@ -328,8 +333,8 @@ impl BatchBuilder {
             let (ack, rx) = oneshot::channel();
 
             // this is safe to call without a semaphore bc it's held as a single `Option`
-            let BatchBuilderOutput { batch, mined_transactions, changed_accounts, peer_deferred, unpackable, stats } =
-                match batch::spawn_batch_build(build_args, worker_id, base_fee).await {
+            let BatchBuilderOutput { batch, mined_transactions, changed_accounts, peer_deferred, unpackable, private_skipped, stats } =
+                match batch::spawn_batch_build(build_args, worker_id, base_fee, private_txs).await {
                     Ok(output) => output,
                     Err(e) => {
                         error!(target: "worker::batch_builder", ?e, "blocking batch build failed");
@@ -356,6 +361,7 @@ impl BatchBuilder {
                     target: "worker::batch_builder",
                     peer_deferred,
                     unpackable,
+                    private_skipped,
                     "transaction selection produced an empty batch; sealing nothing"
                 );
                 result.send(Ok(BuildOutcome::Empty)).err().into_iter().for_each(|e| {
@@ -475,6 +481,20 @@ impl BatchBuilder {
 /// If the broadcast stream is closed, the engine will attempt to execute all remaining tasks and
 /// any output that is queued.
 impl BatchBuilder {
+    /// The pending transactions a build could pack, out of the pool's `pending` count.
+    ///
+    /// Under [`PrivateTxPolicy::Skip`] every build skips the pending private transactions
+    /// (mirror copies), so counting them would open the build gate for builds that come back
+    /// empty, on every canonical update and tick while a copy waits to execute, and would show
+    /// them on the pending-pool gauge as work the builder has. Counting them walks the pending
+    /// subpool, which only a forwarding node pays for.
+    fn buildable_pending(&self, pending: usize) -> usize {
+        match self.private_txs {
+            PrivateTxPolicy::Pack => pending,
+            PrivateTxPolicy::Skip => pending.saturating_sub(self.pool.pending_private_count()),
+        }
+    }
+
     /// True while a refusal backoff is live and its delay has not yet passed.
     ///
     /// This is the build gate's view of the backoff: the periodic delay tick keeps waking the
@@ -561,7 +581,7 @@ impl BatchBuilder {
             // refresh the pending-pool gauge on every wake, gated or not: operators watch it
             // exactly while a backoff or an in-flight build is holding the gate closed
             let pool_size = self.pool.pool_size();
-            let pending = pool_size.pending;
+            let pending = self.buildable_pending(pool_size.pending);
             self.metrics.pending_pool_transactions.set(pending as f64);
             // nothing is left to retry, so the next arrival arms the fill delay again instead of
             // waiting out a stale hold for the tick. Checked on every pass, gated or not: the
@@ -1958,7 +1978,8 @@ mod tests {
                             beneficiary: Address::ZERO,
                             epoch: 0,
                         };
-                        let output = build_batch(args, 3, MIN_PROTOCOL_BASE_FEE);
+                        let output =
+                            build_batch(args, 3, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
                         let batch = output.batch.seal_slow();
                         digests.push(batch.digest().to_string());
                         let trigger =
@@ -2403,6 +2424,188 @@ mod tests {
             assert!(waited >= SHORT_TICK, "rebuilt {waited:?} after the failure, before the tick");
             assert_eq!(hashes(&batch), vec![first, second]);
             assert_eq!(wakes(&capture), ["arrival", "tick"]);
+
+            ack.send(Err(BlockSealError::FatalDBFailure)).unwrap();
+            assert_matches!(builder.await.unwrap(), Err(BatchBuilderError::FatalDBFailure));
+        }
+    }
+
+    /// The build gate on a forwarding node: its pending private transactions are mirror copies
+    /// that every build skips, so they neither open the gate nor count on the pending gauge.
+    mod private_gate {
+        use super::{batch_built_line::Capture, *};
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+        use std::collections::VecDeque;
+        use tn_types::{
+            repack_monitor::RepackMonitor, Batch, CertifiedBatch, EpochSeedChainValue,
+            ReputationScores,
+        };
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        /// A batch delay short enough that several ticks pass in each wait below.
+        const TICK: Duration = Duration::from_millis(100);
+
+        /// The builds the run loop started that selected nothing.
+        fn empty_builds(capture: &Capture) -> usize {
+            capture
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| {
+                    event.field("message")
+                        == Some("transaction selection produced an empty batch; sealing nothing")
+                })
+                .count()
+        }
+
+        /// The pending-pool gauge's last value, `None` while it is unregistered.
+        fn pending_gauge(snapshotter: &Snapshotter) -> Option<f64> {
+            snapshotter.snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| match value
+            {
+                DebugValue::Gauge(gauge)
+                    if key.key().name() == "tn_batch_builder.pending_pool_transactions" =>
+                {
+                    Some(gauge.0)
+                }
+                _ => None,
+            })
+        }
+
+        /// Execute block 1 carrying `transactions` and wait for the pool to apply it.
+        async fn execute_block_1(
+            reth_env: &RethEnv,
+            chain: &Arc<RethChainSpec>,
+            txpool: &WorkerTxPool,
+            transactions: Vec<Vec<u8>>,
+        ) {
+            let batch = Batch {
+                transactions,
+                epoch: 0,
+                beneficiary: Address::ZERO,
+                base_fee_per_gas: MIN_PROTOCOL_BASE_FEE,
+                worker_id: 0,
+                received_at: None,
+            };
+            let output = ConsensusOutput::new(
+                CommittedSubDag::new(
+                    vec![Certificate::default()],
+                    Certificate::default(),
+                    0,
+                    ReputationScores::default(),
+                    None,
+                    EpochSeedChainValue::genesis_placeholder(),
+                ),
+                ConsensusHeaderDigest::default(),
+                0,
+                false,
+                VecDeque::from([batch.clone().seal_slow().digest()]),
+                vec![CertifiedBatch { address: Address::ZERO, batches: vec![batch] }],
+            );
+            let args = BuildArguments::new(reth_env.clone(), output, chain.sealed_genesis_header());
+            let (engine_update_tx, _engine_update_rx) = tokio::sync::mpsc::channel(64);
+            let block_1 = tokio::task::spawn_blocking(move || {
+                execute_consensus_output(
+                    args,
+                    GasAccumulator::default(),
+                    RepackMonitor::default(),
+                    engine_update_tx,
+                )
+                .expect("output executed")
+            })
+            .await
+            .unwrap();
+            assert_eq!(block_1.number, 1);
+            tn_test_utils::wait_until(Duration::from_secs(5), "pool applies block 1", || async {
+                Ok(txpool.block_info().last_seen_block_number == 1)
+            })
+            .await
+            .unwrap();
+        }
+
+        /// A forwarding node (`PrivateTxPolicy::Skip`) whose pool holds only mirror copies
+        /// starts no build on its ticks or on a canonical update, and its pending gauge reads
+        /// zero. A builder that packs private transactions builds from the same pool.
+        #[tokio::test]
+        async fn mirror_copies_alone_start_no_build_on_a_forwarding_node() {
+            let capture = Capture::default();
+            let _guard = tracing::subscriber::set_default(capture.clone());
+            let tmp_dir = TempDir::new().unwrap();
+            let TestTools { mut tx_factory, execution_components, task_manager } =
+                get_test_tools(tmp_dir.path());
+            let TestExecutionComponents { reth_env, txpool, chain } = execution_components;
+
+            // two copies from one sender: block 1 executes the first, the second stays pending
+            let copies: Vec<Vec<u8>> = (0..2)
+                .map(|_| {
+                    tx_factory.create_eip1559_encoded(
+                        chain.clone(),
+                        None,
+                        u128::from(MIN_PROTOCOL_BASE_FEE),
+                        Some(Address::ZERO),
+                        U256::from(10),
+                        Bytes::new(),
+                    )
+                })
+                .collect();
+            for copy in &copies {
+                tx_factory.submit_private_tx_to_pool(copy, &txpool).await;
+            }
+            assert_eq!(txpool.pool_size().pending, 2);
+            assert_eq!(txpool.pending_private_count(), 2);
+
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let (to_worker, mut from_batch_builder) = tokio::sync::mpsc::channel(2);
+            let mut batch_builder = ::metrics::with_local_recorder(&recorder, || {
+                BatchBuilder::new(
+                    &reth_env,
+                    txpool.clone(),
+                    to_worker,
+                    Address::ZERO,
+                    TICK,
+                    task_manager.get_spawner(),
+                    0,
+                    MIN_PROTOCOL_BASE_FEE,
+                    0,
+                )
+            })
+            .expect("batch builder");
+            // the test env does not forward, so set the policy a `--forward-txs` node gets
+            batch_builder.private_txs = PrivateTxPolicy::Skip;
+            let builder = tokio::spawn(batch_builder.run());
+
+            tokio::time::sleep(TICK * 5).await;
+            execute_block_1(&reth_env, &chain, &txpool, vec![copies[0].clone()]).await;
+            tokio::time::sleep(TICK * 5).await;
+
+            assert_eq!(empty_builds(&capture), 0, "mirror copies alone started builds");
+            assert_matches!(from_batch_builder.try_recv(), Err(TryRecvError::Empty));
+            assert_eq!(pending_gauge(&snapshotter), Some(0.0));
+            assert_eq!(txpool.pool_size().pending, 1, "the second copy is still pending");
+            builder.abort();
+
+            // polarity control: a node that does not forward packs the remaining copy
+            let (to_worker, mut from_batch_builder) = tokio::sync::mpsc::channel(2);
+            let batch_builder = BatchBuilder::new(
+                &reth_env,
+                txpool.clone(),
+                to_worker,
+                Address::ZERO,
+                TICK,
+                task_manager.get_spawner(),
+                0,
+                MIN_PROTOCOL_BASE_FEE,
+                0,
+            )
+            .expect("batch builder");
+            assert_eq!(batch_builder.private_txs, PrivateTxPolicy::Pack);
+            let builder = tokio::spawn(batch_builder.run());
+            let (batch, ack) = timeout(Duration::from_secs(5), from_batch_builder.recv())
+                .await
+                .expect("a packing builder builds from the copies")
+                .expect("worker channel open");
+            assert_eq!(batch.batch().transactions(), &copies[1..]);
 
             ack.send(Err(BlockSealError::FatalDBFailure)).unwrap();
             assert_matches!(builder.await.unwrap(), Err(BatchBuilderError::FatalDBFailure));

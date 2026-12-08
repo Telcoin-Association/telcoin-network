@@ -113,7 +113,7 @@ pub use reth_tracing::Layers;
 pub use reth_transaction_pool::{
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind, PoolTransactionError},
     identifier::{SenderId, SenderIdentifiers},
-    BestTransactions, EthPooledTransaction,
+    BestTransactions, EthPooledTransaction, TransactionOrigin,
 };
 /// tn-lmdb's gap fill setting (`--db.gap-fill`, [`RethConfig::db_gap_fill`]): off, a width in
 /// pages, or `auto`.

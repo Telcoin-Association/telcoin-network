@@ -132,6 +132,9 @@ pub(crate) struct TxForwarder {
     last_unavailable_warn_ms: AtomicU64,
     /// Whether the "set on a committee member" warning has been logged.
     committee_warned: AtomicBool,
+    /// `--forward-txs-mirror`: whether each worker's submission handler copies an accepted
+    /// transaction into its own pool.
+    mirror: bool,
 }
 
 impl TxForwarder {
@@ -173,12 +176,25 @@ impl TxForwarder {
             started: Instant::now(),
             last_unavailable_warn_ms: AtomicU64::new(NEVER),
             committee_warned: AtomicBool::new(false),
+            mirror: false,
         })
     }
 
     /// The `--sanitize-txs` checks, or `None` when the precheck is the fee cap alone.
     pub(crate) const fn sanitize(&self) -> Option<SanitizeRules> {
         self.sanitize
+    }
+
+    /// Set `--forward-txs-mirror`. The relay itself never reads it: each worker's RPC server
+    /// reads it once, when it builds its submission handler.
+    pub(crate) const fn with_mirror(mut self, mirror: bool) -> Self {
+        self.mirror = mirror;
+        self
+    }
+
+    /// Whether `--forward-txs-mirror` is set.
+    pub(crate) const fn mirror(&self) -> bool {
+        self.mirror
     }
 
     /// Mark the committee-member warning as logged. `true` only for the first call, so the
@@ -353,6 +369,7 @@ impl fmt::Debug for TxForwarder {
         f.debug_struct("TxForwarder")
             .field("targets", &self.targets.len())
             .field("sanitize", &self.sanitize)
+            .field("mirror", &self.mirror)
             .finish_non_exhaustive()
     }
 }

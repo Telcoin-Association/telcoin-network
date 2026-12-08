@@ -59,7 +59,7 @@ use crate::{
     rpc_fee_history::{EpochFeeHistoryServer as _, FeeHistoryWithEpochBaseFee},
     rpc_fill_transaction::{EpochFillTransactionServer as _, FillTransactionWithEpochBaseFee},
     rpc_gas_price::{EpochGasPriceServer as _, GasPriceWithEpochBaseFee},
-    rpc_tx_forward::{EthSubmitForwarded, ForwardedEthSubmitServer as _},
+    rpc_tx_forward::{EthSubmitForwarded, ForwardMirror, ForwardedEthSubmitServer as _},
     traits::{TNExecution, TelcoinNode},
     worker::WorkerNetwork,
     RethEnv, RpcServer, WorkerTxPool,
@@ -326,6 +326,11 @@ impl RethEnv {
         other: impl Into<Methods>,
     ) -> eyre::Result<RpcServer> {
         let admission = network.rpc_admission();
+        // the `--forward-txs-mirror` copy goes into this worker's pool
+        let mirror =
+            self.inner.tx_forwarder.as_ref().filter(|forwarder| forwarder.mirror()).map(|_| {
+                ForwardMirror::new(transaction_pool.clone(), self.inner.task_spawner.clone())
+            });
         let transaction_pool: EthTransactionPool<
             BlockchainProvider<TelcoinNode>,
             DiskFileBlobStore,
@@ -417,11 +422,12 @@ impl RethEnv {
         // RPC boundary and then delegates to these same reth handlers. The same guard checks
         // worker admission, live worker membership, and live node mode before decoding. A
         // `--forward-txs` node enforces the same cap and then relays to its validators
-        // instead of touching its own pool; every worker's server shares the one forwarder.
+        // instead of touching its own pool (unless `--forward-txs-mirror` copies an accepted
+        // transaction into it); every worker's server shares the one forwarder.
         let tx_fee_cap = TxFeeCapWei::new(self.node_config().rpc.rpc_tx_fee_cap);
         let submission: Methods = match &self.inner.tx_forwarder {
             Some(forwarder) => {
-                EthSubmitForwarded::new(eth_api.clone(), forwarder.clone(), tx_fee_cap)
+                EthSubmitForwarded::new(eth_api.clone(), forwarder.clone(), tx_fee_cap, mirror)
                     .into_rpc()
                     .into()
             }

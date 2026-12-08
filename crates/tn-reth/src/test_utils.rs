@@ -732,6 +732,12 @@ impl TransactionFactory {
 
         pool.add_transaction_local(pooled_tx).await.expect("recovered tx added to pool").hash
     }
+
+    /// Insert the signed `encoded` transaction into `pool` the way `--forward-txs-mirror` does,
+    /// as a private transaction.
+    pub async fn submit_private_tx_to_pool(&self, encoded: &[u8], pool: &WorkerTxPool) -> TxHash {
+        pool.add_forwarded_private(encoded).await.expect("private tx added to pool").hash
+    }
 }
 
 /// Helper to get the gas price based on the provider's latest header.
