@@ -125,10 +125,15 @@ impl RethEnv {
     /// up to the tip into memory, so its time and memory grow with the block's distance from the
     /// tip; reth logs a warning about it past 32 blocks. One read transaction on the parent's
     /// state stays open from before execution through the root. It blocks the calling thread, so
-    /// async callers should run it on a blocking task (`tokio::task::spawn_blocking`). The
+    /// async callers should run it on a blocking task (`tokio::task::spawn_blocking`). One replay
+    /// runs at a time across every clone of the env: a second caller waits on its own (blocking)
+    /// thread until the first returns, and the queue of waiting callers is not bounded. The
     /// traces for a given hash never change under the same build, so callers should cache them
     /// rather than replay a block again.
     pub fn replay_epoch_close(&self, closing: B256) -> TnRethResult<Vec<SystemCallTrace>> {
+        // taken before anything is read, so a caller that waits holds no read transaction
+        let _one_replay_at_a_time = self.inner.epoch_close_replay_gate.lock();
+
         // the executor's log lines read like canonical execution; the span marks them as a replay's
         let span = info_span!(target: "telcoin", "epoch-close-replay", block = %closing);
         let _guard = span.enter();

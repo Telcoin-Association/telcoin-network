@@ -150,6 +150,9 @@ struct RethEnvInner {
     /// position feeds (`RethEnv::cache_persisted_batches`), once installed: in a pointer datadir
     /// once its batches have a source (packs attached, or a test build's memory batches).
     tx_body_cache_fill: std::sync::OnceLock<TxBodyCacheFill>,
+    /// Lets one `RethEnv::replay_epoch_close` run at a time across every clone of this env; a
+    /// second caller waits.
+    epoch_close_replay_gate: parking_lot::Mutex<()>,
     /// TEST-ONLY: number of pending injected pre-commit persist faults.
     ///
     /// While non-zero, each call to `RethEnv::persist_executed_output` consumes one count
@@ -286,6 +289,7 @@ impl RethEnv {
                 datadir_format,
                 tx_bodies,
                 tx_body_cache_fill: std::sync::OnceLock::new(),
+                epoch_close_replay_gate: parking_lot::Mutex::new(()),
                 #[cfg(any(feature = "test-utils", test))]
                 persist_fault_injections: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(any(feature = "test-utils", test))]
