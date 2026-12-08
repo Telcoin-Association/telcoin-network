@@ -294,8 +294,13 @@ Status refers to the rows of the [plan](#plan-to-address-medium-and-above) (P1-P
   So about 9 new connections a second across those prefixes (500 / 57 s) keep every slot held: under one a second from each prefix, far below the per-IP rate limit (100 a second by default).
   The probe listener has its own connections (WG-07), so the reference readiness probe keeps passing and Kubernetes keeps the starved pod in the Service.
   Lowering `--max-connections-per-ip` raises the number of prefixes it takes to fill the gateway, at the cost of a smaller pool for one busy client, or for all the clients behind one NAT address.
-  A shorter `--max-connection-duration` (10 min by default) bounds how long a kept-alive connection that keeps sending requests holds its slot before the slot passes to the next connection in the accept backlog; it does not shorten a trickled request's hold, and startup refuses a value below the single-request bound (55 s at the defaults, 65 s with `--proxy-protocol`).
+  A shorter `--max-connection-duration` (10 min by default) bounds how long a kept-alive connection that keeps sending requests holds its slot before the slot passes to the next connection in the accept backlog; it does not shorten a trickled request's hold, and startup refuses a value below the single-request bound (55 s at the defaults, 57 s with `--proxy-protocol`).
   The README's "Connection handling" section states the same bound.
+  #1899 also found a gap before the cap applies: with `--proxy-protocol`, a connection from a `--proxy-protocol-from` peer holds its global slot while it waits for its PROXY header, and no client is known yet to count it against.
+  The header had the full `--header-read-timeout` (10 s), and no per-source bound applied, so about 50 silent connections a second held every slot; behind a front that sends the header only with the client's first bytes, any client could open them.
+  Fixed by `fix(worker-gateway): bound the PROXY header wait in time and per peer (#1899)`: the header gets at most 2 s (`--header-read-timeout`, if that is shorter), and one peer may have at most half of `--max-connections` connections waiting for their headers, so a connection past that is closed at accept and counted under `tn_worker_gateway_connections_refused_total{reason="proxy_header_cap"}`.
+  Silent connections through one front now hold at most half the slots, each for at most 2 s, and the other half stays for connections whose client is known.
+  Behind a front that sends the header only with the client's first bytes, a flood of silent clients can still have that front's new connections refused while it lasts; a front that sends the header as it connects leaves its clients nothing to hold.
 
 ### WG-07 Health probes share the client connection permits — High
 

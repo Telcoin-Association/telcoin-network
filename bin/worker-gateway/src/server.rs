@@ -158,6 +158,48 @@ const REFUSED_PER_IP_CAP: &str = "per_ip_cap";
 /// was missing, malformed or late.
 const REFUSED_PROXY_HEADER: &str = "proxy_header";
 
+/// `reason` label on `tn_worker_gateway_connections_refused_total` for a
+/// connection from a `--proxy-protocol` peer closed at accept because that
+/// peer already had [`proxy_header_cap`] connections waiting for their PROXY
+/// header.
+const REFUSED_PROXY_HEADER_CAP: &str = "proxy_header_cap";
+
+/// The longest a connection from a `--proxy-protocol-from` peer may take to
+/// send its PROXY header, unless `--header-read-timeout` is shorter (see
+/// [`proxy_header_timeout`]).
+///
+/// A front that sends the header as it connects delivers it within a round
+/// trip. A front that sends it only with the client's first bytes lets the
+/// client decide when it arrives, and until then the connection holds a
+/// `--max-connections` slot that no per-client cap counts, since no client is
+/// known yet. At `--header-read-timeout` (10 s by default) about 50 silent
+/// connections a second held every slot of a gateway (#1899); each now holds
+/// its slot for at most this long.
+pub(crate) const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a connection from a `--proxy-protocol-from` peer has for its
+/// PROXY header: [`PROXY_HEADER_TIMEOUT`], or `header_read_timeout` if that is
+/// shorter.
+pub(crate) fn proxy_header_timeout(header_read_timeout: Duration) -> Duration {
+    PROXY_HEADER_TIMEOUT.min(header_read_timeout)
+}
+
+/// How many connections from one `--proxy-protocol-from` peer may wait for
+/// their PROXY header at once: half of `max_connections`, rounded up.
+///
+/// Until its header names the client, a connection counts against no client
+/// under `--max-connections-per-ip`, so without this bound one peer's silent
+/// connections could hold every slot. Half keeps the other half for
+/// connections whose client is known, including other peers' and direct
+/// clients' (#1899). The cap is not lower because, behind a front that sends
+/// the header only with the client's first bytes, every new client of that
+/// front waits here, and a small cap would let a few silent clients get every
+/// new connection through that front refused. Behind a front that sends the
+/// header as it connects, about one connection waits here at a time.
+fn proxy_header_cap(max_connections: NonZeroUsize) -> NonZeroUsize {
+    NonZeroUsize::new(max_connections.get().div_ceil(2)).unwrap_or(NonZeroUsize::MIN)
+}
+
 /// `listener` label on `tn_worker_gateway_accept_errors_total` for the
 /// client listener (`--listen-addr`).
 const ACCEPT_LISTENER_CLIENT: &str = "client";
@@ -178,6 +220,11 @@ const ACCEPT_ERROR_RESOURCE: &str = "resource";
 /// misconfigured front has every connection closed this way, so the warning
 /// shows at the default log level, once per window.
 pub(crate) static PROXY_HEADER_WARNINGS: Throttle = Throttle::new("proxy_header");
+
+/// Throttle for the warning on a connection closed because its PROXY protocol
+/// peer was at [`proxy_header_cap`]: under a flood of silent connections every
+/// further one is closed this way, so the warning shows once per window.
+static PROXY_HEADER_CAP_WARNINGS: Throttle = Throttle::new("proxy_header_cap");
 
 /// Throttle for the warning on a failed `accept()` on the client listener. A
 /// persistent failure such as fd exhaustion repeats every
@@ -1531,11 +1578,13 @@ pub(crate) async fn serve(
 ///
 /// With `--proxy-protocol`, a connection from a `--proxy-protocol-from` peer
 /// is first read for its PROXY protocol v2 header, on the connection's own task (a slow
-/// front never stalls `accept()`) and within the header read timeout; the
+/// front never stalls `accept()`) and within [`proxy_header_timeout`]; the
 /// source address it names becomes the connection's `ConnectInfo`. A `LOCAL`
 /// header keeps the front's address and marks the connection
 /// ([`LocalConnection`]) so its forwarding headers are ignored. A missing, late
-/// or malformed header closes the connection.
+/// or malformed header closes the connection. While it waits for its header the
+/// connection counts against its peer, which may have [`proxy_header_cap`] such
+/// connections at a time; one past that is closed at accept.
 ///
 /// The per-client cap counts a connection against its resolved client, the
 /// address the identity middleware starts from: the PROXY header's source, or
@@ -1588,6 +1637,15 @@ async fn accept_loop(
     let client_connections = limits
         .max_connections_per_ip
         .map(|max| Arc::new(ClientConnections::new(max, limits.client_prefix)));
+    // Connections from a `--proxy-protocol-from` peer that are still waiting
+    // for their PROXY header, counted by the peer's own address.
+    let header_connections = limits.proxy_protocol.as_ref().map(|_| {
+        Arc::new(ClientConnections::new(
+            proxy_header_cap(limits.max_connections),
+            PrefixPolicy::exact(),
+        ))
+    });
+    let proxy_header_deadline = proxy_header_timeout(limits.header_read_timeout);
 
     // Draining is reported from the notice on, and the listener closes once
     // the shutdown delay has run out (see [`until_listener_closes`]).
@@ -1652,12 +1710,22 @@ async fn accept_loop(
         }
 
         // Only a `--proxy-protocol-from` peer's connection opens with a PROXY
-        // header; every other connection is plain HTTP.
-        let proxy_header_deadline = limits
-            .proxy_protocol
-            .as_ref()
-            .filter(|senders| senders.contains(peer_addr.ip()))
-            .map(|_| limits.header_read_timeout);
+        // header; every other connection is plain HTTP. Until its header names
+        // the client, the connection counts against its peer, which may have
+        // [`proxy_header_cap`] such connections at a time: one past that is
+        // closed here, and its global slot goes back at once.
+        let awaiting_header = match (&limits.proxy_protocol, &header_connections) {
+            (Some(senders), Some(waiting)) if senders.contains(peer_addr.ip()) => {
+                match waiting.try_acquire(peer_addr.ip()) {
+                    Ok(slot) => Some(slot),
+                    Err(_) => {
+                        refuse_at_proxy_header_cap(peer_addr, waiting.max_per_client);
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
         let app = app.clone();
         let connection_builder = connection_builder.clone();
         let client_connections = client_connections.clone();
@@ -1682,11 +1750,11 @@ async fn accept_loop(
         let mut drain_signal = drain.subscribe();
         let connection = async move {
             let mut lifetime_cap = pin!(lifetime_cap);
-            let (client_addr, local) = match proxy_header_deadline {
-                Some(deadline) => {
+            let (client_addr, local) = match awaiting_header {
+                Some(header_slot) => {
                     let header = tokio::select! {
                         biased;
-                        header = proxy_header(&mut stream, peer_addr, deadline) => header,
+                        header = proxy_header(&mut stream, peer_addr, proxy_header_deadline) => header,
                         () = lifetime_cap.as_mut() => {
                             debug!(
                                 target: "gateway::server",
@@ -1696,6 +1764,9 @@ async fn accept_loop(
                             None
                         }
                     };
+                    // the wait is over, header or not: the peer's slot goes
+                    // back before the client's slot below is taken
+                    drop(header_slot);
                     match header {
                         Some(ProxyHeader::Proxy(source)) => (source, false),
                         // the front's own connection: no client to name
@@ -1846,6 +1917,23 @@ async fn until_listener_closes(
     }
 }
 
+/// Count a connection from `peer_addr` closed at accept because that PROXY
+/// protocol peer already had `cap` connections waiting for their header, and
+/// warn about it once per window.
+fn refuse_at_proxy_header_cap(peer_addr: SocketAddr, cap: NonZeroUsize) {
+    telemetry::record_connection_refused(REFUSED_PROXY_HEADER_CAP);
+    if let Some(suppressed) = PROXY_HEADER_CAP_WARNINGS.admit() {
+        warn!(
+            target: "gateway::server",
+            %peer_addr,
+            cap = cap.get(),
+            suppressed,
+            "PROXY protocol peer already has its cap of connections waiting for their header; \
+             closing connection"
+        );
+    }
+}
+
 /// Read the PROXY protocol v2 header a trusted front opens `stream` with,
 /// within `deadline`. `None` means the connection is to be closed without a
 /// response: the header was missing, late or malformed, which is counted and
@@ -1873,7 +1961,7 @@ async fn proxy_header(
             return None;
         }
         Ok(Err(err)) => err.to_string(),
-        Err(_elapsed) => String::from("not complete within the header read timeout"),
+        Err(_elapsed) => format!("not complete within {}", humantime::format_duration(deadline)),
     };
     telemetry::record_connection_refused(REFUSED_PROXY_HEADER);
     if let Some(suppressed) = PROXY_HEADER_WARNINGS.admit() {
@@ -4709,19 +4797,22 @@ mod tests {
         assert!(text.contains("connection closed before its PROXY protocol header"), "{text}");
     }
 
+    /// A stalled PROXY header holds its connection for [`PROXY_HEADER_TIMEOUT`],
+    /// not for the much longer `--header-read-timeout` (#1899), and never
+    /// stalls `accept()`.
     #[tokio::test]
-    async fn slow_proxy_header_neither_stalls_accept_nor_outlives_the_header_timeout() {
-        let header_read_timeout = Duration::from_secs(2);
+    async fn slow_proxy_header_neither_stalls_accept_nor_outlives_the_proxy_header_timeout() {
+        let header_deadline = PROXY_HEADER_TIMEOUT;
         let (worker, _worker) = forwarding_echo().await;
         let state = redirect_state(worker, None);
         state.readiness.set_ready(0, true);
         let (gateway, _shutdown) =
-            spawn_proxy_protocol(state, None, "127.0.0.1/32", header_read_timeout).await;
+            spawn_proxy_protocol(state, None, "127.0.0.1/32", Duration::from_secs(10)).await;
 
         // a trusted peer sends half a header and stalls; the clock starts
-        // just before it connects, because the header read timeout is armed
-        // when the connection's task first runs, which can come before the
-        // write returns
+        // just before it connects, because the header deadline is armed when
+        // the connection's task first runs, which can come before the write
+        // returns
         let header = proxy_v2_header(socket("198.51.100.1:4711"), &[]);
         let started = tokio::time::Instant::now();
         let mut stalled = TcpStream::connect(gateway).await.expect("connect");
@@ -4734,27 +4825,27 @@ mod tests {
                 .expect("accept must not wait for the stalled header");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
-        // and the stalled connection is closed at the header read timeout, not
-        // before it and not at some later bound. Once the test has no other
-        // socket to wait on, the clock is paused (see
-        // [`drain_during_proxy_headers`]) and stepped to just before the
-        // timeout and to a margin past it; the timeout was armed after
-        // `started`, so it fires in between. The socket is checked without
+        // and the stalled connection is closed at the PROXY header deadline,
+        // not before it and not at the header read timeout or some later
+        // bound. Once the test has no other socket to wait on, the clock is
+        // paused (see [`drain_during_proxy_headers`]) and stepped to just
+        // before the deadline and to a margin past it; the deadline was armed
+        // after `started`, so it fires in between. The socket is checked without
         // waiting on it: a paused clock skips ahead to the next pending timer
         // whenever the runtime parks, so a read that waits could be answered
         // by a later bound. `yield_now` lets the runtime take in the socket's
         // events without moving the clock.
         tokio::time::sleep(SETTLE).await;
         tokio::time::pause();
-        tokio::time::sleep_until(started + header_read_timeout - Duration::from_millis(100)).await;
+        tokio::time::sleep_until(started + header_deadline - Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
         let before = stalled.try_read(&mut [0_u8; 1]);
         assert!(
             matches!(&before, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
-            "closed before the header read timeout: {before:?}"
+            "closed before the PROXY header deadline: {before:?}"
         );
-        tokio::time::sleep_until(started + header_read_timeout + Duration::from_millis(500)).await;
-        // the timeout has fired by now and nothing later could close the
+        tokio::time::sleep_until(started + header_deadline + Duration::from_millis(500)).await;
+        // the deadline has fired by now and nothing later could close the
         // connection (no lifetime cap, hyper never took it over), so this
         // read may wait: the runtime takes in the close as the kernel
         // delivers it, which on some hosts is after the yield, and the clock
@@ -4764,7 +4855,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), stalled.read(&mut [0_u8; 1])).await;
         assert!(
             matches!(after, Ok(Ok(0))),
-            "still open 500ms past the header read timeout: {after:?}"
+            "still open 500ms past the PROXY header deadline: {after:?}"
         );
     }
 
@@ -4856,18 +4947,22 @@ mod tests {
 
     /// The drain takes a connection still reading its PROXY header into
     /// account (its receiver is taken at accept) but never cuts the read: it
-    /// ends when the header read timeout does, or the lifetime cap if that
+    /// ends when the PROXY header deadline does, or the lifetime cap if that
     /// comes first. Both bound the read from accept, so with the clock paused
     /// for the wait the drain ends at the bound to within the connect time.
     #[tokio::test]
     async fn shutdown_waits_for_a_proxy_header_until_its_bound() {
         let margin = Duration::from_millis(500);
-        let header_read = Duration::from_secs(5);
-        let ended = drain_during_proxy_headers(header_read, Duration::from_secs(30)).await;
-        assert!(ended >= header_read && ended < header_read + margin, "{ended:?}");
-        // a lifetime cap shorter than the header read timeout ends it sooner
-        // (startup validation rules that out; the loop does not rely on it)
-        let cap = Duration::from_secs(3);
+        // the PROXY header deadline, not the 5s header read timeout
+        let ended =
+            drain_during_proxy_headers(Duration::from_secs(5), Duration::from_secs(30)).await;
+        let deadline = PROXY_HEADER_TIMEOUT;
+        assert!(ended >= deadline && ended < deadline + margin, "{ended:?}");
+        // a lifetime cap shorter than the header deadline ends it sooner
+        // (startup validation rules that out; the loop does not rely on it);
+        // the connection that completes its header has to be served before
+        // the cap, which leaves it most of the cap
+        let cap = Duration::from_millis(1500);
         let ended = drain_during_proxy_headers(Duration::from_secs(30), cap).await;
         assert!(ended >= cap && ended < cap + margin, "{ended:?}");
     }
@@ -4885,7 +4980,8 @@ mod tests {
             .with_ansi(false)
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        let cap = Duration::from_secs(5);
+        // shorter than the PROXY header deadline, so the cap fires first
+        let cap = Duration::from_secs(1);
         let (addr, _shutdown, _accept) =
             spawn_proxy_header_loop(Duration::from_secs(60), cap, GRACEFUL_TIMEOUT).await;
 
@@ -4914,6 +5010,103 @@ mod tests {
             &[("reason", REFUSED_PROXY_HEADER)],
         );
         assert_eq!(refused, 0.0);
+    }
+
+    /// A PROXY protocol peer's connection has 2s for its header, or a shorter
+    /// header read timeout, and one peer may have half of `--max-connections`
+    /// such connections at a time, rounded up (#1899).
+    #[test]
+    fn proxy_header_deadline_and_cap_follow_their_bounds() {
+        assert_eq!(proxy_header_timeout(Duration::from_secs(10)), Duration::from_secs(2));
+        assert_eq!(proxy_header_timeout(Duration::from_millis(300)), Duration::from_millis(300));
+        let cap = |max: usize| proxy_header_cap(NonZeroUsize::new(max).expect("nonzero")).get();
+        assert_eq!((cap(500), cap(3), cap(1)), (250, 2, 1));
+    }
+
+    /// One PROXY protocol peer can have at most half of `--max-connections`
+    /// waiting for their PROXY headers (#1899). With a cap of 4, two silent
+    /// connections from the front fill its share, and a third is closed at
+    /// accept, counted and warned about. A connection whose header is complete
+    /// stops counting while it stays open, so the front's next connection is
+    /// served.
+    #[tokio::test]
+    async fn connections_waiting_for_a_proxy_header_are_capped_per_peer() {
+        const WARNING: &str = "PROXY protocol peer already has its cap of connections waiting";
+        let per_test = process_per_test();
+        if !per_test {
+            eprintln!(
+                "not checking the throttled PROXY header cap warning: {THROTTLED_WARNING_SKIP}"
+            );
+        }
+        let mut metrics = CapturedMetrics::install();
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (worker, _worker) = forwarding_echo().await;
+        let state = redirect_state(worker, None);
+        state.readiness.set_ready(0, true);
+        let trusted = Arc::new("127.0.0.1/32".parse::<TrustedProxies>().expect("trusted proxies"));
+        let app = router(
+            state,
+            Duration::from_secs(5),
+            MAX_REQUEST_BYTES,
+            None,
+            RouterLayers::default(),
+            Arc::clone(&trusted),
+        );
+        let limits = ServerLimits {
+            max_connections: NonZeroUsize::new(4).expect("nonzero"),
+            proxy_protocol: Some(Arc::clone(&trusted)),
+            ..test_limits()
+        };
+        let (gateway, _shutdown) = spawn_trusting(app, limits, trusted).await;
+        let mut refused = || {
+            metrics.value(
+                "tn_worker_gateway_connections_refused_total",
+                &[("reason", REFUSED_PROXY_HEADER_CAP)],
+            )
+        };
+        let header = proxy_v2_header(socket("198.51.100.1:4711"), &[]);
+
+        // two connections from the front stall halfway through their headers
+        let mut first = TcpStream::connect(gateway).await.expect("connect");
+        first.write_all(&header[..8]).await.expect("write");
+        let mut second = TcpStream::connect(gateway).await.expect("connect");
+        second.write_all(&header[..8]).await.expect("write");
+        tokio::time::sleep(SETTLE).await;
+
+        // a third finds the front's share full and is closed at once, without
+        // waiting for its header
+        let mut third = TcpStream::connect(gateway).await.expect("connect");
+        let read = tokio::time::timeout(Duration::from_secs(1), third.read(&mut [0_u8; 1]))
+            .await
+            .expect("closed at accept");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        assert_eq!(refused(), 1.0);
+
+        // the first completes its header and stays open, waiting for a
+        // request: it no longer counts against the front, so the front's next
+        // connection is served while the second still waits
+        first.write_all(&header[8..]).await.expect("write");
+        tokio::time::sleep(SETTLE).await;
+        let response = raw_exchange(gateway, &header, "").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(refused(), 1.0);
+
+        let text = logs.contents();
+        if per_test {
+            // one warning, naming the peer and the cap
+            assert_eq!(text.matches(WARNING).count(), 1, "{text}");
+            let line = text.lines().find(|line| line.contains(WARNING)).expect("the warning");
+            assert!(line.contains("WARN"), "{line}");
+            assert!(line.contains("peer_addr=127.0.0.1:"), "{line}");
+            assert!(line.contains("cap=2"), "{line}");
+        }
+        drop((first, second));
     }
 
     /// Gateway state over `upstreams`, every one marked ready, using the

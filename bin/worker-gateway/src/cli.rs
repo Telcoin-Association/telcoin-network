@@ -303,9 +303,9 @@ pub(crate) struct Cli {
 
     /// How long a new connection may take to send its complete request headers
     /// before it is disconnected (slow-loris guard). With `--proxy-protocol`, a
-    /// connection from a trusted proxy first gets this long for its PROXY
-    /// header, so its request headers may complete up to twice this long after
-    /// accept.
+    /// connection from a `--proxy-protocol-from` peer first has up to 2s for its
+    /// PROXY header (this long, if that is shorter), so its request headers may
+    /// complete up to that much later after accept.
     #[arg(
         long,
         env = "WORKER_GATEWAY_HEADER_READ_TIMEOUT",
@@ -406,8 +406,8 @@ pub(crate) struct Cli {
     /// flight gets the whole-request deadline to finish before the connection
     /// is closed, so a response still streaming then is cut off; size the cap
     /// well above the longest legitimate transfer. Must be at least the gateway's own
-    /// single-request bound (`--header-read-timeout`, twice with `--proxy-protocol`, plus the
-    /// whole-request deadline `--upstream-request-timeout` +
+    /// single-request bound (`--header-read-timeout`, plus the PROXY header's 2s with
+    /// `--proxy-protocol`, plus the whole-request deadline `--upstream-request-timeout` +
     /// `--header-read-timeout`) so the first request on a connection can never
     /// be cut off. `0` disables, and then a streamed answer that keeps
     /// arriving, or a client that keeps reading it slowly, holds its class
@@ -582,8 +582,10 @@ pub(crate) struct Cli {
     /// and take the client address from it; `X-Forwarded-For` is then
     /// believed only when that address is itself in `--trusted-proxies`. A
     /// connection from such a peer whose header is missing, malformed or not
-    /// complete within `--header-read-timeout` is closed; any other peer is
-    /// served as plain HTTP. Off by default; requires a non-empty
+    /// complete within 2s (`--header-read-timeout`, if that is shorter) is
+    /// closed, and so is one that finds half of `--max-connections` from the
+    /// same peer still waiting for their headers; any other peer is served as
+    /// plain HTTP. Off by default; requires a non-empty
     /// `--proxy-protocol-from` or `--trusted-proxies`. Turn it on only once
     /// every listed peer sends the header on every connection: from a listed
     /// peer that does not, a client's own first bytes are read as the header.
@@ -622,8 +624,8 @@ pub(crate) struct Cli {
     /// Default: the request deadline, `--upstream-request-timeout` +
     /// `--header-read-timeout` (45s at the defaults), so a request whose head
     /// has arrived when the drain starts can run to its deadline. A connection
-    /// still sending its head can be cut up to `--header-read-timeout` (twice
-    /// that with `--proxy-protocol`) before its own deadline. An explicit value
+    /// still sending its head can be cut up to `--header-read-timeout` (2s more
+    /// with `--proxy-protocol`) before its own deadline. An explicit value
     /// is kept as given, and one below the deadline logs a startup warning.
     #[arg(
         long,
@@ -948,23 +950,26 @@ impl Cli {
         // The longest a single request stays live from the gateway's own point
         // of view: up to `header_read_timeout` reading the head before the
         // service's whole-request deadline (see [`crate::app`]) is even armed,
-        // plus that deadline itself. With `--proxy-protocol` a trusted front's
-        // connection may first spend up to another `header_read_timeout` on its
-        // PROXY header. A connection cap below this bound could cut off a
-        // request the gateway still considers live, so reject the combination
-        // at startup.
+        // plus that deadline itself. With `--proxy-protocol` a front's
+        // connection may first spend up to the PROXY header deadline on its
+        // header (2s, or `header_read_timeout` if that is shorter). A connection
+        // cap below this bound could cut off a request the gateway still
+        // considers live, so reject the combination at startup.
         let deadline = request_deadline(self.upstream_request_timeout, self.header_read_timeout);
-        let proxy_header_bound =
-            if self.proxy_protocol { self.header_read_timeout } else { Duration::ZERO };
+        let proxy_header_bound = if self.proxy_protocol {
+            crate::server::proxy_header_timeout(self.header_read_timeout)
+        } else {
+            Duration::ZERO
+        };
         let single_request_bound =
             self.header_read_timeout.saturating_add(deadline).saturating_add(proxy_header_bound);
         max_connection_duration.map_or(Ok(()), |cap| {
             eyre::ensure!(
                 cap >= single_request_bound,
                 "--max-connection-duration ({}) is shorter than the gateway's own \
-                 single-request bound (--header-read-timeout, twice with --proxy-protocol, plus \
-                 the whole-request deadline --upstream-request-timeout + --header-read-timeout \
-                 = {}); raise the cap or set it to 0 to disable it",
+                 single-request bound (--header-read-timeout, plus the PROXY header's 2s with \
+                 --proxy-protocol, plus the whole-request deadline --upstream-request-timeout + \
+                 --header-read-timeout = {}); raise the cap or set it to 0 to disable it",
                 humantime::format_duration(cap),
                 humantime::format_duration(single_request_bound),
             );
@@ -3146,13 +3151,24 @@ mod tests {
 
     #[test]
     fn proxy_protocol_counts_its_header_in_the_single_request_bound() {
-        // 10s for the proxy header, then the default 55s bound
+        // 2s for the proxy header, then the default 55s bound
         let flags = ["--proxy-protocol", "--trusted-proxies=10.0.0.0/8"];
-        let below = cli_with_flags(&[&flags[..], &["--max-connection-duration=55s"]].concat())
+        let below = cli_with_flags(&[&flags[..], &["--max-connection-duration=56s"]].concat())
             .into_settings();
         assert!(below.is_err(), "the proxy header's read time must count toward the bound");
-        let boundary = cli_with_flags(&[&flags[..], &["--max-connection-duration=65s"]].concat())
+        let boundary = cli_with_flags(&[&flags[..], &["--max-connection-duration=57s"]].concat())
             .into_settings();
+        assert!(boundary.is_ok(), "a cap equal to the bound must be accepted");
+        // a header read timeout under 2s bounds the proxy header too:
+        // 1s + (35s + 1s) + 1s
+        let short = ["--header-read-timeout=1s"];
+        let below =
+            cli_with_flags(&[&flags[..], &short[..], &["--max-connection-duration=37s"]].concat())
+                .into_settings();
+        assert!(below.is_err(), "the bound counts the proxy header's time");
+        let boundary =
+            cli_with_flags(&[&flags[..], &short[..], &["--max-connection-duration=38s"]].concat())
+                .into_settings();
         assert!(boundary.is_ok(), "a cap equal to the bound must be accepted");
     }
 
