@@ -6214,7 +6214,8 @@ const MAX_IMPORTED_BOOTSTRAP_BYTES: usize = 1024 * 1024;
 /// Runs on import only. A pack this node already holds opens whatever its meta lists, so a pack
 /// imported before the check existed still opens.
 fn check_imported_bootstrap_servers(epoch_meta: &EpochMeta) -> Result<(), PackError> {
-    let servers = epoch_meta.committee.bootstrap_servers();
+    // borrowed: a copy would add one more full copy of a hostile meta's list before the refusal
+    let servers = epoch_meta.committee.bootstrap_servers_ref();
     if servers.len() > MAX_IMPORTED_BOOTSTRAP_SERVERS {
         return Err(PackError::UndecodableRecord(format!(
             "epoch meta lists {} bootstrap servers, more than the {MAX_IMPORTED_BOOTSTRAP_SERVERS} \
@@ -6231,7 +6232,7 @@ fn check_imported_bootstrap_servers(epoch_meta: &EpochMeta) -> Result<(), PackEr
             server.workers.len()
         )));
     }
-    let bytes = tn_types::encoded_size(&servers)
+    let bytes = tn_types::encoded_size(servers)
         .map_err(|e| PackError::UndecodableRecord(format!("epoch meta bootstrap servers: {e}")))?;
     if bytes > MAX_IMPORTED_BOOTSTRAP_BYTES {
         return Err(PackError::UndecodableRecord(format!(
