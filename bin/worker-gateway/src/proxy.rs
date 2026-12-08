@@ -265,7 +265,8 @@ pub(crate) const REJECTED_ROUTE: &str = "rejected";
 /// request is sent upstream and again once the upstream has answered.
 /// `limiters` is present when the rate-limit layer is installed and admitted
 /// the request on its first token (see [`crate::ratelimit::rate_limit`]).
-/// `submission_budget` is present when `--rate-limit-submissions` is set: the
+/// `submission_budget` is present when the submission budget is on
+/// (`--rate-limit-submissions`, on by default with `--redirect-queries`): the
 /// edge then charged only the per-IP bucket, and the request's first call is
 /// charged here to the global or the submission bucket once the request is
 /// classified (see [`SubmissionBudget`]).
@@ -411,7 +412,7 @@ pub(crate) async fn proxy(
     // redirect, the upstream
     let class = scan.calls.class();
 
-    // with `--rate-limit-submissions` the edge charged only the per-IP bucket,
+    // with the submission budget on the edge charged only the per-IP bucket,
     // since it could not tell the classes apart: the first call is charged
     // here, a submission to its own budget and anything else to the global
     // bucket; a refusal spends no other shared bucket, so a refused submission

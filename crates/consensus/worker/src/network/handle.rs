@@ -1070,6 +1070,15 @@ impl WorkerNetworkHandle {
         Self::new_for_test_with_sender(tx, task_spawner)
     }
 
+    /// Like [`Self::new_for_test`], for worker `worker_id`.
+    pub fn new_for_test_for_worker(worker_id: WorkerId, task_spawner: TaskSpawner) -> Self {
+        Self {
+            worker_id,
+            metrics: WorkerMetrics::new_for_worker(worker_id),
+            ..Self::new_for_test(task_spawner)
+        }
+    }
+
     /// Like [`Self::new_for_test`], but sends network commands to `sender`, so a test
     /// can observe what the handle reports (for example a peer penalty).
     pub fn new_for_test_with_sender(

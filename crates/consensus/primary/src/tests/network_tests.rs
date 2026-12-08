@@ -7653,3 +7653,128 @@ async fn test_inactive_cvv_cert_gossip_ok_no_store_write_notifies_exex() {
         .expect("ExEx broadcast must deliver the certificate");
     assert_eq!(notified.digest(), digest, "ExEx notification must carry the gossiped certificate");
 }
+
+// ============================================================================
+// #1877 Vote requests for an epoch this node has closed
+// ============================================================================
+
+/// Store a round-1 certificate of every authority in the voter's store, a minute old so the drift
+/// check plays no part, and return their digests with a creation time just after all of them.
+fn seed_old_round_one_parents(
+    committee: &CommitteeFixture<MemDatabase>,
+) -> eyre::Result<(BTreeSet<HeaderDigest>, TimestampMs)> {
+    let store = committee.first_authority().consensus_config().node_storage().clone();
+    let oldest = TimestampMs::from_parts(now() - 60, 0);
+    let created_at: Vec<_> =
+        committee.authorities().zip(0..).map(|(_, i)| oldest.saturating_add_millis(i)).collect();
+    let parents = seed_round_one_parents_at(committee, &store, &created_at)?;
+    Ok((parents, oldest.saturating_add_millis(10)))
+}
+
+/// A round-2 header by `author` citing `parents`, created at `created_at` and built on `parent`.
+fn round_two_header(
+    committee: &CommitteeFixture<MemDatabase>,
+    author: &AuthorityFixture<MemDatabase>,
+    parents: &BTreeSet<HeaderDigest>,
+    created_at: TimestampMs,
+    parent: &SealedHeader,
+) -> Header {
+    author
+        .header_builder_at_round(&committee.committee(), 2)
+        .parents(parents.clone())
+        .latest_execution_block(BlockNumHash::new(parent.number(), parent.hash()))
+        .created_at_ms(created_at)
+        .build()
+}
+
+/// #1877: a node closing an epoch stops the epoch's certificate manager as soon as the boundary
+/// output is identified, but its vote handler keeps taking the epoch's requests until the epoch's
+/// tasks are aborted. A header of that epoch from a validator that reached the close later used to
+/// get the internal error of the dropped certificate-manager reply (`PendingCertificateOneshot`).
+/// It must get the final `EpochConsensusStopped` refusal, without a penalty, and with parents
+/// attached too.
+#[tokio::test]
+async fn test_vote_after_epoch_close_is_refused_as_consensus_stopped() -> eyre::Result<()> {
+    pin_subsecond_fork(true);
+    let temp_dir = TempDir::new().unwrap();
+    let TestTypes { committee, handler, parent, mut task_manager, .. } =
+        create_test_types(temp_dir.path()).await;
+    let (parents, created_at) = seed_old_round_one_parents(&committee)?;
+
+    // while the epoch runs, such a header earns a vote
+    let early = committee.authority_fixture_by_idx(1).expect("4 authorities in fixture");
+    let header = round_two_header(&committee, early, &parents, created_at, &parent);
+    assert_matches!(
+        handler.vote(*early.authority().protocol_key(), header, vec![]).await?,
+        PrimaryResponse::Vote(_)
+    );
+
+    // close the epoch as `close_epoch` starts it: the consensus shutdown stops the certificate
+    // manager, and the handler stays up
+    committee.first_authority().consensus_config().shutdown().notify();
+    assert!(
+        task_manager.wait_for_exit(Duration::from_secs(5)).await,
+        "the certificate manager must stop at the epoch's close"
+    );
+
+    // a different author, so the per-author vote cache plays no part
+    let late = committee.last_authority();
+    let header = round_two_header(&committee, late, &parents, created_at, &parent);
+    let epoch = header.epoch();
+    let Err(err) = handler.vote(*late.authority().protocol_key(), header, vec![]).await else {
+        panic!("a header of a closed epoch must not earn a vote");
+    };
+    assert_matches!(
+        err,
+        PrimaryNetworkError::InvalidHeader(HeaderError::EpochConsensusStopped(stopped))
+            if stopped == epoch,
+        "a header of the closed epoch must get the consensus-stopped refusal"
+    );
+    assert_eq!(Option::<Penalty>::from(&err), None, "a late proposer must not be penalized");
+
+    // the same refusal when the proposer attaches parents, which asks the certificate manager too
+    let parent_certs: Vec<_> = committee
+        .authorities()
+        .map(|a| {
+            let created_at = created_at.saturating_add_millis(1);
+            committee.certificate(&round_two_header(&committee, a, &parents, created_at, &parent))
+        })
+        .collect();
+    let third = committee.authority_fixture_by_idx(2).expect("4 authorities in fixture");
+    let header = third
+        .header_builder_at_round(&committee.committee(), 3)
+        .parents(parent_certs.iter().map(|c| c.digest()).collect())
+        .latest_execution_block(BlockNumHash::new(parent.number(), parent.hash()))
+        .created_at_ms(created_at.saturating_add_millis(2))
+        .build();
+    let res = handler.vote(*third.authority().protocol_key(), header, parent_certs).await;
+    assert_matches!(
+        res,
+        Err(PrimaryNetworkError::InvalidHeader(HeaderError::EpochConsensusStopped(stopped)))
+            if stopped == epoch,
+        "attached parents must not turn the refusal into an internal error"
+    );
+    Ok(())
+}
+
+/// #1877: while the epoch runs, a certificate manager that does not answer is an internal
+/// failure, not a closed epoch, so the vote request still fails with `PendingCertificateOneshot`.
+#[tokio::test]
+async fn test_vote_without_certificate_manager_in_running_epoch_is_an_internal_error(
+) -> eyre::Result<()> {
+    pin_subsecond_fork(true);
+    let temp_dir = TempDir::new().unwrap();
+    let TestTypes { committee, handler, parent, task_manager: _task_manager, .. } =
+        create_test_types_without_cert_manager(temp_dir.path()).await;
+    let (parents, created_at) = seed_old_round_one_parents(&committee)?;
+    assert!(!committee.first_authority().consensus_config().shutdown().is_notified());
+
+    let author = committee.last_authority();
+    let header = round_two_header(&committee, author, &parents, created_at, &parent);
+    assert_matches!(
+        handler.vote(*author.authority().protocol_key(), header, vec![]).await,
+        Err(PrimaryNetworkError::InvalidHeader(HeaderError::PendingCertificateOneshot)),
+        "a running epoch's certificate manager failing must stay an internal error"
+    );
+    Ok(())
+}
