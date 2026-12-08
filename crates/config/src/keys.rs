@@ -127,7 +127,8 @@ fn tighten_empty_keys_dir(_path: &std::path::Path) -> std::io::Result<()> {
 /// The directory is synced after the rename, so the new entry is on disk when this returns and
 /// two calls reach the disk in the order they were made: `keytool rewrap` writes `bls.kw.bak`
 /// before it replaces `bls.kw`, and a crash cannot keep the second without the first. A failed
-/// directory sync is returned as an error even though the rename already happened.
+/// directory sync is returned as an error even though the rename already happened, unless the
+/// filesystem cannot sync a directory at all ([`dir_sync_result`]).
 fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
@@ -174,7 +175,31 @@ fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    std::fs::File::open(dir)?.sync_all()
+    dir_sync_result(std::fs::File::open(dir)?.sync_all())
+}
+
+/// `synced`, the result of a directory fsync, with a filesystem that cannot sync a directory at
+/// all treated as success.
+///
+/// Some filesystems refuse an fsync on a directory: `EINVAL` (`InvalidInput`), or `EOPNOTSUPP` or
+/// `ENOSYS` (`Unsupported`), on some FUSE, 9p and shared-folder mounts. There a rename is as
+/// durable as the filesystem makes it, as every key write was before directories were synced,
+/// and failing would stop `keytool generate` after its first key file. PostgreSQL ignores
+/// `EINVAL` on a directory fsync for the same reason (`fsync_fname_ext`). Any other error is
+/// returned.
+#[cfg(unix)]
+fn dir_sync_result(synced: std::io::Result<()>) -> std::io::Result<()> {
+    match synced {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// A no-op: off unix there is no portable way to open and sync a directory.
@@ -830,6 +855,24 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    /// A directory fsync that the filesystem cannot do at all (`EINVAL`, `EOPNOTSUPP`, `ENOSYS`)
+    /// is no error, so `keytool generate` still writes every key file on such a mount; any other
+    /// failure, such as an I/O error, still is.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_sync_the_filesystem_cannot_do_is_not_an_error() {
+        use std::io::Error;
+        for errno in [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOSYS] {
+            let result = dir_sync_result(Err(Error::from_raw_os_error(errno)));
+            assert!(result.is_ok(), "errno {errno}: {result:?}");
+        }
+        for errno in [libc::EIO, libc::ENOSPC, libc::EACCES] {
+            let result = dir_sync_result(Err(Error::from_raw_os_error(errno)));
+            assert!(result.is_err(), "errno {errno} must stay an error");
+        }
+        assert!(dir_sync_result(Ok(())).is_ok());
+    }
 
     /// Re-implement the on-disk format independently of the production writer, so the reader
     /// tests pin the format contract rather than merely echoing the writer's output:
