@@ -17,8 +17,9 @@
 //! namespace has no eth methods to correct or guard. The `Result` keeps a future
 //! registration failure from passing silently (issues #1231, #1160).
 //! Epoch-priced simulation replacements also return registration errors. The eth
-//! methods (`crate::rpc_call`, `crate::rpc_bundle`) and debug methods (`crate::rpc_debug`)
-//! are installed only on transports configured to expose their corresponding namespace.
+//! methods (`crate::rpc_call`, `crate::rpc_bundle`), debug methods (`crate::rpc_debug`) and
+//! trace methods (`crate::rpc_trace`) are installed only on transports configured to expose
+//! their corresponding namespace.
 //! With `--forward-txs`, the submission install is the forwarding handler
 //! (`crate::rpc_tx_forward`) instead of the fee-cap guard: it enforces the same cap, then
 //! relays to the configured validators rather than delegating to the local pool.
@@ -59,6 +60,7 @@ use crate::{
     rpc_fee_history::{EpochFeeHistoryServer as _, FeeHistoryWithEpochBaseFee},
     rpc_fill_transaction::{EpochFillTransactionServer as _, FillTransactionWithEpochBaseFee},
     rpc_gas_price::{EpochGasPriceServer as _, GasPriceWithEpochBaseFee},
+    rpc_trace::{EpochTraceSimulationServer as _, TraceSimulationWithEpochBaseFee},
     rpc_tx_forward::{EthSubmitForwarded, ForwardMirror, ForwardedEthSubmitServer as _},
     traits::{TNExecution, TelcoinNode},
     worker::WorkerNetwork,
@@ -441,16 +443,20 @@ impl RethEnv {
             .into_rpc()
             .into(),
         };
-        // Use one registry so the replacement debug handlers share reth's concurrency
-        // guard with the other tracing endpoints. Delegate through their RPC traits.
+        // Use one registry so the replacement debug and trace handlers share reth's
+        // concurrency guard with the other tracing endpoints. Delegate through reth's handlers.
         let mut registry = rpc_builder.into_registry(
             modules_config.config().cloned().unwrap_or_default(),
             eth_api,
             engine_events,
         );
         let bundle = BundleWithEpochBaseFee::new(registry.bundle_api(), base_fee.clone());
-        let debug =
-            DebugSimulationWithEpochBaseFee::new(registry.debug_api(), base_fee, pending_block);
+        let debug = DebugSimulationWithEpochBaseFee::new(
+            registry.debug_api(),
+            base_fee.clone(),
+            pending_block,
+        );
+        let trace = TraceSimulationWithEpochBaseFee::new(registry.trace_api(), base_fee);
         let mut server = registry.create_transport_rpc_modules(modules_config);
         // `tn` is selected like reth's modules; it is in the default set and always on IPC.
         if let Err(e) = server.merge_if_module_configured(crate::cli::tn_module(), other) {
@@ -475,6 +481,7 @@ impl RethEnv {
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, simulation.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, bundle.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Debug, debug.into_rpc())?;
+        server.add_or_replace_if_module_configured(RethRpcModule::Trace, trace.into_rpc())?;
         for method in UNSUPPORTED_DEBUG_METHODS {
             server.remove_method_from_configured(method);
         }
@@ -1166,6 +1173,9 @@ mod tests {
                         | "eth_callBundle"
                         | "debug_traceCall"
                         | "debug_traceCallMany"
+                        | "trace_call"
+                        | "trace_callMany"
+                        | "trace_rawTransaction"
                 )
             });
         Ok((methods, chain))

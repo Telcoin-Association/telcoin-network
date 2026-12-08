@@ -143,6 +143,7 @@ mod rpc_fee_history;
 mod rpc_fill_transaction;
 mod rpc_gas_price;
 pub mod rpc_server_args;
+mod rpc_trace;
 mod rpc_tx_forward;
 pub mod snapshot;
 pub mod system_calls;
