@@ -106,7 +106,9 @@ impl RethEnv {
     ///   the node restarts.
     /// - A parent below a restored datadir's state floor, refused with a
     ///   [`RestoredStateFloorError`](crate::error::RestoredStateFloorError) (reachable through
-    ///   `ProviderError::downcast_other_ref`), which no call on this datadir gets past.
+    ///   `ProviderError::downcast_other_ref`), which no call on this datadir gets past. That is the
+    ///   snapshot block itself. The blocks below it have no stored body, so they are
+    ///   [`TnRethError::EpochCloseBlockNotFound`], and a restored datadir never imports them.
     ///
     /// Any other provider fault may pass on a later call.
     ///
@@ -199,18 +201,20 @@ impl RethEnv {
             });
         }
 
-        let rewards = rewards_from_withdrawals(header, block.body().withdrawals.as_ref()).map_err(
-            |reason| TnRethError::InvalidEpochCloseWithdrawals { block: closing, reason },
-        )?;
-
         let parent = self.sealed_header_by_hash(header.parent_hash)?.ok_or(
             TnRethError::EpochCloseParentNotFound { block: closing, parent: header.parent_hash },
         )?;
 
-        // opened before the fee read, so a parent below the restored-state floor is always
-        // refused here with the typed `RestoredStateFloorError`, even when the closing block is
-        // below the floor too
+        // opened before the withdrawals check and the fee read, so a parent below the
+        // restored-state floor is always refused here with the typed `RestoredStateFloorError`.
+        // The order matters for a restore's snapshot block: it is stored with an empty body, which
+        // fails the withdrawals check whenever its header commits to withdrawals, so checking
+        // them first would blame the block for this datadir's floor
         let mut db = self.read_only_state_db(&parent)?;
+
+        let rewards = rewards_from_withdrawals(header, block.body().withdrawals.as_ref()).map_err(
+            |reason| TnRethError::InvalidEpochCloseWithdrawals { block: closing, reason },
+        )?;
 
         // a chain-global read failure is kept for the executor: a pre-fork adiri close never
         // records base fees, so it errors only if the replay reaches that step
