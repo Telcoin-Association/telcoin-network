@@ -480,9 +480,10 @@ mod tests {
     };
     use alloy::{
         consensus::constants::KECCAK_EMPTY,
+        eips::merge::EPOCH_SLOTS,
         primitives::{aliases::U184, Bloom},
         rpc::types::Withdrawal,
-        sol_types::{SolCall as _, SolEventInterface as _},
+        sol_types::{SolCall as _, SolEventInterface as _, SolValue as _},
     };
     use reth_primitives_traits::StorageSlotKey;
     use reth_revm::{
@@ -493,7 +494,7 @@ mod tests {
     use tn_config::WORKER_CONFIGS_ADDRESS;
     use tn_types::{
         gas_accumulator::{next_base_fee_for_config, RewardsCounter, WorkerFeeConfig},
-        Block, Committee, Genesis, RecoveredBlock, SealedHeader, TaskManager, WorkerId,
+        keccak256, Block, Committee, Genesis, RecoveredBlock, SealedHeader, TaskManager, WorkerId,
         EMPTY_RECEIPTS, MIN_PROTOCOL_BASE_FEE, U256,
     };
 
@@ -514,6 +515,16 @@ mod tests {
     /// The next-epoch fee the EIP-1559 rule gives for those inputs. The worker used 15M gas over
     /// its 30M target, which raises the fee by 15M / 30M / 8 = 1/16: 80 gwei + 5 gwei.
     const LIVE_NEXT_BASE_FEE: u64 = 85_000_000_000;
+
+    /// The registry's `StakeManager.balances` mapping slot. The registry inherits ERC-721 storage
+    /// (slots 0-5) and its enumerable extension (6-9) first; `StakeManager` then holds
+    /// `versions`, `balances` and `delegations` in 10-12, and slot 13 packs the stake version,
+    /// `Pausable`, `Ownable` and the registry's epoch fields.
+    const BALANCES_SLOT: u64 = 11;
+
+    /// The registry's `undistributedIssuance` slot, the first after that packed slot 13: the
+    /// epoch issuance that `applyIncentives` could not split evenly, kept for the next epoch.
+    const UNDISTRIBUTED_ISSUANCE_SLOT: u8 = 14;
 
     /// A temp chain and the handles that must outlive its env.
     struct TestChain {
@@ -622,7 +633,20 @@ mod tests {
         let accumulator = GasAccumulator::new_with_rewards(1, counter.clone());
         let chain =
             TestChain::new(test_genesis_with_consensus_registry(5), Some(accumulator.clone()))?;
+        let (committee, seeded) = seed_leader_counts(&chain, &counter).await?;
+        set_live_fee(&accumulator, 0, LIVE_BASE_FEE, LIVE_GAS_USED);
 
+        let closing = chain.execute(chain.spec.sealed_genesis_header(), 0, 1, true)?;
+        Ok(ClosedWithLeaders { chain, accumulator, counter, committee, seeded, closing })
+    }
+
+    /// Seed `counter` as `run_epoch` seeds it at epoch entry: the committee at the canonical tip,
+    /// then 3 leader counts for its first authority and 5 for its second. Returns the committee
+    /// and the seeded counts.
+    async fn seed_leader_counts(
+        chain: &TestChain,
+        counter: &RewardsCounter,
+    ) -> eyre::Result<(Committee, BTreeMap<Address, u32>)> {
         let committee =
             create_committee_from_state(chain.env.epoch_state_from_canonical_tip()?).await?;
         counter.set_committee(committee.clone());
@@ -635,10 +659,39 @@ mod tests {
         }
         let seeded = counter.get_address_counts();
         assert_eq!(seeded.len(), 2, "two leaders seeded");
-        set_live_fee(&accumulator, 0, LIVE_BASE_FEE, LIVE_GAS_USED);
+        Ok((committee, seeded))
+    }
 
-        let closing = chain.execute(chain.spec.sealed_genesis_header(), 0, 1, true)?;
-        Ok(ClosedWithLeaders { chain, accumulator, counter, committee, seeded, closing })
+    /// Close epoch 0 with the leader counts [`seed_leader_counts`] seeds, and commit the block
+    /// with `tamper` applied to its withdrawals and the header's `withdrawals_root` recomputed to
+    /// match. The database holds the close's honest execution while the body carries counts the
+    /// close did not apply, so only the replay's stored-state check can refuse the block. Returns
+    /// the chain, the honest block and the committed block's hash.
+    async fn close_with_tampered_withdrawals(
+        tamper: impl FnOnce(&mut Withdrawals),
+    ) -> eyre::Result<(TestChain, ExecutedBlock, B256)> {
+        let counter = RewardsCounter::default();
+        let accumulator = GasAccumulator::new_with_rewards(1, counter.clone());
+        let chain = TestChain::new(test_genesis_with_consensus_registry(5), Some(accumulator))?;
+        seed_leader_counts(&chain, &counter).await?;
+
+        let output = consensus_output_for_tests(2, 0, 1, true);
+        let payload = TNPayload::new_for_test(chain.spec.sealed_genesis_header(), &output);
+        let (honest, tampered) = commit_tampered_block(&chain.env, payload, |block| {
+            if let Some(withdrawals) = block.body.withdrawals.as_mut() {
+                tamper(withdrawals);
+                block.header.withdrawals_root =
+                    Some(calculate_withdrawals_root(withdrawals.as_ref()));
+            }
+        })?;
+        assert_ne!(
+            tampered.recovered_block.body().withdrawals,
+            honest.recovered_block.body().withdrawals,
+            "the withdrawals are tampered"
+        );
+
+        let hash = tampered.recovered_block.hash();
+        Ok((chain, honest, hash))
     }
 
     /// Put `worker` at `base_fee` with `gas_used` gas this epoch in the live accumulator: the two
@@ -937,6 +990,44 @@ mod tests {
         Ok(())
     }
 
+    /// A close that is canonical but whose execution output is not yet committed is refused as
+    /// this node's to retry, `BlockHashNotFound` naming the block, and the same call succeeds once
+    /// the output is committed. The block is made canonical in memory only, as the first steps of
+    /// `execute_payload_and_update_canonical_chain` do, and committed afterwards by its last two.
+    #[tokio::test]
+    async fn test_replay_epoch_close_unpersisted_block_is_a_provider_error() -> eyre::Result<()> {
+        let chain = TestChain::new(test_genesis_with_consensus_registry(5), None)?;
+        let output = consensus_output_for_tests(2, 0, 1, true);
+        let payload = TNPayload::new_for_test(chain.spec.sealed_genesis_header(), &output);
+        let block = chain.env.build_block_from_batch_payload(
+            payload,
+            &Vec::new(),
+            &mut OutputTrieOverlay::new(),
+        )?;
+        let header = block.recovered_block.clone_sealed_header();
+        let hash = header.hash();
+
+        let in_memory = chain.env.blockchain_provider().canonical_in_memory_state();
+        in_memory.update_chain(NewCanonicalChain::Commit { new: vec![block.clone()] });
+        in_memory.set_canonical_head(header.clone());
+        assert_eq!(chain.env.canonical_tip().hash(), hash, "the close is canonical");
+        assert_eq!(chain.env.last_block_number()?, 0, "and not committed");
+
+        match chain.env.replay_epoch_close(hash) {
+            Err(TnRethError::Provider(ProviderError::BlockHashNotFound(missing))) => {
+                assert_eq!(missing, hash)
+            }
+            other => panic!("expected the block's hash not found, got {other:?}"),
+        }
+
+        chain.env.finish_executing_output(vec![block], None)?;
+        chain.env.finalize_block(header)?;
+        let traces = chain.env.replay_epoch_close(hash)?;
+        assert_eq!(labels(&traces), POST_FORK_CLOSE, "{traces:#?}");
+
+        Ok(())
+    }
+
     /// The `applyIncentives` calldata the replay sends is exactly the leader counts the canonical
     /// close was executed with, which the block records in its withdrawals.
     #[tokio::test]
@@ -969,6 +1060,84 @@ mod tests {
         let expected: Vec<(Address, U256)> =
             withdrawals.iter().map(|w| (w.address, U256::from(w.amount))).collect();
         assert_eq!(sent, expected, "one RewardInfo per withdrawal, in withdrawal order");
+
+        Ok(())
+    }
+
+    /// A body whose leader counts the close did not apply replays to state other than this node
+    /// stored, and is refused. The first leader's count goes from 3 to 4 with the withdrawals root
+    /// recomputed, so the header checks pass and the stored-state check refuses the block.
+    ///
+    /// The first key to differ is the registry's `undistributedIssuance`: weights 3 and 5 split
+    /// the epoch issuance exactly, while 4 and 5 leave one wei of dust. The leaders' balances
+    /// differ too, but their slots are hashes and sort after slot 14.
+    #[tokio::test]
+    async fn test_replay_epoch_close_detects_replay_writing_other_state() -> eyre::Result<()> {
+        let (chain, _, hash) =
+            close_with_tampered_withdrawals(|withdrawals| withdrawals[0].amount = 4).await?;
+
+        match chain.env.replay_epoch_close(hash) {
+            Err(TnRethError::EpochCloseStateMismatch { block, diff }) => {
+                assert_eq!(block, hash);
+                assert_eq!(
+                    *diff,
+                    EpochCloseStateDiff::Storage {
+                        address: CONSENSUS_REGISTRY_ADDRESS,
+                        slot: B256::with_last_byte(UNDISTRIBUTED_ISSUANCE_SLOT),
+                        replay: U256::from(1),
+                        stored: U256::ZERO,
+                    }
+                );
+            }
+            other => panic!("expected a state mismatch, got {other:?}"),
+        }
+
+        Ok(())
+    }
+
+    /// A body that leaves out a leader the close paid is refused: the block changed state the
+    /// replay does not write. The first of the two leaders is dropped with the withdrawals root
+    /// recomputed, so the replay pays the whole issuance to the second.
+    ///
+    /// The first key to differ is the dropped leader's `balances` entry, a slot only the block's
+    /// stored changes list: the replay leaves it at the leader's stake, and the block added the
+    /// leader's 3/8 share of the epoch issuance.
+    #[tokio::test]
+    async fn test_replay_epoch_close_detects_a_change_the_replay_missed() -> eyre::Result<()> {
+        let (chain, honest, hash) = close_with_tampered_withdrawals(|withdrawals| {
+            withdrawals.remove(0);
+        })
+        .await?;
+        let dropped = honest
+            .recovered_block
+            .body()
+            .withdrawals
+            .as_ref()
+            .and_then(|withdrawals| withdrawals.first())
+            .map(|withdrawal| withdrawal.address)
+            .ok_or_else(|| eyre::eyre!("the honest close pays two leaders"))?;
+
+        // test_genesis_with_consensus_registry: 1,000,000 TEL staked, 25,806 TEL issued per epoch
+        let tel = U256::from(10).pow(U256::from(18));
+        let stake = U256::from(1_000_000) * tel;
+        let share = U256::from(25_806) * tel * U256::from(3) / U256::from(8);
+        let slot = keccak256((dropped, U256::from(BALANCES_SLOT)).abi_encode());
+
+        match chain.env.replay_epoch_close(hash) {
+            Err(TnRethError::EpochCloseStateMismatch { block, diff }) => {
+                assert_eq!(block, hash);
+                assert_eq!(
+                    *diff,
+                    EpochCloseStateDiff::Storage {
+                        address: CONSENSUS_REGISTRY_ADDRESS,
+                        slot,
+                        replay: stake,
+                        stored: stake + share,
+                    }
+                );
+            }
+            other => panic!("expected a state mismatch, got {other:?}"),
+        }
 
         Ok(())
     }
@@ -1014,6 +1183,68 @@ mod tests {
             env.replay_epoch_close(closing_hash)?,
             first,
             "a later block must not change the replay"
+        );
+
+        Ok(())
+    }
+
+    /// A close replays to the same traces after a later close has rewritten the registry slots
+    /// it wrote, so the stored-state check reads the state after the block, not the latest state.
+    /// Block 1 closes epoch 0 and block 2 closes epoch 1; each replays to its own close.
+    #[tokio::test]
+    async fn test_replay_epoch_close_after_a_later_close() -> eyre::Result<()> {
+        let chain = TestChain::new(test_genesis_with_consensus_registry(5), None)?;
+        let first = chain.execute(chain.spec.sealed_genesis_header(), 0, 1, true)?;
+        let first_hash = first.recovered_block.hash();
+        let at_tip = chain.env.replay_epoch_close(first_hash)?;
+
+        let second = chain.execute(first.recovered_block.clone_sealed_header(), 1, 2, true)?;
+        let second_hash = second.recovered_block.hash();
+        assert_eq!(chain.env.canonical_tip().hash(), second_hash, "the second close is the tip");
+
+        let first_traces = chain.env.replay_epoch_close(first_hash)?;
+        assert_eq!(first_traces, at_tip, "a later close must not change the replay");
+        let second_traces = chain.env.replay_epoch_close(second_hash)?;
+        assert_eq!(labels(&second_traces), POST_FORK_CLOSE, "{second_traces:#?}");
+
+        // each close announces the epoch its own block entered, from the block after it
+        let announced = |traces: &[SystemCallTrace]| -> Vec<(u32, u64)> {
+            new_epochs(&traces[2])
+                .into_iter()
+                .map(|(_, new_epoch)| (new_epoch.epoch.epochId, new_epoch.epoch.blockHeight))
+                .collect()
+        };
+        assert_eq!(announced(&first_traces), [(1, 2)]);
+        assert_eq!(announced(&second_traces), [(2, 3)]);
+
+        Ok(())
+    }
+
+    /// A close replays to the same traces with more than `EPOCH_SLOTS` (32) blocks above it, the
+    /// distance past which reth's historical state provider warns that a state root built from
+    /// its reverts may run out of memory. The check reads the block's own changes and the state
+    /// after it, whatever the block's distance from the tip.
+    #[tokio::test]
+    async fn test_replay_epoch_close_far_behind_tip() -> eyre::Result<()> {
+        let chain = TestChain::new(test_genesis_with_consensus_registry(5), None)?;
+        let closing = chain.execute(chain.spec.sealed_genesis_header(), 0, 1, true)?;
+        let closing_hash = closing.recovered_block.hash();
+        let at_tip = chain.env.replay_epoch_close(closing_hash)?;
+
+        let mut parent = closing.recovered_block.clone_sealed_header();
+        for subdag_index in 2..EPOCH_SLOTS + 3 {
+            parent = chain
+                .execute(parent, 1, subdag_index, false)?
+                .recovered_block
+                .clone_sealed_header();
+        }
+        let distance = chain.env.last_block_number()? - closing.recovered_block.number;
+        assert!(distance > EPOCH_SLOTS, "the close is {distance} blocks behind the tip");
+
+        assert_eq!(
+            chain.env.replay_epoch_close(closing_hash)?,
+            at_tip,
+            "distance from the tip must not change the replay"
         );
 
         Ok(())
@@ -1290,6 +1521,26 @@ mod tests {
                 other => panic!("floor {floor}: expected a provider error, got {other:?}"),
             }
         }
+
+        Ok(())
+    }
+
+    /// A parent at the restored-state floor replays. The floor is the block whose state a
+    /// restored node imported, so the parent's state is there to execute over, and a closing
+    /// block above the floor is one the node executed itself, with its changes stored.
+    #[tokio::test]
+    async fn test_replay_epoch_close_parent_at_restored_floor_replays() -> eyre::Result<()> {
+        let mut chain = TestChain::new(test_genesis_with_consensus_registry(5), None)?;
+        let parent = chain.execute(chain.spec.sealed_genesis_header(), 0, 1, false)?;
+        let closing = chain.execute(parent.recovered_block.clone_sealed_header(), 0, 2, true)?;
+        let floor = parent.recovered_block.number;
+
+        chain.env.write_restored_state_floor(floor)?;
+        chain = chain.reopen()?;
+        assert_eq!(chain.env.restored_state_floor(), Some(floor), "the marker was read");
+
+        let traces = chain.env.replay_epoch_close(closing.recovered_block.hash())?;
+        assert_eq!(labels(&traces), POST_FORK_CLOSE, "{traces:#?}");
 
         Ok(())
     }

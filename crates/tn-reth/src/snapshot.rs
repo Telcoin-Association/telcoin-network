@@ -2939,6 +2939,65 @@ mod tests {
         Ok(())
     }
 
+    /// An epoch close executed on a restored datadir replays. The datadir is restored at block 1,
+    /// which closed epoch 0, then executes block 2, which closes epoch 1 over the imported state,
+    /// and block 3 above it. The replay executes over the state at the floor, and its
+    /// stored-state check reads the state after block 2 from history: the import stored no
+    /// changes for block 1 but a history entry at block 1 for each key it imported, so a key
+    /// block 2 left alone reads as its imported value.
+    #[tokio::test]
+    async fn replay_epoch_close_on_a_restored_datadir() -> eyre::Result<()> {
+        let genesis = test_genesis_with_consensus_registry_and_workers(5, vec![(0u8, 30_000_000)]);
+        let chain: Arc<RethChainSpec> = Arc::new(genesis.into());
+        let src_dir = TempDir::new()?;
+        let src_tm = TaskManager::new("Replay Restored Source");
+        let source = RethEnv::new_for_temp_chain(chain.clone(), src_dir.path(), &src_tm, None)?;
+        let payload = TNPayload::new_for_test(
+            chain.sealed_genesis_header(),
+            &consensus_output_for_tests(2, 0, 1, true),
+        );
+        let snapshot = execute_payload_and_update_canonical_chain(&source, payload, vec![])?
+            .recovered_block
+            .clone_sealed_header();
+
+        let final_state = BlockNumHash::new(snapshot.number, snapshot.hash());
+        let pack_dir = TempDir::new()?;
+        export_pack(&source, snapshot.state_root, &[snapshot.header().clone()], pack_dir.path());
+        let dst_dir = TempDir::new()?;
+        let dst_tm = TaskManager::new("Replay Restored Dest");
+        restore_through_import(
+            chain.clone(),
+            dst_dir.path(),
+            &dst_tm,
+            std::slice::from_ref(&snapshot),
+            final_state,
+            pack_dir.path(),
+        )?
+        .finish(final_state)?;
+        let (dst_config, dst_db) = temp_config_and_db(chain, dst_dir.path())?;
+        let restored = RethEnv::new(&dst_config, &dst_tm, dst_db, None, GasAccumulator::new(1))?;
+        assert_eq!(restored.restored_state_floor(), Some(snapshot.number));
+
+        let payload = TNPayload::new_for_test(snapshot, &consensus_output_for_tests(2, 1, 2, true));
+        let closing = execute_payload_and_update_canonical_chain(&restored, payload, vec![])?
+            .recovered_block
+            .clone_sealed_header();
+        let payload =
+            TNPayload::new_for_test(closing.clone(), &consensus_output_for_tests(2, 2, 3, false));
+        execute_payload_and_update_canonical_chain(&restored, payload, vec![])?;
+        assert_eq!(restored.last_block_number()?, closing.number + 1, "the close is not the tip");
+
+        let traces = restored.replay_epoch_close(closing.hash())?;
+        let labels: Vec<&str> = traces.iter().map(|trace| trace.label).collect();
+        assert_eq!(
+            labels,
+            ["apply_incentives", "apply_slashes", "conclude_epoch", "record_base_fees"],
+            "the restored node's close replays"
+        );
+
+        Ok(())
+    }
+
     /// `real_header_floor` derives the guaranteed-real header bound from the floor marker:
     /// no marker => 0 (every header is real down to genesis), marker `B` =>
     /// `max(1, B - (BLOCKHASH_ANCESTORS - 1))`, the bound backward header walks must not cross
