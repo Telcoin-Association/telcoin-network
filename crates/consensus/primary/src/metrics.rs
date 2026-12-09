@@ -7,13 +7,14 @@ use reth_metrics::{
     Metrics,
 };
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
 };
-use tn_types::{Epoch, Noticer, Round, TaskSpawner};
+use tn_types::{AuthorityIdentifier, Committee, Epoch, Noticer, Round, TaskSpawner};
 use tokio::sync::watch;
 use tracing::debug;
 
@@ -670,6 +671,44 @@ impl OrderHoldHandles {
         Self {
             headers_held: metrics::counter!("tn_primary.headers_held_total"),
             digests_held: metrics::gauge!("tn_primary.digests_held"),
+        }
+    }
+}
+
+/// The `tn_primary_late_parents_total{origin}` counters (issue #1803), one per committee member,
+/// resolved once when a proposer is built for an epoch.
+///
+/// A late parent is a certificate that reached the proposer after it had moved past the
+/// certificate's round. A certificate is a parent only in the next round, so no header of this
+/// node lists it, and unless another node's header does, it is never committed. `origin` is the
+/// certificate's author, as the `origin=` field of the consensus logs prints it.
+#[derive(Clone, Debug)]
+pub(crate) struct LateParentsHandles {
+    /// One counter per committee member.
+    by_origin: BTreeMap<AuthorityIdentifier, Counter>,
+}
+
+impl LateParentsHandles {
+    /// Resolve one counter for each member of `committee`.
+    pub(crate) fn new(committee: &Committee) -> Self {
+        let by_origin = committee
+            .authorities()
+            .into_iter()
+            .map(|authority| {
+                let origin = authority.id();
+                let counter =
+                    metrics::counter!("tn_primary.late_parents_total", "origin" => origin.to_string());
+                (origin, counter)
+            })
+            .collect();
+        Self { by_origin }
+    }
+
+    /// Count one late parent from `origin`. A certificate from outside the committee does not
+    /// reach the proposer, so it has no counter.
+    pub(crate) fn record(&self, origin: &AuthorityIdentifier) {
+        if let Some(counter) = self.by_origin.get(origin) {
+            counter.increment(1);
         }
     }
 }

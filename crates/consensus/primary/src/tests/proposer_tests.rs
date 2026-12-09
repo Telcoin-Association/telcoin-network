@@ -1117,6 +1117,59 @@ async fn test_mixed_epoch_parents_need_a_current_epoch_quorum() {
     assert_eq!(proposer.last_parents, current[..3], "the stale parent is not kept");
 }
 
+/// Issue #1803: a certificate that reaches the proposer after it moved past the certificate's
+/// round counts once in `tn_primary_late_parents_total` under its origin. A parent of the current
+/// round is still used, and one from another epoch is dropped before the round is compared, so
+/// neither counts.
+#[tokio::test]
+async fn test_late_parents_count_by_origin() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let task_manager = TaskManager::default();
+    let (fixture, _cb, mut proposer) =
+        metrics::with_local_recorder(&recorder, || proposer_in_epoch_nine(&task_manager));
+    assert_eq!(fixture.committee().size(), 4, "the quorum below assumes four authorities");
+
+    // a quorum of round 5 moves the proposer to round 5, and the fourth certificate of that
+    // round still joins the parents
+    let round5 = parents_at(&fixture, 5, 9, 4);
+    proposer.process_parents(round5[..3].to_vec(), 5).unwrap();
+    proposer.process_parents(vec![round5[3].clone()], 5).unwrap();
+    // a stale epoch's certificates, then round-4 certificates from the first two authorities and
+    // the second one's again
+    proposer.process_parents(parents_at(&fixture, 3, 8, 4), 3).unwrap();
+    let round4 = parents_at(&fixture, 4, 9, 2);
+    proposer.process_parents(round4.clone(), 4).unwrap();
+    proposer.process_parents(vec![round4[1].clone()], 4).unwrap();
+    assert_eq!(proposer.round, 5);
+    assert_eq!(proposer.last_parents, round5, "late parents do not join the parents");
+
+    let late: BTreeMap<String, u64> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "tn_primary.late_parents_total")
+        .map(|(key, _, _, value)| {
+            let origin = key
+                .key()
+                .labels()
+                .find(|label| label.key() == "origin")
+                .map(|label| label.value().to_string())
+                .expect("an origin label");
+            let DebugValue::Counter(count) = value else { panic!("not a counter: {value:?}") };
+            (origin, count)
+        })
+        .collect();
+    let expected: BTreeMap<String, u64> = fixture
+        .authorities()
+        .enumerate()
+        .map(|(i, authority)| (authority.id().to_string(), [1, 2, 0, 0][i]))
+        .collect();
+    assert_eq!(late, expected, "one series per member, counting its late certificates");
+}
+
 // ---- bench5 f3-rejoin ----
 
 /// A proposer for `config`'s authority on `cb`, built the way the primary builds it once
