@@ -110,6 +110,10 @@ impl RethEnv {
     ///
     /// Any other provider fault may pass on a later call.
     ///
+    /// [`TnRethError::EpochCloseReplayBusy`] means another replay was running on this env when
+    /// the call came. It says nothing about the block, and the same call on this node succeeds
+    /// once the other replay has returned.
+    ///
     /// Every other variant is a refusal that repeats on each call for the same hash with this
     /// build:
     ///
@@ -162,13 +166,20 @@ impl RethEnv {
     /// the block, its parent's header and the fee words take brief ones of their own. It blocks
     /// the calling thread, so async callers should run it on a blocking task
     /// (`tokio::task::spawn_blocking`).
-    /// One replay runs at a time across every clone of the env: a second caller waits on its own
-    /// (blocking) thread until the first returns, and the queue of waiting callers is not
-    /// bounded. The traces for a given hash never change under the same build, so callers should
-    /// cache them rather than replay a block again.
+    ///
+    /// One replay runs at a time across every clone of the env. An overlapping call is refused
+    /// with [`TnRethError::EpochCloseReplayBusy`] rather than queued, because a queued caller
+    /// would hold a thread of the blocking pool it shares with the node. A caller whose calls can
+    /// overlap should serialize them itself before `spawn_blocking`, with an async mutex or a
+    /// one-permit semaphore, where waiting costs no thread. The traces for a given hash never
+    /// change under the same build, so callers should cache them rather than replay a block
+    /// again.
     pub fn replay_epoch_close(&self, closing: B256) -> TnRethResult<Vec<SystemCallTrace>> {
-        // taken before anything is read, so a caller that waits holds no read transaction
-        let _one_replay_at_a_time = self.inner.epoch_close_replay_gate.lock();
+        // refused rather than queued: a caller waiting here would hold a thread of the blocking
+        // pool it shares with the node
+        let Some(_one_replay_at_a_time) = self.inner.epoch_close_replay_gate.try_lock() else {
+            return Err(TnRethError::EpochCloseReplayBusy(closing));
+        };
 
         // the executor's log lines read like canonical execution; the span marks them as a replay's
         let span = info_span!(target: "telcoin", "epoch-close-replay", block = %closing);
@@ -986,6 +997,28 @@ mod tests {
             matches!(err, TnRethError::EpochCloseBlockNotFound(hash) if hash == unknown),
             "unexpected error: {err:?}"
         );
+
+        Ok(())
+    }
+
+    /// A call made while another replay holds the gate is refused at once, naming the block,
+    /// and the same call replays once the gate is free.
+    #[tokio::test]
+    async fn test_replay_epoch_close_refuses_an_overlapping_call() -> eyre::Result<()> {
+        let chain = TestChain::new(test_genesis_with_consensus_registry(5), None)?;
+        let closing = chain.execute(chain.spec.sealed_genesis_header(), 0, 1, true)?;
+        let closing_hash = closing.recovered_block.hash();
+
+        let running = chain.env.inner.epoch_close_replay_gate.lock();
+        let err = chain.env.replay_epoch_close(closing_hash).expect_err("the gate is held");
+        assert!(
+            matches!(err, TnRethError::EpochCloseReplayBusy(hash) if hash == closing_hash),
+            "unexpected error: {err:?}"
+        );
+
+        drop(running);
+        let traces = chain.env.replay_epoch_close(closing_hash)?;
+        assert_eq!(labels(&traces), POST_FORK_CLOSE, "{traces:#?}");
 
         Ok(())
     }

@@ -150,8 +150,8 @@ struct RethEnvInner {
     /// position feeds (`RethEnv::cache_persisted_batches`), once installed: in a pointer datadir
     /// once its batches have a source (packs attached, or a test build's memory batches).
     tx_body_cache_fill: std::sync::OnceLock<TxBodyCacheFill>,
-    /// Lets one `RethEnv::replay_epoch_close` run at a time across every clone of this env; a
-    /// second caller waits.
+    /// Lets one `RethEnv::replay_epoch_close` run at a time across every clone of this env; an
+    /// overlapping call is refused with `TnRethError::EpochCloseReplayBusy`, not queued.
     epoch_close_replay_gate: parking_lot::Mutex<()>,
     /// TEST-ONLY: number of pending injected pre-commit persist faults.
     ///

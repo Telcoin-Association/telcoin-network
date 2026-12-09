@@ -163,6 +163,10 @@ pub enum TnRethError {
     /// the first one stays.
     #[error("a persisted-batch sink is already installed")]
     PersistedBatchSinkAlreadySet,
+    /// `RethEnv::replay_epoch_close` was called while another replay was running on this env.
+    /// One runs at a time; call again once the other has returned.
+    #[error("epoch close replay: another replay is running; block {0} was not replayed")]
+    EpochCloseReplayBusy(B256),
     /// `RethEnv::replay_epoch_close` was given a block hash this node does not have.
     #[error("epoch close replay: block {0} not found")]
     EpochCloseBlockNotFound(B256),
