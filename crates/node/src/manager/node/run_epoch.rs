@@ -140,13 +140,10 @@ where
         epoch_mode: RunEpochMode,
         gas_accumulator: GasAccumulator,
     ) -> eyre::Result<RunEpochMode> {
-        // entering the epoch after a live close: how long after the closing output's commit
-        let entry_lag_ms = self.closing_committed_at.take().map(|committed_at| {
-            let lag = committed_at.elapsed();
-            self.metrics.entry_lag_seconds.set(lag.as_secs_f64());
-            lag.as_millis()
-        });
-        info!(target: "epoch-manager", ?entry_lag_ms, "Starting epoch");
+        // entering the epoch after a live close: the closing output's commit time, for the entry
+        // lag recorded once this epoch's consensus has started
+        let closing_committed_at = self.closing_committed_at.take();
+        info!(target: "epoch-manager", "Starting epoch");
         // counts epoch transitions AND mid-epoch restarts (recovery/flapping signal)
         self.metrics.record_epoch_run(&epoch_mode);
 
@@ -415,13 +412,32 @@ where
             self.consensus_chain.clone(),
             self.epoch_boundary,
         );
+        if let Some(committed_at) = closing_committed_at {
+            let lag = committed_at.elapsed();
+            self.metrics.entry_lag_seconds.set(lag.as_secs_f64());
+            info!(
+                target: "epoch-manager",
+                entry_lag_ms = lag.as_millis(),
+                ?node_mode,
+                "epoch consensus started after the close"
+            );
+        }
 
         // Snapshot the previous cache before any new builder can write this epoch's batches.
         // Recovery removes only completed snapshot entries, retaining unfinished work on shutdown.
-        self.orphan_batches(engine.clone(), workers.clone(), current_epoch).await?;
+        // The epoch's network loops are running and spawning a task per message: keep taking
+        // them in while the recovery awaits, so the spawn queue does not overflow (#1806).
+        epoch_task_manager
+            .take_in_tasks_while(self.orphan_batches(
+                engine.clone(),
+                workers.clone(),
+                current_epoch,
+            ))
+            .await?;
 
         let batch_builder_task_spawner = epoch_task_manager.get_spawner();
         for worker in &mut workers {
+            epoch_task_manager.update_tasks();
             let worker_id = worker.id();
             let base_fee = gas_accumulator.base_fee(worker_id).base_fee();
             if produces_batches(worker.seals_via_quorum(), proposer_started) {
@@ -517,8 +533,8 @@ where
                 })?;
                 // The closing epoch's network loops keep spawning a task per message until the
                 // abort below, and under load the close waits seconds for the closing output's
-                // execution. Keep tracking those tasks meanwhile, so every one of them is aborted
-                // with the epoch.
+                // execution. Keep tracking those tasks meanwhile, so the abort reaches them: past
+                // the spawn queue's 1,000 slots an untracked task outlives the epoch.
                 epoch_task_manager
                     .track_tasks_while(async {
                         self.close_epoch(
@@ -605,15 +621,11 @@ where
         // certificate pack once they are gone). Then abort whatever is still running, including
         // tasks spawned during this wait.
         epoch_task_manager.wait_for_exit(EPOCH_TASK_EXIT_GRACE).await;
-        epoch_task_manager.abort_all_tasks();
         // Expect complaints from join so swallow those errors...
         // If we timeout here something is not playing nice and shutting down so return the
-        // timeout.
-        tokio::time::timeout(
-            Duration::from_millis(500),
-            epoch_task_manager.wait_for_task_shutdown(),
-        )
-        .await?;
+        // timeout. A task spawned while the abort lands is aborted in a further pass.
+        tokio::time::timeout(Duration::from_millis(500), epoch_task_manager.abort_and_join_tasks())
+            .await?;
         let certificate_pack = self.certificate_pack.take();
         self.finish_epoch(
             engine,
@@ -1447,8 +1459,9 @@ fn store_failure<DB: TNDatabase>(
 /// not enough: it reaches the slowest validator routinely while that validator still closes the
 /// epoch itself, because the record collector asks for the running epoch's record every few
 /// seconds. A validator exactly one epoch behind is demoted by the certificate branch of the
-/// primary network handler's behind-consensus check once the next epoch's certificates pass its
-/// activity window (about forty rounds), or sooner by a consensus result that skips ahead. Only an
+/// primary network handler's behind-consensus check once the next epoch's certificates pass the
+/// rebuild window (78 rounds at a `gc_depth` of 50), or sooner by a consensus result that skips
+/// ahead. Only an
 /// active validator acts on it: an inactive one is already catching up and an observer follows
 /// the network anyway.
 fn certified_record_closes_running_epoch(

@@ -474,6 +474,23 @@ impl TaskManager {
         }
     }
 
+    /// Run `work` to its end while taking in the tasks this manager's [`TaskSpawner`]s spawn
+    /// meanwhile, as [`Self::track_tasks_while`] does, but leave every task in the set: one that
+    /// ends meanwhile, a failed critical task included, is reported by the join that follows.
+    ///
+    /// For work an epoch's start awaits after its network loops have started and before the join
+    /// that waits for the epoch's end, so a failure in that window still ends the epoch.
+    pub async fn take_in_tasks_while<F: Future>(&mut self, work: F) -> F::Output {
+        let mut work = pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                out = &mut work => return out,
+                Some(task) = self.new_task_rx.recv() => self.tasks.push(task),
+            }
+        }
+    }
+
     /// Signal every task this manager spawned to exit, as dropping the manager does, and keep the
     /// manager so [`Self::wait_for_exit`] can wait for them. Reth's blocking tasks
     /// (`spawn_reth_task` on the blocking pool) end only on this notice: [`Self::abort`] cannot
@@ -515,6 +532,25 @@ impl TaskManager {
     pub fn abort_all_tasks(&mut self) {
         self.update_tasks();
         self.abort();
+    }
+
+    /// Abort every task, the queued ones included, and join them, as [`Self::abort_all_tasks`]
+    /// and then [`Self::wait_for_task_shutdown`] do, until no task is left queued.
+    ///
+    /// An abort takes effect at a task's next yield, so a task being polled on another thread when
+    /// it lands finishes that poll, and a task it spawns in it reaches the queue after the abort
+    /// took the queue in. Once the join has seen the tasks that spawned end, another pass aborts
+    /// what they left queued. A pass runs again only for tasks queued since the previous one, so a
+    /// task that outlives its abort (a blocking one) does not by itself repeat it; a caller that
+    /// must not wait on a task that keeps spawning bounds this with a timeout.
+    pub async fn abort_and_join_tasks(&mut self) {
+        loop {
+            self.abort_all_tasks();
+            self.wait_for_task_shutdown().await;
+            if self.new_task_rx.is_empty() {
+                return;
+            }
+        }
     }
 
     /// Take any tasks on the new task queue and put them in the task list.
@@ -1445,6 +1481,69 @@ mod test {
         manager.abort_all_tasks();
         manager.wait_for_task_shutdown().await;
         assert_eq!(Arc::strong_count(&alive), 1, "the queued tasks were aborted");
+    }
+
+    /// Issue #1806 review: as an epoch starts, its network loops spawn tasks while the start still
+    /// awaits other work, before the join reads the queue. Spawned while `take_in_tasks_while`
+    /// runs, all 1,500 are tracked, and a critical task that failed meanwhile stays in the set, so
+    /// the join that follows still reports it.
+    #[tokio::test]
+    async fn tasks_taken_in_while_work_runs_stay_for_the_join() {
+        const SPAWNED: usize = 1_500;
+        let mut manager = TaskManager::new("starting");
+        let spawner = manager.get_spawner();
+        spawner.spawn_critical_task("primary", async { Err(TaskError::from_message("failed")) });
+        let alive = Arc::new(());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let producer_alive = alive.clone();
+        tokio::spawn(async move {
+            for i in 0..SPAWNED {
+                spawn_holder(&spawner, format!("message-{i}"), &producer_alive);
+                tokio::task::yield_now().await;
+            }
+            drop(producer_alive);
+            let _ = done_tx.send(());
+        });
+        manager.take_in_tasks_while(done_rx).await.expect("the producer finished");
+        assert_eq!(manager.tasks.len(), SPAWNED + 1, "every task is tracked, the failed one too");
+        let ended = manager.until_task_ends(ShutdownNotifier::new()).await;
+        assert!(ended.is_err(), "the join reports the failed critical task");
+        manager.abort_and_join_tasks().await;
+        assert_eq!(Arc::strong_count(&alive), 1, "every spawned task was aborted");
+    }
+
+    /// A task being polled on another thread when the abort lands finishes that poll, and a task
+    /// it spawns then reaches the queue after the abort took the queue in: `abort_all_tasks` and a
+    /// join left it running until the manager was dropped (#1806 review). `abort_and_join_tasks`
+    /// takes it in and aborts it too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_spawned_during_the_abort_is_aborted_too() {
+        let mut manager = TaskManager::new("closing epoch");
+        let spawner = manager.get_spawner();
+        let alive = Arc::new(());
+        let (in_poll_tx, in_poll_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let loop_alive = alive.clone();
+        let inner = spawner.clone();
+        spawner.spawn_task("network events loop", async move {
+            let _ = in_poll_tx.send(());
+            // the rest of this poll runs without yielding, as handling a run of ready messages
+            // does, and spawns a task for a message
+            resume_rx.recv().expect("resumed");
+            spawn_holder(&inner, "message".to_string(), &loop_alive);
+            drop(loop_alive);
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        in_poll_rx.await.expect("the loop task is being polled");
+        // the poll resumes after the abort below has taken the queue in
+        let resume = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            resume_tx.send(()).expect("resume the poll");
+        });
+        manager.abort_and_join_tasks().await;
+        resume.join().expect("the poll resumed");
+        assert_eq!(Arc::strong_count(&alive), 1, "the task spawned during the abort was aborted");
     }
 
     /// `wait_for_exit` gives queued tasks the grace too. Without taking them in first it found

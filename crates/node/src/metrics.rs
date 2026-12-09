@@ -43,8 +43,9 @@ pub(crate) struct EpochMetrics {
     /// At the latest epoch close this node detected: seconds from the detection to the
     /// execution of the closing output, the wait before the epoch record can be written.
     pub(crate) close_drain_seconds: Gauge,
-    /// Seconds from the closing output's commit timestamp to the start of the next epoch on this
-    /// node, for the latest epoch it entered across a close it detected.
+    /// Seconds from the closing output's commit timestamp to the start of the next epoch's
+    /// consensus on this node (its primary, when it proposes, and the subscriber), for the latest
+    /// epoch it entered across a close it detected.
     ///
     /// A certificate of the next epoch demotes this node once its round passes the rebuild
     /// window (`tn_primary_epoch_entry_rounds_behind` shows how close that came), so this is the

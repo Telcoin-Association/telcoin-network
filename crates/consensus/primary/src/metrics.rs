@@ -682,6 +682,9 @@ impl OrderHoldHandles {
 /// certificate's round. A certificate is a parent only in the next round, so no header of this
 /// node lists it, and unless another node's header does, it is never committed. `origin` is the
 /// certificate's author, as the `origin=` field of the consensus logs prints it.
+///
+/// The node's own certificates count too. After the proposer jumps ahead (catch-up, a rejoin),
+/// every certificate of the rounds it skipped counts, so read the rate over steady rounds.
 #[derive(Clone, Debug)]
 pub(crate) struct LateParentsHandles {
     /// One counter per committee member.
