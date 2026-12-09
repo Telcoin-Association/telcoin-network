@@ -101,7 +101,9 @@ Rows whose bytes no longer decode — after a schema change or on-disk corruptio
 4. **Closest-peers walk on the discovery heartbeat.**
    The peer manager's heartbeat runs every 30 seconds.
    When the pool of dialable discovery candidates is below its target, the node issues a closest-peers query for a random key, which is the standard Kademlia way to sample unfamiliar regions of the routing table.
-   A node under effective Closed admission skips that query: its pool holds only admitted peers, which the record lookups find, and it would refuse every dial the query starts.
+   A node under effective Closed admission skips that query.
+   Most peers a random query meets are outside its admitted set, so most of the dials the query starts would be refused and counted as denials.
+   It reaches its admitted peers without the query: through the committee dials at each epoch start, and the dials that vote, certificate and batch traffic starts to a member that is not connected.
    Candidates are dialed at random from the pool until the connection target is met.
 5. **Peer exchange on graceful disconnect.**
    A node that is over its peer target disconnects gracefully and sends a peer-exchange map first, which the receiver folds into its discovery pool.
@@ -114,11 +116,17 @@ Every candidate from any source is filtered before it is dialed: never the node'
 Two more filters keep a node from dialing peers that will not take the connection:
 
 - A node in neither the current nor the next committee leaves out committee members it was not given as bootstrap, trusted or committee peers. Validators commonly admit only each other and a few listed nodes, so such a dial from a public node is dropped at their firewall.
-- A peer whose last dial failed, or whose last connection opened by this node closed within ten seconds, is left out for two minutes.
+- A peer whose last dial failed, or whose last connection opened by this node closed within ten seconds, is left out for two minutes, or until a connection to it in either direction succeeds. A node in the current or next committee never holds back committee members or its bootstrap, trusted or committee peers this way.
 
-The same two filters refuse, before anything is sent, a dial the peer manager did not ask for: one Kademlia starts during a query, or a stream open to a peer that is not connected.
-Sync streams go to connected peers, so a refused stream open is one to a peer that just disconnected, and the sync moves on to its next peer.
-Dials the node asks for itself, to its bootstrap peers, trusted peers and committee, are not filtered.
+The same two filters refuse, before anything is sent, every dial the peer manager did not ask for:
+
+- a dial Kademlia starts during a query or its bootstrap;
+- the dial a request starts to a peer that is not connected: vote requests, batch reports, and certificate fetches, which go to every other committee member;
+- a sync stream opened to a peer that is not connected; consensus-output, epoch-pack and batch sync pick from connected peers, so this is a peer that has just disconnected, and the sync moves on to its next peer;
+- gossipsub's dials to its explicit peers, the trusted peers and validators it is connected to.
+
+For a committee member, then, the back-off does not touch its traffic to the committee: the only peers it refuses are ones outside the committee and its configured peers.
+Dials the node asks for itself, to its bootstrap peers, trusted peers and committee, are never filtered.
 
 ## Why query results are not written back
 

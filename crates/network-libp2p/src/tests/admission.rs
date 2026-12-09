@@ -823,6 +823,117 @@ async fn a_failed_dial_backs_the_peer_off_discovery_and_kad() {
     assert_eq!(kad_dial(&mut fixture.manager, failed.id()), Ok(()));
 }
 
+/// A failed dial on the network, delivered as the swarm reports it.
+fn fail_dial(manager: &mut PeerManager, peer: PeerId) {
+    manager.on_swarm_event(FromSwarm::DialFailure(DialFailure {
+        peer_id: Some(peer),
+        error: &DialError::Transport(Vec::new()),
+        connection_id: ConnectionId::new_unchecked(9),
+    }));
+}
+
+/// A node in the committee does not let the dial back-off hold the committee members or its
+/// configured peers (#1910 review): after a failed dial, the dial a vote request, batch report or
+/// certificate fetch starts to such a peer that is not connected goes ahead, as it is how the node
+/// reconnects to them after an outage. An ordinary peer stays held. Once the node leaves the
+/// committee, the back-off holds every peer again.
+#[tokio::test]
+async fn a_committee_member_exempts_members_and_configured_peers_from_the_back_off() {
+    let mut fixture = AdmissionFixture::new(NetworkType::Primary, AdmissionMode::Open);
+    let exempt = [
+        fixture.previous.id(),
+        fixture.current.id(),
+        fixture.next.id(),
+        fixture.bootstrap.id(),
+        fixture.trusted.id(),
+    ];
+    let ordinary = fixture.ordinary.id();
+    for peer in exempt.into_iter().chain([ordinary]) {
+        fail_dial(&mut fixture.manager, peer);
+        assert!(fixture.manager.dial_backoff.contains(&peer), "a failed dial backs any peer off");
+    }
+    for peer in exempt {
+        assert_eq!(kad_dial(&mut fixture.manager, peer), Ok(()), "a member's dial goes ahead");
+    }
+    assert_eq!(kad_dial(&mut fixture.manager, ordinary), Err(Some(DiscoveryRefusal::DialBackoff)));
+
+    // out of every slot but the previous one, the node holds them all
+    assert!(fixture.manager.update_committees_at(
+        CommitteeUpdate::EpochStart,
+        8,
+        HashSet::from([fixture.local, fixture.current.bls]),
+        HashSet::from([fixture.previous.bls]),
+        HashSet::from([fixture.next.bls]),
+    ));
+    for peer in exempt {
+        // the dials above registered, so fail each again to leave it unregistered
+        fail_dial(&mut fixture.manager, peer);
+        assert_eq!(
+            kad_dial(&mut fixture.manager, peer),
+            Err(Some(DiscoveryRefusal::DialBackoff)),
+            "outside the committee the back-off holds a configured peer too"
+        );
+    }
+}
+
+/// A connection to a backed-off peer, in either direction, ends its back-off (#1910 review), and a
+/// dial that fails while the peer is connected does not back it off.
+#[tokio::test]
+async fn a_connection_to_the_peer_ends_its_back_off() {
+    let mut fixture = AdmissionFixture::new(NetworkType::Primary, AdmissionMode::Open);
+    let addr = create_multiaddr(None);
+    let listener = ConnectedPoint::Listener { local_addr: addr.clone(), send_back_addr: addr };
+    let backed_off = AdmissionPeer::new().id();
+    let connected = AdmissionPeer::new().id();
+    fail_dial(&mut fixture.manager, backed_off);
+    assert_eq!(fixture.manager.discovery_refusal(&backed_off), Some(DiscoveryRefusal::DialBackoff));
+    for (id, peer) in [(1, backed_off), (2, connected)] {
+        fixture.manager.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+            peer_id: peer,
+            connection_id: ConnectionId::new_unchecked(id),
+            endpoint: &listener,
+            failed_addresses: &[],
+            other_established: 0,
+        }));
+    }
+    assert_eq!(fixture.manager.discovery_refusal(&backed_off), None, "the peer dialled in");
+    // a second connection to a connected peer fails
+    fail_dial(&mut fixture.manager, connected);
+    assert_eq!(fixture.manager.discovery_refusal(&connected), None, "the peer is reachable");
+    // the inbound connection closing does not put the first peer back
+    fixture.manager.on_swarm_event(FromSwarm::ConnectionClosed(ConnectionClosed {
+        peer_id: backed_off,
+        connection_id: ConnectionId::new_unchecked(1),
+        endpoint: &listener,
+        cause: None,
+        remaining_established: 0,
+    }));
+    assert_eq!(fixture.manager.discovery_refusal(&backed_off), None);
+}
+
+/// A dial the peer manager refused for discovery's reasons sent nothing, so it is not counted as a
+/// failed dial (#1910 review); a failed dial on the network is.
+#[tokio::test]
+async fn a_refused_dial_is_not_counted_as_a_dial_failure() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        let mut fixture = AdmissionFixture::new(NetworkType::Primary, AdmissionMode::Open);
+        let peer = AdmissionPeer::new().id();
+        let cause = ConnectionDenied::new(DiscoveryRefusal::DialBackoff);
+        fixture.manager.on_swarm_event(FromSwarm::DialFailure(DialFailure {
+            peer_id: Some(peer),
+            error: &DialError::Denied { cause },
+            connection_id: ConnectionId::new_unchecked(1),
+        }));
+        fail_dial(&mut fixture.manager, peer);
+    });
+    let failures = snapshotter.snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
+        (key.key().name() == "tn_network.dial_failures_total").then_some(value)
+    });
+    assert!(matches!(failures, Some(DebugValue::Counter(1))), "{failures:?}");
+}
+
 /// An outbound connection that closes within the fresh-connection window backs its peer off, as
 /// one to a node that admits only listed identities does right after the handshake (#1910). A
 /// longer outbound connection and an inbound one that closes at once do not.
@@ -869,8 +980,8 @@ async fn a_connection_closed_at_once_backs_the_peer_off() {
 }
 
 /// A validator under effective Closed starts no random Kademlia lookup from its discovery
-/// heartbeat (#1910): its pool holds only admitted peers, which the committee record lookups
-/// find. Under Open the same short pool still asks for one.
+/// heartbeat (#1910): most of the dials the lookup starts would go to peers outside the admitted
+/// set and be refused. Under Open the same short pool still asks for one.
 #[tokio::test]
 async fn a_closed_discovery_heartbeat_starts_no_random_lookup() {
     for (mode, lookup) in [(AdmissionMode::Closed, false), (AdmissionMode::Open, true)] {
