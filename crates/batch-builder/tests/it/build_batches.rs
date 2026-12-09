@@ -159,8 +159,7 @@ async fn test_make_batch_el_to_cl() -> eyre::Result<()> {
         .expect("batch in store after wait");
 
     // ensure batch validator succeeds
-    let batch_validator =
-        BatchValidator::new(reth_env.clone(), Some(txpool.clone()), 0, MIN_PROTOCOL_BASE_FEE, 0);
+    let batch_validator = BatchValidator::new_for_test(reth_env.clone(), Some(txpool.clone()));
 
     let valid_batch_result = batch_validator.validate_batch(sealed_batch.clone());
     assert!(valid_batch_result.is_ok());
@@ -343,8 +342,7 @@ async fn test_batch_builder_produces_valid_batches() -> eyre::Result<()> {
     let _ = ack.send(Ok(()));
 
     // validate first batch
-    let batch_validator =
-        BatchValidator::new(reth_env.clone(), Some(txpool.clone()), 0, MIN_PROTOCOL_BASE_FEE, 0);
+    let batch_validator = BatchValidator::new_for_test(reth_env.clone(), Some(txpool.clone()));
 
     let valid_batch_result = batch_validator.validate_batch(first_batch.clone());
     assert!(valid_batch_result.is_ok());
@@ -559,8 +557,7 @@ async fn test_canonical_notification_updates_pool() -> eyre::Result<()> {
     let _ = ack.send(Ok(()));
 
     // validate batch
-    let batch_validator =
-        BatchValidator::new(reth_env.clone(), Some(txpool.clone()), 0, MIN_PROTOCOL_BASE_FEE, 0);
+    let batch_validator = BatchValidator::new_for_test(reth_env.clone(), Some(txpool.clone()));
 
     let valid_batch_result = batch_validator.validate_batch(first_batch.clone());
     assert!(valid_batch_result.is_ok());
@@ -688,8 +685,7 @@ async fn test_peer_batched_tx_is_not_repacked() -> eyre::Result<()> {
     }
     .seal_slow();
 
-    let batch_validator =
-        BatchValidator::new(reth_env.clone(), Some(txpool.clone()), 0, MIN_PROTOCOL_BASE_FEE, 0);
+    let batch_validator = BatchValidator::new_for_test(reth_env.clone(), Some(txpool.clone()));
     assert!(batch_validator.validate_batch(peer_batch).is_ok());
 
     // validating the peer batch deferred exactly its own transactions

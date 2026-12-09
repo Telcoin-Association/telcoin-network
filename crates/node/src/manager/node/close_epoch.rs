@@ -499,10 +499,10 @@ where
     /// it from being orphaned. Two phases cover the two ways output can be left
     /// behind. Phase 1 drains whatever is still queued in the `consensus_output`
     /// queue. Phase 2 backfills the gap the queue cannot cover: during subscriber
-    /// shutdown, output is saved to the pack-file DB but may never be sent (the
-    /// subscriber can be aborted while its send waits on a full queue), so we load
-    /// every entry between `last_forwarded_consensus_number` and the DB latest and
-    /// forward those too.
+    /// shutdown, output is saved to the pack-file DB but may never be sent (once
+    /// shutdown fires, the subscriber sends nothing after the first output a full
+    /// queue did not take, and keeps saving), so we load every entry between
+    /// `last_forwarded_consensus_number` and the DB latest and forward those too.
     ///
     /// Returns the [`ConsensusHeaderDigest`] of the first output committed at or
     /// past the epoch boundary, signalling that an epoch-boundary output was
@@ -600,9 +600,9 @@ where
 
         // Phase 2: check the DB for outputs saved during subscriber shutdown drain.
         // During shutdown, the subscriber saves outputs to the pack file DB but may not
-        // send them through the queue (it can be aborted while its send waits on a full
-        // queue). Scan for any gap between the last output we forwarded and the DB latest,
-        // loading missing entries from the pack file.
+        // send them through the queue (it sends nothing after the first output a full
+        // queue did not take). Scan for any gap between the last output we forwarded and
+        // the DB latest, loading missing entries from the pack file.
         let latest_db = self.consensus_chain.latest_consensus_number();
         let last_sent = self.last_forwarded_consensus_number;
         if latest_db > last_sent {
@@ -863,23 +863,25 @@ where
     /// gap is inherent, not corruption.
     ///
     /// We still hold everything needed to regenerate the record: the executed closing block and
-    /// record N-2. Recover epoch N-1's boundary consensus header from the closing block (the same
-    /// `parent_beacon_block_root` + nonce decode `try_restore_state` uses) and re-run the exact
-    /// deterministic close-time path via [`Self::write_epoch_record`], so the re-derived record is
-    /// bit-identical to the one every other node sealed - no peer fetch, no certificate.
+    /// record N-2 (record 0 chains on no record). Recover epoch N-1's boundary consensus header
+    /// from the closing block (the same `parent_beacon_block_root` + nonce decode
+    /// `try_restore_state` uses) and re-run the exact deterministic close-time path via
+    /// [`Self::write_epoch_record`], so the re-derived record is bit-identical to the one every
+    /// other node sealed - no peer fetch, no certificate.
     ///
     /// The same kill also skipped the epoch tables clear, which every close path runs only after
     /// the record write, so once the re-derived record is persisted this clears them too
     /// ([`Self::clear_consensus_db_for_next_epoch`]). Without it the epoch N primary rebuilds its
     /// DAG and its parents from epoch N-1 certificates and proposes headers no peer will vote for.
     ///
-    /// Nothing is re-derived whenever the record is already present (the common case), including
-    /// epoch 0 and the epoch 0 -> 1 boundary (the dummy epoch-0 record keeps `contains_epoch(0)`
-    /// true). That path clears the epoch tables only when they still hold a row of an epoch older
-    /// than N ([`stale_epoch_table_row`], one row peeked per table), which a kill between an
-    /// epoch's record write and its tables clear leaves behind. A mid-epoch restart or a
-    /// mode-change re-entry into epoch N finds only epoch N's rows and keeps them, including the
-    /// `Votes` and `LastProposed` that guard against equivocation.
+    /// Nothing is re-derived whenever the record is already present (the common case). The
+    /// in-memory epoch-0 anchor (`save_dummy_epoch0`) does not count as record 0: a node that
+    /// starts in epoch 1 with only the anchor (issue #1856) rebuilds record 0 here like any other
+    /// record. With the record present, this path clears the epoch tables only when they still
+    /// hold a row of an epoch older than N ([`stale_epoch_table_row`], one row peeked per table),
+    /// which a kill between an epoch's record write and its tables clear leaves behind. A
+    /// mid-epoch restart or a mode-change re-entry into epoch N finds only epoch N's rows and
+    /// keeps them, including the `Votes` and `LastProposed` that guard against equivocation.
     ///
     /// A present record is also checked against `epoch_start_header`, the entry read's pin: epoch
     /// N-1's closing block, `getEpochInfo(N).blockHeight - 1` in this node's chain

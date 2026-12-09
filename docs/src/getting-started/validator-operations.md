@@ -22,13 +22,26 @@ Permissionless observers need public entry points. Provide those through sentrie
 
 The node has no default consensus ports: it takes them from the primary and worker addresses recorded in `node-info.yaml` at key generation. By convention, validators use UDP 49590 for the primary network and UDP 49594 for the worker network. RPC and metrics ports are TCP and should remain private unless a dedicated gateway protects them.
 
+A gateway in front of the node (see [Advertising an RPC endpoint](#advertising-an-rpc-endpoint)) needs two node ports: the RPC port, and the health listener, whose `/health/workers` route tells it whether the worker takes submissions. Bind the health listener to an address the gateway can reach, `--healthcheck <private-ip>:<port>`, and admit only the gateway hosts to it. A bare port (`--healthcheck <port>`) binds 127.0.0.1 (see [Bind forms](observability-listeners.md#bind-forms)): a gateway on another host then never sees the worker as ready and answers every submission with `503`, while its `/ready/any` probe, which passes on reads alone with `--redirect-queries`, keeps it in rotation.
+
+The gateway itself needs these outbound paths:
+
+- TCP to the node's RPC port and `--healthcheck` port;
+- TCP 443 to the `--redirect-queries` host, for an `https://` URL that names no port;
+- DNS on port 53, over UDP and TCP, unless every upstream URL is an IP literal.
+
+The gateway's [Firewalling](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/README.md#firewalling) rules and its [deployment notes](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/deploy/README.md#placeholders-to-replace) cover the same ports from the gateway's side.
+
 Apply these controls outside the node process:
 
 - allow core validator P2P ingress only from the current validator and sentry address set;
 - allow management and metrics ingress only from operator networks;
 - give public observers and gateways their own security group or firewall policy;
 - restrict core validator egress to approved peers, DNS, time sources, telemetry, and release infrastructure where the platform supports it;
+- keep a gateway's probe port (`--probe-addr`), which has no connection cap, on loopback or a private address, or allow TCP to it only from whatever runs the probes: the orchestrator, or on bare metal the monitoring host;
 - log rejected traffic and alert on sustained scans, unexpected destinations, and connection exhaustion.
+
+Host firewall rules can miss a container's published ports. Docker DNATs each published port (`docker run -p`, or `ports:` in compose) to the container, so those packets take the host's forward path, and input-path rules, such as ufw rules or an nft `input` chain like the [counter example](host-network-observability.md#textfile-collector), never see them. For a node or gateway in a container with published ports, put the rules in Docker's `DOCKER-USER` chain (iptables backend, the default), which Docker evaluates before its own forwarding rules. That chain sees packets after DNAT, so match the container's port, or the published port with `-m conntrack --ctorigdstport`. A container on the host network (`--network host`) is not DNATed, and input rules apply to it.
 
 Treat DHT records, peer exchange messages, and advertised RPC endpoints as untrusted network data. Never use them to add firewall rules or cloud security group entries.
 
@@ -38,7 +51,7 @@ Distribute validator and sentry addresses through an authenticated operator chan
 
 Validators should advertise a JSON-RPC endpoint. Observers do not gossip the transactions they accept. They forward each one over JSON-RPC to the endpoint advertised by the committee validator whose slot owns the sender's account, and fall back to another validator's endpoint when that one has none or cannot be reached (see [Observer](../architecture/network.md#observer)). A validator without an endpoint receives no forwarded transactions, and if no committee validator advertises one, observers cannot forward at all.
 
-Serve the endpoint from a gateway, as [Network topology](#network-topology) recommends: bind the node's RPC server to a private interface that only the gateway can reach, terminate TLS on the gateway, and keep the validator host off the public internet. A TLS reverse proxy on the validator host itself, in front of an RPC server on loopback (`--http.addr 127.0.0.1`, the default), also works, but it exposes the validator host to the internet. Either way, advertise the gateway's or proxy's `https://` URL, never the node's own RPC ports:
+Serve the endpoint from a gateway, as [Network topology](#network-topology) recommends: bind the node's RPC server to a private interface that only the gateway can reach, and keep the validator host off the public internet. The repository's [worker gateway](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/README.md) serves plain HTTP only, so TLS ends at a front ahead of it, such as Caddy; [Behind a reverse proxy](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/README.md#behind-a-reverse-proxy) has a Caddyfile. Start every gateway in front of a validator with `--redirect-queries` set to a public RPC for the same chain, so the worker receives only submissions and the few reads only its pool can answer (see [Validators: always redirect queries](https://github.com/Telcoin-Association/telcoin-network/blob/main/bin/worker-gateway/README.md#validators-always-redirect-queries)). A TLS reverse proxy on the validator host itself, in front of an RPC server on loopback (`--http.addr 127.0.0.1`, the default), also works, but it exposes the validator host to the internet. Either way, advertise the `https://` URL of the TLS front or proxy, never the gateway's own port or the node's RPC ports:
 
 ```bash
 telcoin-network keytool set-rpc \
@@ -144,6 +157,61 @@ On a five-validator committee with a quorum of four, one validator out for a who
 For an emergency patch, name an incident owner, a release owner, and an independent verifier.
 Freeze unrelated rollout changes, state the affected versions and activation deadline, use the same signature and digest checks, and record each validator's completion.
 A protocol fork needs a separately approved activation plan and explicit readiness evidence from enough validator stake.
+
+## Worker-count changes
+
+Governance sets how many workers every node runs, with `setNumWorkers` on the `WorkerConfigs` contract.
+A change made during an epoch takes effect when the next epoch starts: a node entering an epoch reads the count at the closing block of the epoch before it.
+To enter an epoch, a node needs an entry in `node_info.p2p_info.workers` of its `node-info.yaml` for every worker id below that count.
+
+Entries beyond the count are allowed, and they stay inert until governance raises the count to include them.
+The node opens a swarm for every entry when it starts, but builds batches and accepts transactions for a worker only while its id is below the count.
+`/health/network` counts every configured swarm, so it reports not ready while a surplus swarm has no peer.
+A decrease needs no action: the entries above the new count go inert at the next boundary.
+
+### Before an increase
+
+Provision every validator and observer by the end of the epoch in which the governance transaction lands, and preferably before it is sent.
+
+1. Add the new entries to `node-info.yaml`.
+   For a new node, `telcoin-network keytool generate validator --workers N` writes entries for worker ids 0 to N - 1, with `--external-worker-addrs` giving one address per worker.
+   Never run `keytool generate` for an existing node: it creates new keys, which is a new identity.
+   Add the entries by hand instead, one per new worker id, after the existing ones:
+
+   ```yaml
+   p2p_info:
+     workers:
+       - network_address: "/ip4/203.0.113.10/udp/49594/quic-v1/p2p/12D3KooW..." # worker 0, unchanged
+         network_key: "4XTTMD3rST8E7..."
+         rpc: ~
+       - network_address: "/ip4/203.0.113.10/udp/49595/quic-v1" # worker 1
+         network_key: "<the key this node derives for worker 1>"
+         rpc: ~
+   ```
+
+2. Give each new worker a UDP port of its own in `network_address`, reachable from the other validators like worker 0's port (see [Firewall configuration](#firewall-configuration)).
+   The `/p2p/` suffix is optional.
+3. Set `network_key` to the key the node derives for that worker id from its BLS key; the node refuses to start with any other.
+   The node prints it in three places: the pre-flight error and the shortfall error below list it for each missing worker id, and startup with a wrong key fails with `does not match the key derived for worker <id> (expected <key>, ...)`.
+   Before governance acts, only the last one applies: add the entry with worker 0's `network_key` as a placeholder, start the node, and paste the expected key from the error.
+4. To let the worker receive forwarded transactions, advertise its RPC endpoint with `telcoin-network keytool set-rpc --worker-id <id> --http <URL>`.
+5. Restart the node. It runs with more entries than the count, and the new ones stay inert until the count includes them.
+
+### The pre-flight warning
+
+Every 30 seconds during an epoch, the node reads the worker count at the canonical tip, which is the count the next epoch will need, and compares it with its `node-info.yaml`.
+
+- `tn_epoch_worker_count_shortfall` is the number of entries missing for that count, and 0 when the config covers it. Alert on any value above 0.
+- While it is above 0, the node logs an error under the `epoch-manager` target that starts with `ACTION REQUIRED`. It names the count, each missing worker id and the `network_key` that entry needs, and repeats every 10 minutes while the shortfall lasts.
+- Before the multi-workers fork (adiri builds before epoch 570), every node stops at a boundary whose count is above 1, whatever its config lists. The error then says so and that the count has to be set back to 1, not which entries to add.
+- The check never stops the node. A failed read is logged at debug and leaves the gauge unchanged.
+
+### A node short at the boundary
+
+A node whose `node-info.yaml` lists fewer workers than the entered epoch needs stops at the boundary, with an error that names each missing worker id and its `network_key`.
+It cannot restart into the network until its config covers the count: startup runs the same check against the same count and stops again.
+Add the entries as described above and start the node.
+Every under-provisioned node stops at the same boundary, so enough of them to break quorum halt consensus until they are fixed.
 
 ## Capacity monitoring
 

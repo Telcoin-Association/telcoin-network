@@ -24,6 +24,10 @@ pub(crate) struct EpochMetrics {
     /// an epoch (counted by state-sync's epoch record collector under this name). Each one stops
     /// the node.
     pub(crate) final_state_mismatches_total: Counter,
+    /// Entries `node_info.p2p_info.workers` lacks for the worker count governance has set at the
+    /// canonical tip, which the next epoch will need; 0 when the config covers it. Above 0 the
+    /// node stops at the next epoch boundary unless the entries are added (issue #1400).
+    pub(crate) worker_count_shortfall: Gauge,
 }
 
 impl EpochMetrics {
@@ -95,6 +99,7 @@ mod tests {
             metrics.boundary_timestamp_seconds.set(1_700_000_000.0);
             metrics.replayed_outputs_total.increment(2);
             metrics.final_state_mismatches_total.increment(1);
+            metrics.worker_count_shortfall.set(2.0);
             metrics.record_epoch_run(&RunEpochMode::Initial);
             EpochMetrics::record_provider_fault_retry("epoch-entry state read");
             EpochMetrics::record_closing_block_check("ok");
@@ -115,6 +120,8 @@ mod tests {
 
         let (_, _, _, value) = find("tn_epoch.current");
         assert!(matches!(value, DebugValue::Gauge(g) if g.0 == 3.0));
+        let (_, _, _, value) = find("tn_epoch.worker_count_shortfall");
+        assert!(matches!(value, DebugValue::Gauge(g) if g.0 == 2.0));
         let (key, _, _, value) = find("tn_epoch.runs_total");
         assert!(matches!(value, DebugValue::Counter(1)));
         assert!(key.key().labels().any(|l| l.key() == "mode" && l.value() == "initial"));

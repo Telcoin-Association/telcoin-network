@@ -73,7 +73,7 @@ Trust boundaries:
   Batches carry many calls for one token (WG-03), and expensive reads including `tn_*` reach the worker (WG-11) and drive WG-01.
   Slow-loris is bounded by the 10 s header-read timeout and the whole-request deadline (40 s at the base commit; 45 s at the current defaults, `--upstream-request-timeout` 35 s + `--header-read-timeout` 10 s), and slow readers by `TCP_USER_TIMEOUT` and the 10-minute connection lifetime.
 - **T3, amplification toward the validator.**
-  One token per batch (WG-03), N replicas times the global budget (WG-17), the HPA growing N with upstream latency (WG-16), the shared permit pool (WG-01), and N gateways polling a listener that serves one connection at a time (WG-13).
+  One token per batch (WG-03), N replicas times the global budget (WG-17), the HPA growing N with upstream latency (WG-16), the shared permit pool (WG-01), and N gateways polling the node's health listener (WG-13).
   The gateway never retries a forward; HTTP redirect-following was the only replay path (WG-10).
 - **T4, getting around the shield.**
   At the base commit a `307`/`308` from the query upstream would replay a read onto the worker (WG-10); this PR's proxy client follows no redirects.
@@ -124,7 +124,7 @@ Status refers to the rows of the [plan](#plan-to-address-medium-and-above) (P1-P
 | WG-06 | No per-IP connection cap; one host holds every slot | High | #1599 (P9): fixed by #1633 (merged into this branch); a `/0` per-IP prefix: fixed in the follow-up PR, in #1666, `fix(worker-gateway): reject a /0 per-IP prefix and warn below /16 and /32` | M |
 | WG-07 | Health probes share the client connection permits | High | #1598 (P8): fixed by #1628 (merged into this branch); the readiness probe's 1 s default timeout: fixed in the cleanup PR, in #1709, `cleanup - give the readiness probe a flood-tolerant timeout` and `cleanup - say what the readiness probe's timeout tolerates`; docs that called every method on the probe paths exempt from rate limiting: corrected in the cleanup PR, in #1708, `cleanup - say only GET and HEAD on the probe paths skip the limiter` | M |
 | WG-08 | The global token is spent before the per-IP check | High | #1596 (P4): fixed by #1643 (merged into this branch); a class refusal that refunded the per-IP token, and a first-seen client's entry inserted at no shared cost: fixed in the cleanup PR, in #1703 and #1706, `cleanup - keep the per-IP token spent on a class refusal` and `cleanup - say when the per-IP token stays spent` | S |
-| WG-09 | Reads and submissions share every limit | High | #1594 (P2): fixed by #1625 (merged into this branch); a held submission answer and a cut progressing answer: fixed in the follow-up PR, in #1659, `fix(worker-gateway): hold the in-flight guards until a buffered submission answer is taken`, and #1660, `fix(worker-gateway): bound an upstream answer by its idle time, not a total deadline`; a held answer's spare capacity: fixed in the cleanup PR, in #1702, `cleanup - size the held submission answer to its length`; an answer that keeps trickling, which nothing bounds at `--max-connection-duration 0`: documented, with a startup warning, in the cleanup PR, in #1707, `cleanup - warn that a zero connection lifetime leaves relays unbounded` and `cleanup - say what bounds a trickling upstream or relay` | M |
+| WG-09 | Reads and submissions share every limit | High | #1594 (P2): fixed by #1625 (merged into this branch); a held submission answer and a cut progressing answer: fixed in the follow-up PR, in #1659, `fix(worker-gateway): hold the in-flight guards until a buffered submission answer is taken`, and #1660, `fix(worker-gateway): bound an upstream answer by its idle time, not a total deadline`; a held answer's spare capacity: fixed in the cleanup PR, in #1702, `cleanup - size the held submission answer to its length`; an answer that keeps trickling, which nothing bounds at `--max-connection-duration 0`: documented, with a startup warning, in the cleanup PR, in #1707, `cleanup - warn that a zero connection lifetime leaves relays unbounded` and `cleanup - say what bounds a trickling upstream or relay`; the submission budget off by default and unset in the reference manifest, and `--max-upstream-inflight 0` without the redirect giving no signal: fixed for #1902 by `fix(worker-gateway): turn the submission budget on by default behind a redirect (#1902)` | M |
 | WG-10 | Upstream clients follow HTTP redirects and honour proxy variables | High | fixed for the proxy client in this PR (P5); rest in #1612 (P25): fixed by #1641 (merged into this branch) | S |
 | WG-11 | Every method reaches the worker, including `tn_*` | Medium | closed in this PR when `--redirect-queries` is set (P1); #1602 (P15): fixed by #1636 (merged into this branch); a positional batch element past the deny list: fixed in the follow-up PR, in #1658, `fix(worker-gateway): check a positional batch element's method against the deny list`; a three-member positional element's method at index 1: fixed in the cleanup PR, in #1712, `cleanup - deny a positional notification's method like the object form` and `cleanup - describe both method slots of a positional element` | S |
 | WG-12 | Readiness has no hysteresis | Medium | #1605 (P18): fixed by #1624 (merged into this branch) | S |
@@ -192,6 +192,7 @@ Status refers to the rows of the [plan](#plan-to-address-medium-and-above) (P1-P
   Until then, size the fleet as described in Operator guidance.
 - **Effort:** M.
 - **Status:** mostly closed in this PR by `feat(worker-gateway): serve non-submission calls from --redirect-queries` when `--redirect-queries` is set (P1); the cap is #1594 (P2), fixed by #1625 (merged into this branch): per-route in-flight caps (`--max-inflight-submissions`, `--max-inflight-queries`) and a cap on concurrent requests to the worker (`--max-upstream-inflight`) fail fast with `503` / `-32009`; the README's "Sizing for N gateways" rule keeps N × `--max-upstream-inflight` below the worker's `--rpc.max-connections`.
+  `--max-upstream-inflight 0` without `--redirect-queries` removes that cap while every read still reaches the worker, which reopens this finding; since `fix(worker-gateway): turn the submission budget on by default behind a redirect (#1902)` startup warns on that combination (issue #1902).
 
 ### WG-02 Reject paths build an attacker-sized `id` as a `Value`; one request OOMs a gateway — High
 
@@ -288,6 +289,14 @@ Status refers to the rows of the [plan](#plan-to-address-medium-and-above) (P1-P
 - **Effort:** M.
 - **Status:** #1599 (P9): fixed by #1633 (merged into this branch): `--max-connections-per-ip`.
   The branch review of 2026-10-13 found a per-IP prefix of `/0` accepted, merging every client of one address family into one connection count and one bucket; issue #1666, fixed in the follow-up PR by `fix(worker-gateway): reject a /0 per-IP prefix and warn below /16 and /32`: `/0` is a startup error, and a prefix below `/16` (IPv4) or `/32` (IPv6) logs a warning.
+  The cap bounds one prefix, not many (#1899).
+  `ceil(--max-connections / --max-connections-per-ip)` prefixes still hold every slot: 16 at the defaults (500 / 32 = 15.6), which is 16 IPv4 addresses or one IPv6 `/60` under the default `/64` key.
+  A connection that trickles its head and then its body holds its slot for the single-request bound plus the lingering close, up to 57 s at the defaults: up to `--header-read-timeout` (10 s) for the head, since the whole-request deadline is armed only once the head is in, then that deadline (45 s), then up to 2 s of lingering close after the deadline's `408`.
+  So about 9 new connections a second across those prefixes (500 / 57 s) keep every slot held: under one a second from each prefix, far below the per-IP rate limit (100 a second by default).
+  The probe listener has its own connections (WG-07), so the reference readiness probe keeps passing and Kubernetes keeps the starved pod in the Service.
+  Lowering `--max-connections-per-ip` raises the number of prefixes it takes to fill the gateway, at the cost of a smaller pool for one busy client, or for all the clients behind one NAT address.
+  A shorter `--max-connection-duration` (10 min by default) bounds how long a kept-alive connection that keeps sending requests holds its slot before the slot passes to the next connection in the accept backlog; it does not shorten a trickled request's hold, and startup refuses a value below the single-request bound (55 s at the defaults, 65 s with `--proxy-protocol`).
+  The README's "Connection handling" section states the same bound.
 
 ### WG-07 Health probes share the client connection permits — High
 
@@ -337,6 +346,12 @@ Status refers to the rows of the [plan](#plan-to-address-medium-and-above) (P1-P
 - **Effort:** M.
 - **Status:** #1594 (P2): fixed by #1625 (merged into this branch).
   The branch review of 2026-10-13 found two gaps in the per-route caps, both fixed in the follow-up PR: a buffered submission answer outlived its in-flight gauge and class slot (issue #1659, fixed by `fix(worker-gateway): hold the in-flight guards until a buffered submission answer is taken`), and the upstream request timeout cut a streamed answer that was still arriving (issue #1660, fixed by `fix(worker-gateway): bound an upstream answer by its idle time, not a total deadline`: the timeout now bounds the wait for the head and every gap in the body, not the whole answer).
+  Issue #1902 found the submission budget (`--rate-limit-submissions`) off by default and not set in the reference manifest, so the reference deployment ran without it: about 30 sources within the per-IP limit (100/s) could empty the 3000/s global bucket and get every `eth_sendRawTransaction` refused with `429`.
+  Since `fix(worker-gateway): turn the submission budget on by default behind a redirect (#1902)`, the budget is on by default when `--redirect-queries` is set and the per-IP and global limits are both on, with the global limit's rate and burst (3000/s, burst 6000, at the defaults).
+  The reference manifest sets the redirect and keeps the default rate limits, so it runs with the budget; it leaves `WORKER_GATEWAY_RATE_LIMIT_SUBMISSIONS` unset, so the budget follows `--rate-limit-global` if that is changed, and its comment on `WORKER_GATEWAY_REDIRECT_QUERIES` says so.
+  Without the redirect the budget stays off by default, since the worker would then receive reads and submissions at up to twice `--rate-limit-global`; it also stays off with either rate limit off, and an explicit value is always kept.
+  With the redirect the worker receives submission requests at up to the budget, plus the reads kept on the worker, which the global bucket charges and which hold at most a fifth of the worker slots.
+  With the budget on, the edge runs only the per-IP limit, so the global `429` comes after a request's body is read; `--max-connections`, the per-client connection cap and the per-IP limit bound that work (README, "Rate limiting").
 
 ### WG-10 Upstream clients follow HTTP redirects and honour proxy variables — High
 
@@ -386,6 +401,7 @@ Status refers to the rows of the [plan](#plan-to-address-medium-and-above) (P1-P
 - **Recommendation:** firewall the port to the gateway hosts; on the node side, consider serving it concurrently.
 - **Effort:** S (docs).
 - **Status:** documented in this PR by `docs(worker-gateway): document query redirect topology and record post-change review` (P14).
+  The node side is fixed by #1729: the listener serves up to 64 connections at a time and gives a client that sends nothing at most 2 s, so idle connections hold up a poll only once they hold all 64.
 
 ### WG-14 Readiness gates reads as well as submissions — Medium
 
@@ -915,13 +931,13 @@ Point it at an `https` public RPC that serves the same chain.
 **Firewalling.**
 
 - The worker RPC port accepts connections from the gateway hosts only.
-- The node's `--healthcheck` port accepts connections from the gateway hosts only: it is unauthenticated and serves one connection at a time, so four idle connections from anyone make every gateway unready (WG-13).
+- The node's `--healthcheck` port accepts connections from the gateway hosts only: it is unauthenticated and serves at most 64 connections at a time, so 64 idle connections from anyone can still make every gateway unready (WG-13).
 - The gateway's metrics port is unauthenticated; keep it inside the monitoring network.
 - When the gateway-to-worker hop leaves a network you control, use an `https` worker URL, with `--upstream-ca-cert` for a private CA and `--upstream-client-cert` / `--upstream-client-key` for mutual TLS (WG-04, P11, fixed by #1629, merged into this branch).
 
 **Sizing for N gateways.**
 
-- Budgets are per process (WG-17): the worker receives up to N × `--rate-limit-global`, and with `--rate-limit-submissions` set up to N × that budget more in submissions; the README's "Sizing for N gateways" section gives the rule for each combination with `--redirect-queries`.
+- Budgets are per process (WG-17): the worker receives up to N × `--rate-limit-global`, and with the submission budget on (by default with `--redirect-queries`) up to N × that budget more in submissions; the README's "Sizing for N gateways" section gives the rule for each combination with `--redirect-queries`.
   Size `--rate-limit-global` as the worker's budget divided by the largest N that can run, which is the HPA's `maxReplicas` if the HPA is installed (WG-16).
 - Connections: since #1625 (P2, merged into this branch) each gateway holds at most `--max-upstream-inflight` (100 by default) concurrent requests to the worker, so keep N × `--max-upstream-inflight` below the worker's `--rpc.max-connections` (500 by default); the reference manifest sets 45, since N counts its 10-replica ceiling plus the pod a rollout is replacing (11 × 45 = 495).
   N counts every gateway holding worker requests: the replicas, the pod a rollout replaces, and pods a node drain evicted that are still draining (see the README's "Sizing for N gateways").

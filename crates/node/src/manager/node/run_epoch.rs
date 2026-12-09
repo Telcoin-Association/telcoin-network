@@ -16,6 +16,7 @@
 //! `parse_listener_address_for_swarm`, plus the [`RunEpochMode`] /
 //! [`ReplayResult`] types that thread control flow through the loop.
 
+use super::worker_preflight::{spawn_worker_count_preflight, WorkerCountPreflight};
 use crate::{
     engine::ExecutionNode, manager::EpochManager, metrics::EpochMetrics,
     worker::worker_task_manager_name,
@@ -247,9 +248,9 @@ where
                 // If things go down at exactly the wrong time we might have to replay the epoch end
                 // so account for that.
                 self.close_epoch(None, &reth_env, &gas_accumulator, target_hash).await?;
-                // write the record before clearing tables: a crash after an epoch-0 replay-close
-                // that left no durable record 0 would trip the epoch-0 guard above on every
-                // restart (peers cannot backfill epoch 0), bricking the node
+                // write the record before clearing tables: a restart that finds the record
+                // missing rebuilds it and then clears the tables (`recover_previous_epoch_record`),
+                // which is safe only because every close writes the record first
                 self.write_epoch_record(committee.epoch(), engine).await?;
                 self.clear_consensus_db_for_next_epoch(committee.epoch())?;
                 return Ok(RunEpochMode::NewEpoch);
@@ -447,6 +448,19 @@ where
                 );
             }
         }
+
+        // Warn ahead of the boundary when governance has raised the worker count past this
+        // node's config (#1400). It only logs and sets a gauge, and it ends with the epoch.
+        spawn_worker_count_preflight(
+            &epoch_task_manager.get_spawner(),
+            reth_env.clone(),
+            WorkerCountPreflight::new(
+                self.builder.tn_config.node_info.p2p_info.num_workers(),
+                self.key_config.clone(),
+                self.metrics.worker_count_shortfall.clone(),
+            ),
+            current_epoch,
+        );
 
         // update tasks
         epoch_task_manager.update_tasks();

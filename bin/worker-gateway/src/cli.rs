@@ -331,10 +331,10 @@ pub(crate) struct Cli {
     /// over the cap is closed at once, without a response, so one client
     /// cannot hold every `--max-connections` slot.
     /// Keep it at or below the per-IP burst (`--rate-limit-per-ip-burst`, 200
-    /// by default; the default 32 is within it): with
-    /// `--rate-limit-submissions`, a first-seen client's concurrent first
-    /// requests all pass the edge before its entry exists, and are recorded
-    /// against it as debt afterwards.
+    /// by default; the default 32 is within it): with the submission budget
+    /// on (`--rate-limit-submissions`, on by default with `--redirect-queries`),
+    /// a first-seen client's concurrent first requests all pass the edge
+    /// before its entry exists, and are recorded against it as debt afterwards.
     #[arg(
         long,
         env = "WORKER_GATEWAY_MAX_CONNECTIONS_PER_IP",
@@ -377,7 +377,9 @@ pub(crate) struct Cli {
     /// the worker (pending nonce reads and recent submission lookups) may hold
     /// at most a fifth of it (at least one slot), and one over that share is
     /// answered at once with the same `503`. At `1` no slot stays free for
-    /// submissions, and startup warns.
+    /// submissions, and startup warns; it also warns at `0` without
+    /// `--redirect-queries`, where no slot is kept free and reads can take
+    /// every permit the worker has.
     #[arg(long, env = "WORKER_GATEWAY_MAX_UPSTREAM_INFLIGHT", default_value_t = 100)]
     pub(crate) max_upstream_inflight: usize,
 
@@ -536,15 +538,21 @@ pub(crate) struct Cli {
 
     /// Sustained gateway-wide rate reserved for requests made only of
     /// transaction submissions, in requests per second, with a burst of twice
-    /// the rate (default `0` disables it). When set, a submission request's
-    /// first call is metered by this budget and every other request by the
-    /// global rate limit; a submission batch's further calls are charged to
-    /// the per-IP and global limits like any batch's, so this bounds submission
-    /// requests, not submitted transactions. A read flood that empties the
-    /// global bucket no longer refuses single submissions; the per-IP limit
-    /// still applies to both.
-    #[arg(long, env = "WORKER_GATEWAY_RATE_LIMIT_SUBMISSIONS", default_value_t = 0)]
-    pub(crate) rate_limit_submissions: u32,
+    /// the rate (`0` disables it). Unset, the budget is on when
+    /// `--redirect-queries` is set and the per-IP and global rate limits are
+    /// both on, with the global limit's rate and burst (3000/s, burst 6000, at
+    /// the defaults), and off otherwise: without the redirect every read
+    /// reaches the worker too, and a second budget would let the worker
+    /// receive more than `--rate-limit-global`; without the per-IP limit,
+    /// nothing would refuse a request before its body is read. When on, a
+    /// submission request's first call is metered by this budget and every
+    /// other request by the global rate limit; a submission batch's further
+    /// calls are charged to the per-IP and global limits like any batch's, so
+    /// this bounds submission requests, not submitted transactions. A read
+    /// flood that empties the global bucket no longer refuses single
+    /// submissions; the per-IP limit still applies to both.
+    #[arg(long, env = "WORKER_GATEWAY_RATE_LIMIT_SUBMISSIONS")]
+    pub(crate) rate_limit_submissions: Option<u32>,
 
     /// Most client prefixes the per-IP rate limiter tracks at once (default
     /// 100,000); a first-seen client beyond it, once no tracked entry is idle,
@@ -1004,14 +1012,34 @@ impl Cli {
         } else {
             max_inflight_queries
         };
-        if submission_reserve(self.max_upstream_inflight, worker_bound_reads) == Some(0) {
-            warn!(
+        match submission_reserve(self.max_upstream_inflight, worker_bound_reads) {
+            Some(0) => warn!(
                 target: "gateway",
                 max_upstream_inflight = self.max_upstream_inflight,
                 "no worker slot stays free for submissions: one slow read can hold every worker \
                  slot, and every concurrent submission is then refused with 503; raise \
                  --max-upstream-inflight"
-            );
+            ),
+            // an unlimited worker cap keeps no slot free for submissions, and reads reach the
+            // worker either way: every read without a redirect, the reads kept on the worker with
+            // one (their share of the worker slots is a fifth of the cap, so unlimited here)
+            None if query_upstream.is_none() => warn!(
+                target: "gateway",
+                max_inflight_queries,
+                "--max-upstream-inflight is 0 and --redirect-queries is not set: every read goes \
+                 to the worker and no worker slot is kept free for submissions, so reads, from \
+                 this gateway and any other in front of the worker, can take every permit of the \
+                 worker's --rpc.max-connections and leave submissions none; set \
+                 --max-upstream-inflight or --redirect-queries"
+            ),
+            None => warn!(
+                target: "gateway",
+                "--max-upstream-inflight is 0: the reads kept on the worker (pending nonce reads \
+                 and recent submission lookups) have no cap and no worker slot is kept free for \
+                 submissions, so those reads can take every permit of the worker's \
+                 --rpc.max-connections and leave submissions none; set --max-upstream-inflight"
+            ),
+            Some(_) => {}
         }
         if query_cap_reaches_connections(max_inflight_queries, self.max_connections) {
             warn!(
@@ -1082,6 +1110,12 @@ impl Cli {
             resolve_rate_limit(self.rate_limit_per_ip, self.rate_limit_per_ip_burst);
         let rate_limit_global =
             resolve_rate_limit(self.rate_limit_global, self.rate_limit_global_burst);
+        let rate_limit_submissions = resolve_submission_budget(
+            self.rate_limit_submissions,
+            rate_limit_per_ip,
+            rate_limit_global,
+            query_upstream.is_some(),
+        );
         if rate_limit_per_ip.is_some()
             && self.rate_limit_per_ip_max_entries.get() > crate::ratelimit::MAX_QUIET_PER_IP_ENTRIES
         {
@@ -1222,8 +1256,7 @@ impl Cli {
             rate_limit_per_ip,
             rate_limit_prefix,
             rate_limit_global,
-            // no burst flag: the burst derives like a `0` burst on the others
-            rate_limit_submissions: resolve_rate_limit(self.rate_limit_submissions, 0),
+            rate_limit_submissions,
             rate_limit_per_ip_max_entries: self.rate_limit_per_ip_max_entries,
             trusted_proxies,
             proxy_protocol,
@@ -1489,6 +1522,50 @@ fn resolve_rate_limit(rate: u32, burst: u32) -> Option<RateLimit> {
         // the (non-zero) rate rather than panic if that ever fails to hold.
         RateLimit::new(rate, NonZeroU32::new(burst).unwrap_or(rate))
     })
+}
+
+/// The submission budget for `--rate-limit-submissions`, or `None` when it is off.
+///
+/// A rate given is kept, with a burst of twice the rate (there is no burst flag), and `0` turns
+/// the budget off. Unset, the budget is a copy of the global limit `global` when the gateway
+/// redirects queries and the per-IP limit `per_ip` is on too, and off otherwise.
+///
+/// Without the budget, enough clients each within the per-IP limit (30 at the default rates) can
+/// empty the global bucket with reads, and every single submission is then refused with `429`
+/// (#1902). The copy keeps the rates that sharing the global bucket gave: submissions get the
+/// rate the global limit gave them, and reads keep the whole global bucket. A refusal costs a
+/// client more, though: the class charge comes after the body is read and keeps the edge's per-IP
+/// token spent, where the global refusal at the edge refunded it. So a client that keeps retrying
+/// refused requests while reads have emptied the global bucket spends its own per-IP burst, and
+/// its later requests, submissions included, can then be refused at the edge. A client within its
+/// per-IP rate, refusals included, sees no change. The default stays off where the budget would
+/// change more:
+///
+/// - Without a redirect every read reaches the worker too, and the global limit is the rate the
+///   worker receives; a second bucket would let reads and submissions together reach it at twice
+///   that. With a redirect the only reads the worker receives are the reads kept on it, which the
+///   global bucket charges and which hold at most a fifth of the worker slots, so the budget adds
+///   at most its own rate of submission requests to what the worker receives.
+/// - With the global limit off there is no rate to copy, and a budget would add a cap where there
+///   was none.
+/// - With the per-IP limit off the budget's edge check admits every request, so each body would be
+///   read before any rate limit could refuse it, where the global limit alone refuses a request
+///   before its body is read.
+///
+/// With the budget on, the edge runs only the per-IP limit, so the global limit refuses a request
+/// after its body is read: a flood from many clients, each within the per-IP limit, is read and
+/// parsed before its `429`. `--max-connections`, the per-client connection cap and the per-IP limit
+/// bound that work (README, "Rate limiting").
+fn resolve_submission_budget(
+    rate: Option<u32>,
+    per_ip: Option<RateLimit>,
+    global: Option<RateLimit>,
+    redirect: bool,
+) -> Option<RateLimit> {
+    match rate {
+        Some(rate) => resolve_rate_limit(rate, 0),
+        None => global.filter(|_| redirect && per_ip.is_some()),
+    }
 }
 
 /// Turn `--max-inflight-request-bytes` into a budget, or `None` when `0`
@@ -2834,12 +2911,53 @@ mod tests {
         Ok(())
     }
 
+    /// The submission budget a gateway started with `flags` resolves to, as `(rate, burst)`.
+    fn submission_budget(flags: &[&str]) -> eyre::Result<Option<(u32, u32)>> {
+        Ok(cli_with_flags(flags)
+            .into_settings()?
+            .rate_limit_submissions
+            .map(|limit| (limit.rate().get(), limit.burst().get())))
+    }
+
+    /// Unset, the budget copies the global limit on a gateway that redirects queries with both
+    /// rate limits on (#1902), and stays off wherever a copy would change more than which bucket
+    /// a submission draws on.
     #[test]
-    fn submission_budget_is_off_by_default_and_derives_its_burst() -> eyre::Result<()> {
-        assert!(cli_with_flags(&[]).into_settings()?.rate_limit_submissions.is_none());
-        let settings = cli_with_flags(&["--rate-limit-submissions=50"]).into_settings()?;
-        let submissions = settings.rate_limit_submissions.expect("submission budget on");
-        assert_eq!((submissions.rate().get(), submissions.burst().get()), (50, 100));
+    fn submission_budget_defaults_to_the_global_limit_behind_a_redirect() -> eyre::Result<()> {
+        let redirect = "--redirect-queries=https://rpc.example.com/";
+        assert_eq!(submission_budget(&[redirect])?, Some((3_000, 6_000)));
+        // it follows the global limit's rate and burst
+        assert_eq!(submission_budget(&[redirect, "--rate-limit-global=500"])?, Some((500, 1_000)));
+        assert_eq!(
+            submission_budget(&[
+                redirect,
+                "--rate-limit-global=500",
+                "--rate-limit-global-burst=700"
+            ])?,
+            Some((500, 700))
+        );
+        // without a redirect every read reaches the worker, whose rate the global limit bounds
+        assert_eq!(submission_budget(&[])?, None);
+        assert_eq!(submission_budget(&["--rate-limit-global=500"])?, None);
+        // no global limit to copy, and no per-IP limit to refuse a request before its body
+        assert_eq!(submission_budget(&[redirect, "--rate-limit-global=0"])?, None);
+        assert_eq!(submission_budget(&[redirect, "--rate-limit-per-ip=0"])?, None);
+        Ok(())
+    }
+
+    /// A rate given is kept, whatever the other flags, with a burst of twice the rate, and `0`
+    /// turns the budget off.
+    #[test]
+    fn submission_budget_set_explicitly_derives_its_burst() -> eyre::Result<()> {
+        let redirect = "--redirect-queries=https://rpc.example.com/";
+        let set = "--rate-limit-submissions=50";
+        assert_eq!(submission_budget(&[set])?, Some((50, 100)));
+        assert_eq!(submission_budget(&[redirect, set])?, Some((50, 100)));
+        assert_eq!(
+            submission_budget(&[redirect, set, "--rate-limit-global=0", "--rate-limit-per-ip=0"])?,
+            Some((50, 100))
+        );
+        assert_eq!(submission_budget(&[redirect, "--rate-limit-submissions=0"])?, None);
         Ok(())
     }
 
@@ -3248,6 +3366,37 @@ mod tests {
             let (settings, logs) = into_settings_logged(cli_with_flags(flags));
             settings?;
             assert!(!logs.contains(WARNING), "{flags:?}: {logs}");
+        }
+        Ok(())
+    }
+
+    /// An unlimited worker cap keeps no worker slot free for submissions; without a redirect
+    /// every read takes one, so startup warns (#1902).
+    #[test]
+    fn unlimited_worker_cap_warns() -> eyre::Result<()> {
+        const WITHOUT_REDIRECT: &str =
+            "--max-upstream-inflight is 0 and --redirect-queries is not set";
+        const WITH_REDIRECT: &str = "--max-upstream-inflight is 0: the reads kept on the worker";
+        let redirect = "--redirect-queries=https://rpc.example.com/";
+        for flags in [
+            &["--max-upstream-inflight=0"][..],
+            &["--max-upstream-inflight=0", "--max-inflight-queries=4"],
+        ] {
+            let (settings, logs) = into_settings_logged(cli_with_flags(flags));
+            settings?;
+            assert!(logs.contains(WITHOUT_REDIRECT), "{flags:?}: {logs}");
+            assert!(!logs.contains(WITH_REDIRECT), "{flags:?}: {logs}");
+        }
+        // with the redirect only the reads kept on the worker reach it, still uncapped
+        let flags = ["--max-upstream-inflight=0", redirect];
+        let (settings, logs) = into_settings_logged(cli_with_flags(&flags));
+        settings?;
+        assert!(logs.contains(WITH_REDIRECT), "{flags:?}: {logs}");
+        assert!(!logs.contains(WITHOUT_REDIRECT), "{flags:?}: {logs}");
+        for flags in [&[][..], &[redirect], &["--max-upstream-inflight=1"]] {
+            let (settings, logs) = into_settings_logged(cli_with_flags(flags));
+            settings?;
+            assert!(!logs.contains("--max-upstream-inflight is 0"), "{flags:?}: {logs}");
         }
         Ok(())
     }

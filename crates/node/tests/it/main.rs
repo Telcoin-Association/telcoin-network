@@ -781,19 +781,14 @@ async fn test_multi_worker_components_across_epochs() -> eyre::Result<()> {
     assert_eq!(engine.worker_http_local_address(&0).await?, Some(rpc_zero));
     assert_eq!(engine.worker_http_local_address(&1).await?, Some(rpc_one));
 
-    engine
-        .respawn_worker_network_tasks(
-            1,
-            WorkerNetworkHandle::new_for_test(task_manager.get_spawner()),
-        )
-        .await?;
-    assert!(engine
-        .respawn_worker_network_tasks(
-            2,
-            WorkerNetworkHandle::new_for_test(task_manager.get_spawner()),
-        )
-        .await
-        .is_err());
+    // the first start spawns worker 1's one peer-count task, for the worker its handle belongs
+    // to; a second start leaves it alone, and an uninitialized worker's handle is refused
+    let worker_handle = |worker_id| {
+        WorkerNetworkHandle::new_for_test_for_worker(worker_id, task_manager.get_spawner())
+    };
+    assert!(engine.spawn_worker_peer_count(worker_handle(1)).await?);
+    assert!(!engine.spawn_worker_peer_count(worker_handle(1)).await?);
+    assert!(engine.spawn_worker_peer_count(worker_handle(2)).await.is_err());
 
     let client = engine
         .worker_http_client(&1)

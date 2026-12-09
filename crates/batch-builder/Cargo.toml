@@ -35,7 +35,7 @@ tokio = { workspace = true, features = ["macros", "time", "sync", "rt", "test-ut
 tn-worker = { workspace = true, features = ["test-utils"] }
 tn-network-types = { workspace = true }
 tn-storage = { workspace = true, features = ["test-utils"] }
-tn-batch-validator = { workspace = true }
+tn-batch-validator = { workspace = true, features = ["test-utils"] }
 tn-engine = { workspace = true }
 tn-batch-builder = { workspace = true, features = ["test-utils"] }
 tn-test-utils = { workspace = true }

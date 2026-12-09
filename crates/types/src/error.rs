@@ -248,6 +248,16 @@ pub enum HeaderError {
     /// voters with the full history decide it.
     #[error("Header's execution block {header_block} is below the restored-state floor {floor}")]
     BelowRestoreFloor { header_block: u64, floor: u64 },
+    /// This node has stopped the consensus of the header's epoch, and votes in it no more.
+    ///
+    /// The stop comes at the epoch's close, or when the node leaves the epoch for another reason
+    /// (a demotion, or the node stopping). The epoch's certificate manager stops with it, while
+    /// the vote handler still takes the epoch's requests until the epoch's tasks are aborted, so
+    /// no vote can be built in that window. The refusal is final for the header and carries no
+    /// penalty: a proposer that reached the close later than this node is not at fault (issue
+    /// #1877).
+    #[error("This node has stopped consensus for epoch {0} and no longer votes in it")]
+    EpochConsensusStopped(Epoch),
     /// Worker's ID is not in the cache.
     #[error("Header has an unknown worker ID")]
     UnkownWorkerId,

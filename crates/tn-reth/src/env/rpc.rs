@@ -34,9 +34,14 @@ use std::sync::Arc;
 
 use jsonrpsee::Methods;
 use reth_provider::providers::BlockchainProvider;
-use reth_rpc::eth::{EthApi, EthApiBuilder};
+use reth_rpc::{
+    eth::{EthApi, EthApiBuilder},
+    RPCApi,
+};
+use reth_rpc_api::RpcApiServer as _;
 use reth_rpc_builder::{
-    config::RethRpcServerConfig as _, RethRpcModule, RpcModuleBuilder, RpcServerHandle,
+    config::RethRpcServerConfig as _, RethRpcModule, RpcModuleBuilder, RpcModuleSelection,
+    RpcServerHandle,
 };
 use reth_rpc_eth_api::RpcNodeCore;
 use reth_rpc_eth_types::{EthConfig, EthStateCache};
@@ -464,6 +469,24 @@ impl RethEnv {
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, simulation.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, bundle.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Debug, debug.into_rpc())?;
+        for method in UNSUPPORTED_DEBUG_METHODS {
+            server.remove_method_from_configured(method);
+        }
+        // Reth builds each namespace's handler once per registry, so the `rpc_modules` handler
+        // built for the first transport listed that transport's selection on all of them (#1588).
+        // Each transport that selects `rpc` gets one built from its own selection.
+        let http_rpc_modules = server.module_config().http().and_then(rpc_modules_for);
+        let ws_rpc_modules = server.module_config().ws().and_then(rpc_modules_for);
+        let ipc_rpc_modules = server.module_config().ipc().and_then(rpc_modules_for);
+        if let Some(methods) = http_rpc_modules {
+            server.add_or_replace_http(methods)?;
+        }
+        if let Some(methods) = ws_rpc_modules {
+            server.add_or_replace_ws(methods)?;
+        }
+        if let Some(methods) = ipc_rpc_modules {
+            server.add_or_replace_ipc(methods)?;
+        }
 
         Ok(server)
     }
@@ -495,6 +518,71 @@ impl RethEnv {
         );
         Ok(handle)
     }
+}
+
+/// The `debug_*` methods reth registers that do nothing on TN: 41 stubs that accept their
+/// parameters and report success, and `debug_getBlockAccessList` and `debug_traceChain`, which
+/// answer `unimplemented`. The node removes them so they answer "Method not found" (#1591): a
+/// client that calls `debug_setHead` must not read `null` as a rewound head.
+pub(crate) const UNSUPPORTED_DEBUG_METHODS: [&str; 43] = [
+    "debug_accountRange",
+    "debug_backtraceAt",
+    "debug_blockProfile",
+    "debug_chaindbCompact",
+    "debug_chaindbProperty",
+    "debug_cpuProfile",
+    "debug_dbAncient",
+    "debug_dbAncients",
+    "debug_dumpBlock",
+    "debug_freeOSMemory",
+    "debug_freezeClient",
+    "debug_gcStats",
+    "debug_getAccessibleState",
+    "debug_getBlockAccessList",
+    "debug_getModifiedAccountsByHash",
+    "debug_getModifiedAccountsByNumber",
+    "debug_goTrace",
+    "debug_intermediateRoots",
+    "debug_memStats",
+    "debug_mutexProfile",
+    "debug_preimage",
+    "debug_printBlock",
+    "debug_seedHash",
+    "debug_setBlockProfileRate",
+    "debug_setGCPercent",
+    "debug_setHead",
+    "debug_setMutexProfileFraction",
+    "debug_setTrieFlushInterval",
+    "debug_stacks",
+    "debug_standardTraceBadBlockToFile",
+    "debug_standardTraceBlockToFile",
+    "debug_startCPUProfile",
+    "debug_startGoTrace",
+    "debug_stopCPUProfile",
+    "debug_stopGoTrace",
+    "debug_storageRangeAt",
+    "debug_traceBadBlock",
+    "debug_traceChain",
+    "debug_verbosity",
+    "debug_vmodule",
+    "debug_writeBlockProfile",
+    "debug_writeMemProfile",
+    "debug_writeMutexProfile",
+];
+
+/// The `rpc_modules` handler for a transport whose selection includes `rpc`: it lists that
+/// selection, each namespace at version "1.0", as reth's own handler does.
+fn rpc_modules_for(selection: &RpcModuleSelection) -> Option<Methods> {
+    selection.contains(&RethRpcModule::Rpc).then(|| {
+        RPCApi::new(
+            selection
+                .iter_selection()
+                .map(|module| (module.to_string(), "1.0".to_string()))
+                .collect(),
+        )
+        .into_rpc()
+        .into()
+    })
 }
 
 #[cfg(test)]
