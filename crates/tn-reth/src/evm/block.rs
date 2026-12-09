@@ -295,9 +295,13 @@ pub struct EpochCloseReplay {
     /// by worker id in row order, the same order `record_next_epoch_base_fees` enumerates.
     ///
     /// `setWorkerConfigsData` is the last state write of the block, so for every EIP-1559 worker
-    /// the post-state word is the word the block wrote. The read error is kept rather than
-    /// returned up front: on a pre-fork `adiri` close the read may revert, and that close never
-    /// records base fees, so the error matters only if the replay reaches that step.
+    /// the post-state word is the word the block wrote. This holds an error only when
+    /// `WorkerConfigs` cannot be read at the closing block at all: the account is missing, or the
+    /// call reverts or returns data that does not decode. That does not happen on the committed
+    /// `adiri` genesis, whose pre-fork `WorkerConfigs` code answers the read. The error is kept
+    /// rather than returned up front because only the base-fee write consumes the words: a
+    /// pre-fork `adiri` close never makes that write, and a post-fork close reads `WorkerConfigs`
+    /// itself just before it, so an unreadable `WorkerConfigs` fails the replay there first.
     pub next_epoch_fee_words: Result<Vec<U184>, String>,
     /// Every system call that succeeded through `transact_and_commit_system_call`, in order.
     pub traces: Arc<parking_lot::Mutex<Vec<SystemCallTrace>>>,
