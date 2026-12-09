@@ -73,13 +73,17 @@ impl RethEnv {
     /// Then the replay's post-state is checked against what this node stored for the block:
     /// every account and storage slot the replay touched, and every one the block's stored
     /// changes list, must hold after the replay the value this node stored after the block. Any
-    /// other key was left at its parent value by both, so the whole post-state matches, and the
-    /// traces are those of the execution this node stored, system calls included.
+    /// other key was left at its parent value by both, so the whole post-state matches.
     ///
-    /// The check does not read the header's `state_root`. It binds the traces to this node's
-    /// stored execution of the block, not to the header, and damage to this node's own changeset
-    /// or history tables can go unnoticed. The gas total, receipts root and logs bloom are still
-    /// compared with the header's.
+    /// The check binds the post-state, not the calls that produced it: a system-call argument that
+    /// changes no state passes it, and the traces' calldata, logs and gas are compared with
+    /// nothing. They are this build's re-execution of the block, and match the producer's when
+    /// the producer built its calls the way this build does (see [`SystemCallTrace::calldata`]).
+    ///
+    /// The check does not read the header's `state_root`. It binds the replay's post-state to
+    /// this node's stored execution of the block, not to the header, and damage to this node's
+    /// own changeset or history tables can go unnoticed. The gas total, receipts root and logs
+    /// bloom are still compared with the header's.
     ///
     /// # Errors
     ///
@@ -146,17 +150,25 @@ impl RethEnv {
     /// calls, and the read-only calls the close makes. There is no `record_base_fees` trace when
     /// no worker uses EIP-1559 fees, since the close then skips that call. A pre-fork `adiri`
     /// close yields only `apply_incentives` and `conclude_epoch`; on the `adiri` registry fork
-    /// block, `registry_migration` comes before the boundary calls. A close that applied a
-    /// non-empty slash list cannot be replayed until the list is recoverable from the block: the
-    /// replay applies an empty list, so such a close fails the replay's stored-state check.
+    /// block, `registry_migration` comes before the boundary calls.
+    ///
+    /// The slash list a close applied is not recoverable from the block, so the replay always
+    /// applies an empty one. Until it is recoverable, the `apply_slashes` trace of a close that
+    /// applied a non-empty list is either refused or wrong. A list that changed state fails the
+    /// stored-state check. A list that changed none (entries the registry skips, such as a
+    /// retired or never-staked validator, or zero amounts) replays `Ok`, with the empty list's
+    /// calldata and without the `ValidatorSlashed` logs the close emitted. No producer builds a
+    /// non-empty list today.
     ///
     /// # Build features
     ///
     /// The replay runs the node's own executor, so it takes whatever branch this build takes. It
     /// must be built with the same `adiri` feature (which implies `faucet`) as the chain's
     /// producers, and without a `TN_GOVERNANCE_SAFE_FORK_EPOCH` override (read by `test-utils`
-    /// builds). A mismatch that changes execution surfaces as an error (a revert, or a header or
-    /// stored-state mismatch), not as a different trace.
+    /// builds). A mismatch that makes a call revert, or changes the block's post-state, gas total,
+    /// receipts root or logs bloom, surfaces as an error (a revert, or a header or stored-state
+    /// mismatch). One that changes only a system call's calldata, logs or gas comes back as a
+    /// different trace, since the check compares none of those.
     ///
     /// # Cost
     ///
@@ -274,7 +286,9 @@ impl RethEnv {
             .filter(|stored| *stored == number)
             .ok_or(ProviderError::BlockHashNotFound(closing))?;
 
-        // a historical provider built directly reads keys untouched since a restore as missing
+        // the state after the block, through the database provider: it serves the tip from current
+        // state and anything older from history, and shares this read transaction with the
+        // changeset reads below
         let post = provider.history_by_block_hash(closing)?;
         let accounts = provider.account_block_changeset(number)?;
         let storage = provider.storage_changeset(number)?;
