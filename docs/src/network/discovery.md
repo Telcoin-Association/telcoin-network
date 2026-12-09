@@ -101,6 +101,7 @@ Rows whose bytes no longer decode — after a schema change or on-disk corruptio
 4. **Closest-peers walk on the discovery heartbeat.**
    The peer manager's heartbeat runs every 30 seconds.
    When the pool of dialable discovery candidates is below its target, the node issues a closest-peers query for a random key, which is the standard Kademlia way to sample unfamiliar regions of the routing table.
+   A node under effective Closed admission skips that query: its pool holds only admitted peers, which the record lookups find, and it would refuse every dial the query starts.
    Candidates are dialed at random from the pool until the connection target is met.
 5. **Peer exchange on graceful disconnect.**
    A node that is over its peer target disconnects gracefully and sends a peer-exchange map first, which the receiver folds into its discovery pool.
@@ -110,6 +111,14 @@ Rows whose bytes no longer decode — after a schema change or on-disk corruptio
    The de-dup set behind this is a 10,000-entry LRU, so a peer that reconnects repeatedly is pushed to once, not once per connection.
 
 Every candidate from any source is filtered before it is dialed: never the node's own identity, at most one address, at least one valid IP, no banned IP, and not already connected or dialing.
+Two more filters keep a node from dialing peers that will not take the connection:
+
+- A node in neither the current nor the next committee leaves out committee members it was not given as bootstrap, trusted or committee peers. Validators commonly admit only each other and a few listed nodes, so such a dial from a public node is dropped at their firewall.
+- A peer whose last dial failed, or whose last connection opened by this node closed within ten seconds, is left out for two minutes.
+
+The same two filters refuse, before anything is sent, a dial the peer manager did not ask for: one Kademlia starts during a query, or a stream open to a peer that is not connected.
+Sync streams go to connected peers, so a refused stream open is one to a peer that just disconnected, and the sync moves on to its next peer.
+Dials the node asks for itself, to its bootstrap peers, trusted peers and committee, are not filtered.
 
 ## Why query results are not written back
 
@@ -144,6 +153,7 @@ A `Medium` penalty bans a peer after roughly ten occurrences; [Peers](peers.md) 
 
 Process startup initializes swarm listeners, registers bootstrap peers and starts bootstrap dials before the epoch loop.
 Epoch setup refreshes committee membership and starts committee dials without waiting for peers.
+A node outside the committee starts them only for a swarm that has no peer yet.
 A process-lifetime monitor samples the primary and every configured worker swarm every five seconds, with a one-second bound on each established-peer probe.
 When enabled with `--healthcheck` (a port binds loopback; a socket address binds that interface), `GET /health/network` returns a cached versioned JSON snapshot: `503` until every configured swarm has an established peer, then `200`.
 Connectivity can recover while the node remains running; this route does not certify consensus, sync readiness or RPC transaction acceptance.
