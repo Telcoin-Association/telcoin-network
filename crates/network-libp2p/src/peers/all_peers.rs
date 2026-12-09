@@ -13,10 +13,9 @@ use super::{
     PeerExchangeMap, Penalty,
 };
 use crate::{
-    diagnostics::{bounded_error, bounded_reply_error as error, bounded_warn},
+    diagnostics::{bounded_error, bounded_warn},
     error::NetworkError,
     peers::{score::Reputation, status::NewConnectionStatus, types::PeerAction},
-    send_or_log_error,
     types::NetworkResult,
 };
 use libp2p::{Multiaddr, PeerId};
@@ -562,10 +561,16 @@ impl AllPeers {
     }
 
     /// Notify the caller about the result of a dial attempt.
+    ///
+    /// A caller that stopped waiting is expected, not an error: the node's dialers wait a second
+    /// for the outcome while a handshake can take ten, so an unanswered dial's result usually
+    /// finds no reader.
     pub(super) fn notify_dial_result(&mut self, peer_id: &PeerId, result: NetworkResult<()>) {
         // return result to caller
         if let Some(reply) = self.reply_for_dial_attempt(peer_id) {
-            send_or_log_error!(reply, result, "DialResult", peer = peer_id);
+            if let Err(result) = reply.send(result) {
+                debug!(target: "network", ?peer_id, ?result, "dial result arrived after its caller stopped waiting");
+            }
         }
     }
 
