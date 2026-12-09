@@ -436,9 +436,42 @@ impl TaskManager {
     /// Give the tasks up to `grace` to exit on their own (after their shutdown was signalled), so
     /// each can run its graceful exit, and report whether all of them did. Unlike
     /// [`Self::wait_for_task_shutdown`], tasks still running when the grace lapses are not
-    /// reported as a failure: the caller is expected to abort them next.
+    /// reported as a failure: the caller is expected to abort them next. Tasks a [`TaskSpawner`]
+    /// queued are taken in first, so they get the grace too.
     pub async fn wait_for_exit(&mut self, grace: Duration) -> bool {
+        self.update_tasks();
         self.join_tasks_within(grace).await.all_exited
+    }
+
+    /// Run `work` to its end while tracking the tasks this manager's [`TaskSpawner`]s spawn
+    /// meanwhile, and dropping the ones that finish.
+    ///
+    /// A spawner hands each task to the manager through a queue of 1,000. Only the manager reads
+    /// it ([`Self::until_task_ends`] and its kin, [`Self::update_tasks`]), so while the caller
+    /// awaits something else, such as an epoch's close, the queue fills, and each task spawned
+    /// after that is never tracked: it can be neither joined nor aborted. This keeps the queue read
+    /// while `work` runs. A task that ends meanwhile is dropped from the set; a critical one is
+    /// logged, as at an exit, and does not stop `work`: the tasks of a closing epoch end as the
+    /// close shuts them down.
+    pub async fn track_tasks_while<F: Future>(&mut self, work: F) -> F::Output {
+        let mut work = pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                out = &mut work => return out,
+                Some(task) = self.new_task_rx.recv() => self.tasks.push(task),
+                Some(res) = self.tasks.next() => match res {
+                    Ok(info) if info.critical => {
+                        tracing::info!(target: "tn::tasks", "{}: {} returned Ok", self.name, info.name);
+                    }
+                    Err((info, err)) if info.critical => {
+                        tracing::error!(target: "tn::tasks", "{}: {} returned error {err}", self.name, info.name);
+                    }
+                    // short-lived, non-critical tasks end all the time
+                    _ => {}
+                },
+            }
+        }
     }
 
     /// Signal every task this manager spawned to exit, as dropping the manager does, and keep the
@@ -476,10 +509,11 @@ impl TaskManager {
         }
     }
 
-    /// Abort all of this manager's tasks.
+    /// Abort all of this manager's tasks, the ones a [`TaskSpawner`] queued included.
     ///
     /// This is used to close epoch-related tasks.
     pub fn abort_all_tasks(&mut self) {
+        self.update_tasks();
         self.abort();
     }
 
@@ -1321,5 +1355,112 @@ mod test {
             kill.await.expect("kill task");
             assert!(ended.is_ok(), "round {round}: the SIGTERM did not end until_exit");
         }
+    }
+
+    /// A pending task spawned through `spawner` that holds `alive` until it ends.
+    fn spawn_holder(spawner: &crate::TaskSpawner, name: String, alive: &Arc<()>) {
+        let held = alive.clone();
+        spawner.spawn_task(name, async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+    }
+
+    /// Issue #1806: an epoch's close waits for the closing output's execution while the closing
+    /// epoch's network loops keep spawning a task per message. Nothing read the spawn queue
+    /// meanwhile, so past its 1,000 slots each task went untracked and escaped the epoch's abort.
+    /// Spawned while `track_tasks_while` runs, all 1,500 are tracked, and the abort ends each one.
+    #[tokio::test]
+    async fn tasks_spawned_while_work_runs_are_tracked_and_aborted() {
+        const SPAWNED: usize = 1_500;
+        let mut manager = TaskManager::new("closing");
+        let spawner = manager.get_spawner();
+        let alive = Arc::new(());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let producer_alive = alive.clone();
+        tokio::spawn(async move {
+            for i in 0..SPAWNED {
+                spawn_holder(&spawner, format!("message-{i}"), &producer_alive);
+                // the network loops spawn as messages arrive, not in one burst
+                tokio::task::yield_now().await;
+            }
+            drop(producer_alive);
+            let _ = done_tx.send(());
+        });
+        manager.track_tasks_while(done_rx).await.expect("the producer finished");
+        manager.abort_all_tasks();
+        assert_eq!(manager.tasks.len(), SPAWNED, "every spawned task is tracked");
+        manager.wait_for_task_shutdown().await;
+        assert_eq!(Arc::strong_count(&alive), 1, "every spawned task was aborted");
+    }
+
+    /// Tasks that finish while `track_tasks_while` runs leave the set, so a long close under
+    /// message load does not pile up finished handles.
+    #[tokio::test]
+    async fn tasks_that_finish_while_work_runs_leave_the_set() {
+        const SPAWNED: usize = 10_000;
+        let mut manager = TaskManager::new("closing");
+        let spawner = manager.get_spawner();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            for i in 0..SPAWNED {
+                spawner.spawn_task(format!("short-{i}"), async { Ok(()) });
+                tokio::task::yield_now().await;
+            }
+            let _ = done_tx.send(());
+        });
+        manager.track_tasks_while(done_rx).await.expect("the producer finished");
+        assert!(manager.tasks.len() < 1_000, "{} finished tasks kept", manager.tasks.len());
+    }
+
+    /// A critical task that ends while `track_tasks_while` runs does not cut the work short: a
+    /// closing epoch's tasks end because the close shuts them down.
+    #[tokio::test]
+    async fn a_critical_task_ending_does_not_stop_the_work() {
+        let mut manager = TaskManager::new("closing");
+        manager
+            .get_spawner()
+            .spawn_critical_task("consensus", async { Err(TaskError::from_message("stopped")) });
+        let out = manager
+            .track_tasks_while(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                7
+            })
+            .await;
+        assert_eq!(out, 7, "the work ran to its end");
+        assert!(manager.tasks.is_empty(), "the ended task left the set");
+    }
+
+    /// Issue #1806: `abort_all_tasks` aborted only the tasks already taken from the spawn queue,
+    /// so a task still queued kept running until the manager was dropped.
+    #[tokio::test]
+    async fn abort_all_tasks_aborts_tasks_still_queued() {
+        let mut manager = TaskManager::new("queued");
+        let spawner = manager.get_spawner();
+        let alive = Arc::new(());
+        for i in 0..10 {
+            spawn_holder(&spawner, format!("queued-{i}"), &alive);
+        }
+        manager.abort_all_tasks();
+        manager.wait_for_task_shutdown().await;
+        assert_eq!(Arc::strong_count(&alive), 1, "the queued tasks were aborted");
+    }
+
+    /// `wait_for_exit` gives queued tasks the grace too. Without taking them in first it found
+    /// no task to wait for and returned while they still ran.
+    #[tokio::test]
+    async fn wait_for_exit_waits_for_tasks_still_queued() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut manager = TaskManager::new("queued");
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        manager.get_spawner().spawn_task("finishing", async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(manager.wait_for_exit(Duration::from_secs(5)).await, "the task exited in time");
+        assert!(finished.load(Ordering::SeqCst), "the wait lasted until the queued task ended");
     }
 }

@@ -509,51 +509,64 @@ where
                 let target_hash = res.inspect_err(|e| {
                     error!(target: "epoch-manager", ?e, "failed to reach epoch boundary");
                 })?;
-                self.close_epoch(
-                    Some(consensus_shutdown.clone()),
-                    &reth_env,
-                    &gas_accumulator,
-                    target_hash,
-                )
-                .await?;
+                // The closing epoch's network loops keep spawning a task per message until the
+                // abort below, and under load the close waits seconds for the closing output's
+                // execution. Keep tracking those tasks meanwhile, so every one of them is aborted
+                // with the epoch.
+                epoch_task_manager
+                    .track_tasks_while(async {
+                        self.close_epoch(
+                            Some(consensus_shutdown.clone()),
+                            &reth_env,
+                            &gas_accumulator,
+                            target_hash,
+                        )
+                        .await?;
 
-                // Deactivate removed workers before writing records or exporting execution state.
-                // Admission is already closed by the accumulator resize inside close_epoch.
-                engine.deactivate_workers_above(gas_accumulator.num_workers()).await;
+                        // Deactivate removed workers before writing records or exporting execution
+                        // state. Admission is already closed by the accumulator resize inside
+                        // close_epoch.
+                        engine.deactivate_workers_above(gas_accumulator.num_workers()).await;
 
-                // e2e fault injection, always false without `tn-types/test-utils`: the closing
-                // block is executed and canonical, the record and the tables clear are not done
-                if tn_types::test_hooks::exit_before_epoch_record(current_epoch) {
-                    warn!(
-                        target: "epoch-manager",
-                        epoch = current_epoch,
-                        "test hook: exiting before the epoch record is written",
-                    );
-                    // stop where a SIGTERM inside this window stops: `run` sees the shutdown and
-                    // drops this future while it is parked, then runs the graceful exit path
-                    self.node_shutdown.notify();
-                    std::future::pending::<()>().await;
-                }
+                        // e2e fault injection, always false without `tn-types/test-utils`: the
+                        // closing block is executed and canonical, the record and the tables clear
+                        // are not done
+                        if tn_types::test_hooks::exit_before_epoch_record(current_epoch) {
+                            warn!(
+                                target: "epoch-manager",
+                                epoch = current_epoch,
+                                "test hook: exiting before the epoch record is written",
+                            );
+                            // stop where a SIGTERM inside this window stops: `run` sees the
+                            // shutdown and drops this future while it is parked, then runs the
+                            // graceful exit path
+                            self.node_shutdown.notify();
+                            std::future::pending::<()>().await;
+                        }
 
-                // Write the epoch record to DB and save in manager for next epoch.
-                self.write_epoch_record(current_epoch, engine).await?;
+                        // Write the epoch record to DB and save in manager for next epoch.
+                        self.write_epoch_record(current_epoch, engine).await?;
 
-                // e2e fault injection, always false without `tn-types/test-utils`: the record is
-                // durable, the state export and the epoch tables clear that follow it are not done
-                if tn_types::test_hooks::exit_after_epoch_record(current_epoch) {
-                    warn!(
-                        target: "epoch-manager",
-                        epoch = current_epoch,
-                        "test hook: exiting after the epoch record is written",
-                    );
-                    // same stop as the before-record hook: `run` sees the shutdown and drops this
-                    // future while it is parked
-                    self.node_shutdown.notify();
-                    std::future::pending::<()>().await;
-                }
+                        // e2e fault injection, always false without `tn-types/test-utils`: the
+                        // record is durable, the state export and the epoch tables clear that
+                        // follow it are not done
+                        if tn_types::test_hooks::exit_after_epoch_record(current_epoch) {
+                            warn!(
+                                target: "epoch-manager",
+                                epoch = current_epoch,
+                                "test hook: exiting after the epoch record is written",
+                            );
+                            // same stop as the before-record hook: `run` sees the shutdown and
+                            // drops this future while it is parked
+                            self.node_shutdown.notify();
+                            std::future::pending::<()>().await;
+                        }
 
-                // Export the epoch's final execution state (no-op unless --enable-state-export).
-                self.export_epoch_state(&primary, &reth_env).await?;
+                        // Export the epoch's final execution state (no-op unless
+                        // --enable-state-export).
+                        self.export_epoch_state(&primary, &reth_env).await
+                    })
+                    .await?;
 
                 info!(target: "epoch-manager", "epoch boundary success - clearing consensus db tables for next epoch");
                 epoch_boundary_reached = true;
@@ -583,7 +596,8 @@ where
         consensus_shutdown.notify();
         // Give the epoch's tasks a short window to exit on their own first, so their graceful
         // exits run (the subscriber saves the outputs it already holds; `finish_epoch` seals the
-        // certificate pack once they are gone). Then abort whatever is still running.
+        // certificate pack once they are gone). Then abort whatever is still running, including
+        // tasks spawned during this wait.
         epoch_task_manager.wait_for_exit(EPOCH_TASK_EXIT_GRACE).await;
         epoch_task_manager.abort_all_tasks();
         // Expect complaints from join so swallow those errors...
