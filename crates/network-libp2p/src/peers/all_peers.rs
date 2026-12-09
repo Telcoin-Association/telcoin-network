@@ -244,26 +244,34 @@ impl AllPeers {
     }
 
     /// Retain an operator hub while preserving existing reputation and connection accounting.
+    ///
+    /// Returns the peer id whose connection the caller must close, as for [`Self::upsert_peer`].
     pub(super) fn retain_operator_peer(
         &mut self,
         bls_public_key: BlsPublicKey,
         network_key: NetworkPublicKey,
         addrs: Vec<Multiaddr>,
-    ) {
-        self.upsert_peer(bls_public_key, network_key, addrs);
+    ) -> Option<PeerId> {
+        let displaced = self.upsert_peer(bls_public_key, network_key, addrs);
         self.peers
             .get_mut(&PeerIdentity::Confirmed(bls_public_key))
             .into_iter()
             .for_each(|peer| peer.retain_for_operator());
+        displaced
     }
 
     /// Create a peer.
+    ///
+    /// When the record of `bls_public_key` moves to a new network key while the previous peer id
+    /// still has a live connection, that peer id is left with an unidentified `Disconnecting`
+    /// record, so its close is still tracked, and is returned. The caller closes its connection
+    /// (issue #1924).
     pub(super) fn upsert_peer(
         &mut self,
         bls_public_key: BlsPublicKey,
         network_key: NetworkPublicKey,
         addrs: Vec<Multiaddr>,
-    ) {
+    ) -> Option<PeerId> {
         let peer_id: PeerId = network_key.clone().into();
         let confirmed = PeerIdentity::Confirmed(bls_public_key);
         let current = self.identity_for(&peer_id);
@@ -271,6 +279,20 @@ impl AllPeers {
         // reachable from the new peer id, so displace it through `evict` to clear the
         // `bls_by_peer_id` entry derived from its previous network key
         let rotated = (current != confirmed).then(|| self.evict(&confirmed)).flatten();
+        // the reputation moves with the key, but a live connection stays with the rotated-away
+        // peer id: keep that id, and whether its connection still has to be closed
+        let displaced = rotated.as_ref().and_then(|old| {
+            let old_id = old.peer_id().filter(|old_id| *old_id != peer_id)?;
+            match old.connection_status() {
+                ConnectionStatus::Connected { .. } | ConnectionStatus::Dialing { .. } => {
+                    Some((old_id, true))
+                }
+                ConnectionStatus::Disconnecting { .. } => Some((old_id, false)),
+                ConnectionStatus::Disconnected { .. }
+                | ConnectionStatus::Banned { .. }
+                | ConnectionStatus::Unknown => None,
+            }
+        });
         // migrate any record reachable from the new peer id (anonymous-inbound promotion or a
         // repeat upsert). when such a record collides with a rotated record already stored under
         // the confirmed identity, the promoted record wins the merge - but reputation belongs to
@@ -304,6 +326,14 @@ impl AllPeers {
         }
         self.bls_by_peer_id.insert(peer_id, bls_public_key);
         self.peers.insert(confirmed, peer);
+        // a disconnect already in flight is left to finish; a ban pending on the old id moved
+        // with the reputation, so this record closes without one
+        displaced.and_then(|(old_id, needs_disconnect)| {
+            let mut stub = Peer::new_unidentified(self.score_config.clone());
+            stub.set_connection_status(ConnectionStatus::Disconnecting { banned: false });
+            self.peers.insert(PeerIdentity::Unidentified(old_id), stub);
+            needs_disconnect.then_some(old_id)
+        })
     }
 
     /// Handle reported action.

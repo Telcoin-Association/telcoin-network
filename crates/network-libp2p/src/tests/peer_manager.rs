@@ -863,6 +863,111 @@ async fn closing_a_public_connection_frees_its_slot() {
     assert!(offer_inbound(&mut manager, 4, refused).is_ok(), "the freed slot admits the peer");
 }
 
+/// Establish an inbound connection as the swarm does: the admission hook, then the event.
+fn establish_inbound(manager: &mut PeerManager, connection: usize, peer: PeerId) {
+    let addr = create_multiaddr(None);
+    assert!(offer_inbound(manager, connection, peer).is_ok());
+    manager.on_swarm_event(FromSwarm::ConnectionEstablished(
+        libp2p::swarm::behaviour::ConnectionEstablished {
+            peer_id: peer,
+            connection_id: ConnectionId::new_unchecked(connection),
+            endpoint: &ConnectedPoint::Listener { local_addr: addr.clone(), send_back_addr: addr },
+            failed_addresses: &[],
+            other_established: 0,
+        },
+    ));
+}
+
+/// Close the last connection of `peer` as the swarm does.
+fn close_last_connection(manager: &mut PeerManager, connection: usize, peer: PeerId) {
+    let addr = create_multiaddr(None);
+    manager.on_swarm_event(FromSwarm::ConnectionClosed(ConnectionClosed {
+        peer_id: peer,
+        connection_id: ConnectionId::new_unchecked(connection),
+        endpoint: &ConnectedPoint::Listener { local_addr: addr.clone(), send_back_addr: addr },
+        cause: None,
+        remaining_established: 0,
+    }));
+}
+
+/// When a public peer's key is self-advertised from a second network key, the connection of the
+/// first peer id is closed, without a ban, and its close is tracked (issue #1924).
+#[tokio::test]
+async fn test_record_move_disconnects_the_previous_peer_id() {
+    let mut manager = create_test_peer_manager(None);
+    manager.configure_public_share(PublicConnectionShare::of(10, 8));
+    let bls = *BlsKeypair::generate(&mut StdRng::from_seed([27; 32])).public();
+    let first = random_network_info();
+    let first_id: PeerId = first.pubkey.clone().into();
+    establish_inbound(&mut manager, 1, first_id);
+    manager.add_self_advertised_peer(first_id, bls, first);
+    let second = random_network_info();
+    let second_id: PeerId = second.pubkey.clone().into();
+    establish_inbound(&mut manager, 2, second_id);
+    collect_all_events(&mut manager);
+
+    manager.add_self_advertised_peer(second_id, bls, second);
+
+    assert_eq!(manager.peer_to_bls(&second_id), Some(bls), "the key moved to the second id");
+    assert_eq!(manager.peer_to_bls(&first_id), None);
+    let events = collect_all_events(&mut manager);
+    assert!(
+        matches!(events.as_slice(), [PeerEvent::DisconnectPeer(id)] if *id == first_id),
+        "only the first id is disconnected: {events:?}"
+    );
+    let peer = manager.peers.get_peer(&first_id).expect("the first id keeps a record");
+    assert_matches!(peer.connection_status(), ConnectionStatus::Disconnecting { banned: false });
+    assert!(!manager.peer_banned(&first_id), "the move is not misbehavior");
+    assert!(manager.is_connected(&second_id));
+
+    close_last_connection(&mut manager, 1, first_id);
+
+    let events = collect_all_events(&mut manager);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, PeerEvent::PeerDisconnected(id) if *id == first_id)),
+        "the close of the first id reaches the application: {events:?}"
+    );
+    assert_eq!(manager.public_share.held_by(&first_id), 0);
+    assert_eq!(manager.public_share.held(), 1, "the second id keeps its slot");
+}
+
+/// A committee member's record moved by a newer cached record closes the previous peer id's
+/// connection too (issue #1924).
+#[tokio::test]
+async fn test_committee_record_move_disconnects_the_previous_peer_id() {
+    let mut manager = create_test_peer_manager(None);
+    let (bls, endpoint) = configured_hub(28);
+    let first = NetworkInfo {
+        pubkey: endpoint.network_key.clone(),
+        multiaddrs: vec![endpoint.network_address],
+        timestamp: now(),
+        rpc: None,
+    };
+    let first_id: PeerId = first.pubkey.clone().into();
+    manager.cache_known_peer(bls, first);
+    manager.update_committees(HashSet::new(), HashSet::from([bls]), HashSet::new());
+    establish_inbound(&mut manager, 1, first_id);
+    collect_all_events(&mut manager);
+
+    let mut second = random_network_info();
+    second.timestamp = now() + 1;
+    let second_id: PeerId = second.pubkey.clone().into();
+    manager.cache_known_peer(bls, second);
+
+    assert_eq!(manager.peer_to_bls(&second_id), Some(bls), "the key moved to the second id");
+    let events = collect_all_events(&mut manager);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, PeerEvent::DisconnectPeer(id) if *id == first_id))
+            .count(),
+        1,
+        "the first id is disconnected once: {events:?}"
+    );
+}
+
 fn create_test_peer_manager(network_config: Option<NetworkConfig>) -> PeerManager {
     let network_config = network_config.unwrap_or_default();
     let all_nodes =
