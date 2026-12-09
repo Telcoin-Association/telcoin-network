@@ -28,6 +28,28 @@ pub(crate) struct EpochMetrics {
     /// canonical tip, which the next epoch will need; 0 when the config covers it. Above 0 the
     /// node stops at the next epoch boundary unless the entries are added (issue #1400).
     pub(crate) worker_count_shortfall: Gauge,
+    /// At the latest epoch close this node detected: the consensus outputs it still had to
+    /// execute, from the last one it had executed up to and including the closing output.
+    ///
+    /// The close waits until all of them have executed, so [`Self::close_drain_seconds`] is about
+    /// this many outputs' execution time.
+    pub(crate) close_backlog_outputs: Gauge,
+    /// At the latest epoch close this node detected: seconds from the closing output's commit
+    /// timestamp to the detection.
+    ///
+    /// The executor hands an output to the epoch manager only after the engine has room for it,
+    /// so a node behind in execution detects the close late.
+    pub(crate) close_detect_lag_seconds: Gauge,
+    /// At the latest epoch close this node detected: seconds from the detection to the
+    /// execution of the closing output, the wait before the epoch record can be written.
+    pub(crate) close_drain_seconds: Gauge,
+    /// Seconds from the closing output's commit timestamp to the start of the next epoch on this
+    /// node, for the latest epoch it entered across a close it detected.
+    ///
+    /// A certificate of the next epoch demotes this node once its round passes the rebuild
+    /// window (`tn_primary_epoch_entry_rounds_behind` shows how close that came), so this is the
+    /// lag that spends the margin.
+    pub(crate) entry_lag_seconds: Gauge,
 }
 
 impl EpochMetrics {
@@ -100,6 +122,10 @@ mod tests {
             metrics.replayed_outputs_total.increment(2);
             metrics.final_state_mismatches_total.increment(1);
             metrics.worker_count_shortfall.set(2.0);
+            metrics.close_backlog_outputs.set(11.0);
+            metrics.close_detect_lag_seconds.set(0.5);
+            metrics.close_drain_seconds.set(20.0);
+            metrics.entry_lag_seconds.set(21.5);
             metrics.record_epoch_run(&RunEpochMode::Initial);
             EpochMetrics::record_provider_fault_retry("epoch-entry state read");
             EpochMetrics::record_closing_block_check("ok");
@@ -126,6 +152,15 @@ mod tests {
         assert!(matches!(value, DebugValue::Counter(1)));
         assert!(key.key().labels().any(|l| l.key() == "mode" && l.value() == "initial"));
         find("tn_epoch.boundary_timestamp_seconds");
+        for (name, expected) in [
+            ("tn_epoch.close_backlog_outputs", 11.0),
+            ("tn_epoch.close_detect_lag_seconds", 0.5),
+            ("tn_epoch.close_drain_seconds", 20.0),
+            ("tn_epoch.entry_lag_seconds", 21.5),
+        ] {
+            let (_, _, _, value) = find(name);
+            assert!(matches!(value, DebugValue::Gauge(g) if g.0 == expected), "{name}: {value:?}");
+        }
         find("tn_epoch.replayed_outputs_total");
         let (_, _, _, value) = find("tn_epoch.final_state_mismatches_total");
         assert!(matches!(value, DebugValue::Counter(1)));

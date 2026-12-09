@@ -150,8 +150,8 @@ pub struct PrimaryMetrics {
     /// seen in the newest such epoch: how many rounds the committee had run in an epoch this
     /// node had not executed any of yet.
     ///
-    /// Set where a certificate is checked for falling behind. The activity window
-    /// (`gc_activity_window(gc_depth)`, 40 rounds at a `gc_depth` of 50) demotes the node once a
+    /// Set where a certificate is checked for falling behind. The rebuild window
+    /// (`dag_rebuild_window(gc_depth)`, 78 rounds at a `gc_depth` of 50) demotes the node once a
     /// certificate of that epoch passes it, so a value near the window means the node entered the
     /// epoch with little margin left. Only an active CVV records it: a node that enters the epoch
     /// already demoted reads zero, and recording stops once the demotion fires, at the first

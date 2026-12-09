@@ -140,7 +140,13 @@ where
         epoch_mode: RunEpochMode,
         gas_accumulator: GasAccumulator,
     ) -> eyre::Result<RunEpochMode> {
-        info!(target: "epoch-manager", "Starting epoch");
+        // entering the epoch after a live close: how long after the closing output's commit
+        let entry_lag_ms = self.closing_committed_at.take().map(|committed_at| {
+            let lag = committed_at.elapsed();
+            self.metrics.entry_lag_seconds.set(lag.as_secs_f64());
+            lag.as_millis()
+        });
+        info!(target: "epoch-manager", ?entry_lag_ms, "Starting epoch");
         // counts epoch transitions AND mid-epoch restarts (recovery/flapping signal)
         self.metrics.record_epoch_run(&epoch_mode);
 
@@ -936,11 +942,22 @@ where
             }
             // observe epoch boundary to initiate epoch transition
             if output.reaches_epoch_boundary(self.epoch_boundary) {
+                // how far behind this node reaches the close: the outputs it still has to
+                // execute, the closing one included, and the time since the closing commit
+                let executed =
+                    self.consensus_bus.recent_blocks().borrow().latest_consensus_block_num_hash();
+                let backlog_outputs = output.number().saturating_sub(executed.number);
+                let detect_lag = output.committed_at_ms().elapsed();
+                self.metrics.close_backlog_outputs.set(backlog_outputs as f64);
+                self.metrics.close_detect_lag_seconds.set(detect_lag.as_secs_f64());
+                self.closing_committed_at = Some(output.committed_at_ms());
                 info!(
                     target: "epoch-manager",
                     epoch=?output.leader().epoch(),
                     commit=?output.committed_at(),
                     epoch_boundary=?self.epoch_boundary,
+                    backlog_outputs,
+                    detect_lag_ms = detect_lag.as_millis(),
                     "epoch boundary detected",
                 );
                 // update output so engine closes epoch
@@ -993,6 +1010,7 @@ where
         // close-time identity check it carries (proof the fees were priced off a genuine
         // closing block) lives afterwards.
         let mut live_boundary = false;
+        let drain_started = Instant::now();
         // begin consensus shutdown while engine executes
         if let Some(s) = shutdown_consensus {
             s.notify();
@@ -1001,6 +1019,13 @@ where
         self.consensus_bus.wait_for_consensus_execution(target_hash).await?;
         // adjust basefees after final execution
         if live_boundary {
+            let drain = drain_started.elapsed();
+            self.metrics.close_drain_seconds.set(drain.as_secs_f64());
+            info!(
+                target: "epoch-manager",
+                drain_ms = drain.as_millis(),
+                "closing output executed",
+            );
             adjust_base_fees(reth_env, gas_accumulator).await?;
         }
         gas_accumulator.clear(); // Clear the accumlated values for next epoch.
@@ -3690,6 +3715,54 @@ pub(super) mod tests {
         let stamp = forwarded.forwarded_at().expect("a forwarded output is stamped");
         assert!(stamp >= sent_at, "stamped on arrival");
         assert_eq!(fx.manager.last_forwarded_consensus_number, 2);
+        Ok(())
+    }
+
+    /// Detecting a close records how far behind this node reaches it (#1806): the outputs it
+    /// still has to execute, the closing one included, and the time since the closing commit, in
+    /// the `tn_epoch` gauges, and keeps the closing commit for the next epoch's entry lag.
+    #[tokio::test]
+    async fn detecting_a_close_records_the_backlog_and_the_detect_lag() -> eyre::Result<()> {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        // the manager registers its gauges with the recorder active while it is built
+        let mut fx = {
+            let _local_recorder = metrics::set_default_local_recorder(&recorder);
+            ForwardFixture::new(4).await?
+        };
+        assert_eq!(fx.manager.closing_committed_at, None);
+        // output 1 waits in the engine channel and nothing is executed, so output 2, the close,
+        // leaves two outputs to execute
+        let executed =
+            fx.manager.consensus_bus.recent_blocks().borrow().latest_consensus_block_num_hash();
+        assert_eq!(executed.number, 0, "the fixture's engine has executed no output");
+        let boundary = member_output_at(&fx.committee, 2);
+        let committed_at = boundary.committed_at_ms();
+        let (queue_tx, mut queue) = mpsc::channel(8);
+        queue_tx.send(boundary).await?;
+        let before = Instant::now();
+        fx.manager.wait_for_epoch_boundary(&fx.to_engine, &mut queue).await?;
+        let waited = before.elapsed();
+        assert_eq!(fx.manager.closing_committed_at, Some(committed_at), "kept for the entry lag");
+
+        let gauges: std::collections::HashMap<String, f64> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter_map(|(key, _, _, value)| match value {
+                DebugValue::Gauge(level) => Some((key.key().name().to_string(), level.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gauges.get("tn_epoch.close_backlog_outputs"), Some(&2.0));
+        let detect_lag = gauges["tn_epoch.close_detect_lag_seconds"];
+        let expected = committed_at.elapsed().as_secs_f64();
+        assert!(
+            detect_lag <= expected && expected - detect_lag <= waited.as_secs_f64() + 1.0,
+            "the commit's age at detection: {detect_lag} against {expected} now",
+        );
         Ok(())
     }
 
