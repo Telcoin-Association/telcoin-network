@@ -1309,7 +1309,11 @@ where
         // peer manager drops a dial to a peer already connected), a node outside the committee
         // only while its worker swarm has no peer. Otherwise every synced observer and public
         // node would dial every validator at each epoch start, and validators that admit only
-        // their committee drop all of those dials (#1910).
+        // their committee drop all of those dials (#1910). Any established connection counts, an
+        // inbound one included, as on the primary. That is intended: a public node with a peer
+        // reaches the committee's workers only through the peers it was configured with, since
+        // discovery leaves out the members it was not given, and its batch fetches go to the
+        // peers it is connected to.
         if self.consensus_bus.is_cvv()
             || !probe(network_handle.inner_handle().established_peer_count()).await.is_reachable()
         {

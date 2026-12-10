@@ -2828,21 +2828,23 @@ impl PeerManager {
         self.local_bls_key.is_some_and(|key| current.contains(&key) || next.contains(&key))
     }
 
-    /// Whether the dial back-off leaves `peer_id` out: this node is in the current or the next
-    /// committee, and the peer is a member of a tracked committee slot or a trusted, bootstrap,
-    /// explicit or launch peer.
+    /// Whether the dial back-off leaves `peer_id` out: the peer is one of this node's trusted,
+    /// bootstrap, explicit or launch peers, or this node is in the current or the next committee
+    /// and the peer is a member of a tracked committee slot.
     ///
-    /// Such a node sends its vote requests, batch reports and certificate fetches to these peers
-    /// whether or not they are connected, and the dials those sends start are how it reconnects
-    /// to a member mid-epoch. A back-off left by an outage would refuse them for minutes after
-    /// the network recovered.
+    /// The back-off is for peers a node was not configured to reach. Its configured peers are the
+    /// ones it depends on most: an observer follows the network through them, and a back-off left
+    /// by one failed reconnect to a restarted hub would refuse its requests and sync streams to the
+    /// hub for minutes. A committee member also sends its vote requests, batch reports and
+    /// certificate fetches to every member whether or not they are connected, and the dials those
+    /// sends start are how it reconnects to a member mid-epoch, so a back-off left by an outage
+    /// would refuse them for minutes after the network recovered.
     fn exempt_from_dial_backoff(&self, peer_id: &PeerId) -> bool {
-        self.local_in_active_committee()
-            && self.peers.bls_for_peer(peer_id).is_some_and(|bls_key| {
-                self.peers.is_committee_member(&bls_key)
-                    || self.pinned_peers.contains(&bls_key)
-                    || self.admission_operator_peers.contains_key(&bls_key)
-            })
+        self.peers.bls_for_peer(peer_id).is_some_and(|bls_key| {
+            self.pinned_peers.contains(&bls_key)
+                || self.admission_operator_peers.contains_key(&bls_key)
+                || (self.local_in_active_committee() && self.peers.is_committee_member(&bls_key))
+        })
     }
 
     /// Whether `peer_id` is a committee member this node has no reason to dial: this node is in

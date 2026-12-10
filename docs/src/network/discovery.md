@@ -116,7 +116,7 @@ Every candidate from any source is filtered before it is dialed: never the node'
 Two more filters keep a node from dialing peers that will not take the connection:
 
 - A node in neither the current nor the next committee leaves out committee members it was not given as bootstrap, trusted or committee peers. Validators commonly admit only each other and a few listed nodes, so such a dial from a public node is dropped at their firewall.
-- A peer whose last dial failed, or whose last connection opened by this node closed within ten seconds, is left out for two minutes, or until a connection to it in either direction succeeds. A node in the current or next committee never holds back committee members or its bootstrap, trusted or committee peers this way.
+- A peer whose last dial failed, or whose last connection opened by this node closed within ten seconds, is left out for two minutes, or until a connection to it in either direction succeeds. No node holds back its own bootstrap, trusted or committee peers this way, and a node in the current or next committee does not hold back committee members either.
 
 The same two filters refuse, before anything is sent, every dial the peer manager did not ask for:
 

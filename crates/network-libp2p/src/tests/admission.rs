@@ -832,32 +832,28 @@ fn fail_dial(manager: &mut PeerManager, peer: PeerId) {
     }));
 }
 
-/// A node in the committee does not let the dial back-off hold the committee members or its
-/// configured peers (#1910 review): after a failed dial, the dial a vote request, batch report or
-/// certificate fetch starts to such a peer that is not connected goes ahead, as it is how the node
-/// reconnects to them after an outage. An ordinary peer stays held. Once the node leaves the
-/// committee, the back-off holds every peer again.
+/// No node lets the dial back-off hold its configured peers, and a node in the committee does not
+/// let it hold the committee members either (#1910 review): after a failed dial, the dial a vote
+/// request, batch report, certificate fetch or sync stream starts to such a peer that is not
+/// connected goes ahead, as it is how the node reconnects to them after an outage. An ordinary peer
+/// stays held. Once the node leaves the committee, the back-off holds the members again, but not
+/// its configured peers.
 #[tokio::test]
-async fn a_committee_member_exempts_members_and_configured_peers_from_the_back_off() {
+async fn the_back_off_never_holds_configured_peers_and_spares_members_in_the_committee() {
     let mut fixture = AdmissionFixture::new(NetworkType::Primary, AdmissionMode::Open);
-    let exempt = [
-        fixture.previous.id(),
-        fixture.current.id(),
-        fixture.next.id(),
-        fixture.bootstrap.id(),
-        fixture.trusted.id(),
-    ];
+    let members = [fixture.previous.id(), fixture.current.id(), fixture.next.id()];
+    let configured = [fixture.bootstrap.id(), fixture.trusted.id()];
     let ordinary = fixture.ordinary.id();
-    for peer in exempt.into_iter().chain([ordinary]) {
+    for peer in members.into_iter().chain(configured).chain([ordinary]) {
         fail_dial(&mut fixture.manager, peer);
         assert!(fixture.manager.dial_backoff.contains(&peer), "a failed dial backs any peer off");
     }
-    for peer in exempt {
+    for peer in members.into_iter().chain(configured) {
         assert_eq!(kad_dial(&mut fixture.manager, peer), Ok(()), "a member's dial goes ahead");
     }
     assert_eq!(kad_dial(&mut fixture.manager, ordinary), Err(Some(DiscoveryRefusal::DialBackoff)));
 
-    // out of every slot but the previous one, the node holds them all
+    // out of every slot but the previous one, the node holds the members again
     assert!(fixture.manager.update_committees_at(
         CommitteeUpdate::EpochStart,
         8,
@@ -865,14 +861,25 @@ async fn a_committee_member_exempts_members_and_configured_peers_from_the_back_o
         HashSet::from([fixture.previous.bls]),
         HashSet::from([fixture.next.bls]),
     ));
-    for peer in exempt {
+    for peer in members.into_iter().chain(configured) {
         // the dials above registered, so fail each again to leave it unregistered
         fail_dial(&mut fixture.manager, peer);
+    }
+    for peer in members {
         assert_eq!(
             kad_dial(&mut fixture.manager, peer),
             Err(Some(DiscoveryRefusal::DialBackoff)),
-            "outside the committee the back-off holds a configured peer too"
+            "outside the committee the back-off holds a member"
         );
+    }
+    let configured_candidates = [candidate(&fixture.bootstrap), candidate(&fixture.trusted)];
+    assert_eq!(
+        kept_by_discovery(&mut fixture.manager, &configured_candidates),
+        [true, true],
+        "discovery still offers a configured peer"
+    );
+    for peer in configured {
+        assert_eq!(kad_dial(&mut fixture.manager, peer), Ok(()), "a configured peer is never held");
     }
 }
 
