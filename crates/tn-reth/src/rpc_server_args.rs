@@ -290,12 +290,14 @@ pub struct RpcServerArgs {
     /// Forward eth_sendRawTransaction(Sync) to these validator RPC targets instead of the local
     /// pool.
     ///
-    /// Ordered failover list: the next target is tried only on a transport failure (unreachable,
-    /// timeout, a non-2xx status other than 413, an oversized or malformed reply), never on a
-    /// JSON-RPC error reply. Accepts a URL, ip:port, a bare IPv6 address, [IPv6]:port, or
-    /// host[:port]; no scheme means http://, and no port means 8545 (a URL keeps its scheme's
-    /// default port). Reads and every other method are served locally. Targets are never shown
-    /// to clients.
+    /// Ordered failover list: the next target is tried on a transport failure (unreachable,
+    /// timeout, a non-2xx status other than 413, an oversized or malformed reply) or any -32003
+    /// reply, never on another JSON-RPC error reply. -32003 is reth's "txpool is full", and also
+    /// its code for some invalid transactions (insufficient funds, for example), which every
+    /// target then repeats once. Accepts a URL, ip:port, a
+    /// bare IPv6 address, [IPv6]:port, or host[:port]; no scheme means http://, and no port
+    /// means 8545 (a URL keeps its scheme's default port). Reads and every other method are
+    /// served locally. Targets are never shown to clients.
     #[arg(
         long = "forward-txs",
         value_name = "TARGET[,TARGET...]",
@@ -310,6 +312,14 @@ pub struct RpcServerArgs {
     /// untouched.
     #[arg(long = "sanitize-txs", requires = "forward_txs", default_value_t = false)]
     pub sanitize_txs: bool,
+
+    /// After a target accepts a forwarded transaction, also insert it into this node's pool, so
+    /// eth_getTransactionByHash and the pending nonce here see it before it executes. The copy
+    /// is never batched or forwarded again. A transaction a target refused is never inserted.
+    /// The copy is private, so eth_subscribe newPendingTransactions and
+    /// eth_newPendingTransactionFilter never report it. Requires --forward-txs.
+    #[arg(long = "forward-txs-mirror", requires = "forward_txs", default_value_t = false)]
+    pub forward_txs_mirror: bool,
 
     /// State cache configuration.
     #[command(flatten)]
@@ -350,15 +360,16 @@ impl Default for RpcServerArgs {
             rpc_pending_block: PendingBlockKind::None,
             forward_txs: None,
             sanitize_txs: false,
+            forward_txs_mirror: false,
             rpc_state_cache: RpcStateCacheArgs::default(),
             rpc_proof_permits: constants::DEFAULT_PROOF_PERMITS,
         }
     }
 }
 
-/// `forward_txs` and `sanitize_txs` are TN-only and have no reth counterpart: they travel
-/// through `TxForwardConfig`, which `RethConfig::new` takes out of the args before this
-/// conversion.
+/// `forward_txs`, `sanitize_txs` and `forward_txs_mirror` are TN-only and have no reth
+/// counterpart: they travel through `TxForwardConfig`, which `RethConfig::new` takes out of the
+/// args before this conversion.
 impl From<RpcServerArgs> for reth_node_core::args::RpcServerArgs {
     fn from(v: RpcServerArgs) -> Self {
         reth_node_core::args::RpcServerArgs {
@@ -516,24 +527,29 @@ mod tests {
     }
 
     /// Forwarding is off unless asked for: a bare parse and the manual `Default` agree on no
-    /// targets and no sanitizing, and an explicit list parses into the ordered targets.
+    /// targets, no sanitizing and no mirror, and an explicit list parses into the ordered
+    /// targets.
     #[test]
     fn cli_forward_txs_defaults_disabled_and_matches_default_impl() -> eyre::Result<()> {
         let parsed = RethCommand::try_parse_from(["tn-reth"])?;
         assert_eq!(parsed.rpc.forward_txs, None);
         assert!(!parsed.rpc.sanitize_txs);
+        assert!(!parsed.rpc.forward_txs_mirror);
         assert_eq!(parsed.rpc.forward_txs, RpcServerArgs::default().forward_txs);
         assert_eq!(parsed.rpc.sanitize_txs, RpcServerArgs::default().sanitize_txs);
+        assert_eq!(parsed.rpc.forward_txs_mirror, RpcServerArgs::default().forward_txs_mirror);
 
         let parsed = RethCommand::try_parse_from([
             "tn-reth",
             "--forward-txs",
             "10.0.0.1:8545,https://validator.example.com",
             "--sanitize-txs",
+            "--forward-txs-mirror",
         ])?;
         let expected = parse_forward_targets("10.0.0.1:8545,https://validator.example.com")?;
         assert_eq!(parsed.rpc.forward_txs, Some(expected));
         assert!(parsed.rpc.sanitize_txs);
+        assert!(parsed.rpc.forward_txs_mirror);
         Ok(())
     }
 
@@ -542,6 +558,14 @@ mod tests {
     fn cli_sanitize_txs_requires_forward_txs() {
         let err = RethCommand::try_parse_from(["tn-reth", "--sanitize-txs"])
             .expect_err("--sanitize-txs without --forward-txs is refused");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    /// `--forward-txs-mirror` copies forwarded transactions, so it needs `--forward-txs`.
+    #[test]
+    fn cli_forward_txs_mirror_requires_forward_txs() {
+        let err = RethCommand::try_parse_from(["tn-reth", "--forward-txs-mirror"])
+            .expect_err("--forward-txs-mirror without --forward-txs is refused");
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 

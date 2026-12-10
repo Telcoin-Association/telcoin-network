@@ -979,7 +979,10 @@ where
         let outcome = VoteOutcome::of(res, &timing);
         self.vote_metrics.record_outcome(outcome);
         match outcome {
-            VoteOutcome::Created => self.vote_metrics.record_created(),
+            VoteOutcome::Created => {
+                self.vote_metrics.record_created();
+                self.consensus_bus.record_vote_signed(epoch, round);
+            }
             VoteOutcome::Recast => self.vote_metrics.record_recast(),
             _ => {}
         }
