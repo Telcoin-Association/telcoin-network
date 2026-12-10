@@ -40,8 +40,9 @@
 //! [`crate::identity`]). Behind a proxy that is not listed the peer is that
 //! proxy, so the per-IP bucket meters the proxy rather than the real client.
 //!
-//! A third bucket, the submission budget (`--rate-limit-submissions`), keeps
-//! reads and submissions from spending each other's rate. With it set, the
+//! A third bucket, the submission budget (`--rate-limit-submissions`, on by
+//! default behind `--redirect-queries` at the global limit's rate), keeps
+//! reads and submissions from spending each other's rate. With it on, the
 //! edge runs only the per-IP check, which still refuses an over-limit client
 //! before its body is read, and hands the proxy a [`SubmissionBudget`] naming
 //! the per-IP bucket it charged. Once the request is classified, the proxy
@@ -53,13 +54,13 @@
 //! client whose requests keep being refused there is refused at the edge,
 //! before its body is read, once it has spent its per-IP burst. A batch whose
 //! calls beyond the first the later per-call charge refuses gets its class
-//! token back; its per-IP token stays spent. Without the flag there is no
+//! token back; its per-IP token stays spent. Without the budget there is no
 //! class charge to refund: the edge check is [`RateLimiters::check`], whose
 //! global token was spent before the body was read and stays spent, with its
 //! per-IP token, when the batch charge refuses, so the same refused batch
-//! costs a global token without the flag and none with it.
+//! costs a global token without the budget and none with it.
 //!
-//! With the flag, a first-seen client's per-IP bucket is inserted at its
+//! With the budget, a first-seen client's per-IP bucket is inserted at its
 //! request's class charge, whatever the class bucket's verdict, or, for a
 //! request answered before it is classified (a `405`, an unreadable or
 //! over-length body, a denied method, a loop), when its [`SubmissionBudget`]

@@ -17,8 +17,9 @@
 //! namespace has no eth methods to correct or guard. The `Result` keeps a future
 //! registration failure from passing silently (issues #1231, #1160).
 //! Epoch-priced simulation replacements also return registration errors. The eth
-//! methods (`crate::rpc_call`, `crate::rpc_bundle`) and debug methods (`crate::rpc_debug`)
-//! are installed only on transports configured to expose their corresponding namespace.
+//! methods (`crate::rpc_call`, `crate::rpc_bundle`), debug methods (`crate::rpc_debug`) and
+//! trace methods (`crate::rpc_trace`) are installed only on transports configured to expose
+//! their corresponding namespace, as is the execution-witness guard (`crate::rpc_witness`).
 //! With `--forward-txs`, the submission install is the forwarding handler
 //! (`crate::rpc_tx_forward`) instead of the fee-cap guard: it enforces the same cap, then
 //! relays to the configured validators rather than delegating to the local pool.
@@ -59,7 +60,9 @@ use crate::{
     rpc_fee_history::{EpochFeeHistoryServer as _, FeeHistoryWithEpochBaseFee},
     rpc_fill_transaction::{EpochFillTransactionServer as _, FillTransactionWithEpochBaseFee},
     rpc_gas_price::{EpochGasPriceServer as _, GasPriceWithEpochBaseFee},
-    rpc_tx_forward::{EthSubmitForwarded, ForwardedEthSubmitServer as _},
+    rpc_trace::{EpochTraceSimulationServer as _, TraceSimulationWithEpochBaseFee},
+    rpc_tx_forward::{EthSubmitForwarded, ForwardMirror, ForwardedEthSubmitServer as _},
+    rpc_witness::{ExecutionWitnessGuard, GuardedExecutionWitnessServer as _},
     traits::{TNExecution, TelcoinNode},
     worker::WorkerNetwork,
     RethEnv, RpcServer, WorkerTxPool,
@@ -326,6 +329,11 @@ impl RethEnv {
         other: impl Into<Methods>,
     ) -> eyre::Result<RpcServer> {
         let admission = network.rpc_admission();
+        // the `--forward-txs-mirror` copy goes into this worker's pool
+        let mirror =
+            self.inner.tx_forwarder.as_ref().filter(|forwarder| forwarder.mirror()).map(|_| {
+                ForwardMirror::new(transaction_pool.clone(), self.inner.task_spawner.clone())
+            });
         let transaction_pool: EthTransactionPool<
             BlockchainProvider<TelcoinNode>,
             DiskFileBlobStore,
@@ -417,11 +425,12 @@ impl RethEnv {
         // RPC boundary and then delegates to these same reth handlers. The same guard checks
         // worker admission, live worker membership, and live node mode before decoding. A
         // `--forward-txs` node enforces the same cap and then relays to its validators
-        // instead of touching its own pool; every worker's server shares the one forwarder.
+        // instead of touching its own pool (unless `--forward-txs-mirror` copies an accepted
+        // transaction into it); every worker's server shares the one forwarder.
         let tx_fee_cap = TxFeeCapWei::new(self.node_config().rpc.rpc_tx_fee_cap);
         let submission: Methods = match &self.inner.tx_forwarder {
             Some(forwarder) => {
-                EthSubmitForwarded::new(eth_api.clone(), forwarder.clone(), tx_fee_cap)
+                EthSubmitForwarded::new(eth_api.clone(), forwarder.clone(), tx_fee_cap, mirror)
                     .into_rpc()
                     .into()
             }
@@ -435,16 +444,20 @@ impl RethEnv {
             .into_rpc()
             .into(),
         };
-        // Use one registry so the replacement debug handlers share reth's concurrency
-        // guard with the other tracing endpoints. Delegate through their RPC traits.
+        // Use one registry so the replacement debug and trace handlers share reth's
+        // concurrency guard with the other tracing endpoints. Delegate through reth's handlers.
         let mut registry = rpc_builder.into_registry(
             modules_config.config().cloned().unwrap_or_default(),
             eth_api,
             engine_events,
         );
         let bundle = BundleWithEpochBaseFee::new(registry.bundle_api(), base_fee.clone());
+        // one debug handler for both replacements: building one spawns a bad-block listener
+        let debug_api = registry.debug_api();
+        let witness = ExecutionWitnessGuard::new(debug_api.clone());
         let debug =
-            DebugSimulationWithEpochBaseFee::new(registry.debug_api(), base_fee, pending_block);
+            DebugSimulationWithEpochBaseFee::new(debug_api, base_fee.clone(), pending_block);
+        let trace = TraceSimulationWithEpochBaseFee::new(registry.trace_api(), base_fee);
         let mut server = registry.create_transport_rpc_modules(modules_config);
         // `tn` is selected like reth's modules; it is in the default set and always on IPC.
         if let Err(e) = server.merge_if_module_configured(crate::cli::tn_module(), other) {
@@ -469,6 +482,9 @@ impl RethEnv {
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, simulation.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, bundle.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Debug, debug.into_rpc())?;
+        // Refuse the execution witness of an epoch-closing block (#1589).
+        server.add_or_replace_if_module_configured(RethRpcModule::Debug, witness.into_rpc())?;
+        server.add_or_replace_if_module_configured(RethRpcModule::Trace, trace.into_rpc())?;
         for method in UNSUPPORTED_DEBUG_METHODS {
             server.remove_method_from_configured(method);
         }
@@ -589,6 +605,7 @@ fn rpc_modules_for(selection: &RpcModuleSelection) -> Option<Methods> {
 mod tests {
     mod namespaces;
     mod simulation;
+    mod witness;
 
     use super::*;
     use crate::{
@@ -1160,6 +1177,9 @@ mod tests {
                         | "eth_callBundle"
                         | "debug_traceCall"
                         | "debug_traceCallMany"
+                        | "trace_call"
+                        | "trace_callMany"
+                        | "trace_rawTransaction"
                 )
             });
         Ok((methods, chain))

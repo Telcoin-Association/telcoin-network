@@ -9539,6 +9539,7 @@ name = "telcoin-network"
 version = "1.0.0"
 dependencies = [
  "telcoin-network-cli",
+ "tempfile",
  "tn-node",
 ]
 

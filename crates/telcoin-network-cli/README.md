@@ -4,7 +4,7 @@ Technical reference for running a Telcoin Network validator node. Covers key gen
 
 The `telcoin-network` binary has three subcommands:
 
-- keytool: generate cryptographic keys and export staking arguments
+- keytool: generate cryptographic keys, check or change the BLS key passphrase, and export staking arguments
 - genesis: produce the chain genesis from validator configs (only applicable for new network deployments)
 - node: run the validator or observer node
 
@@ -61,7 +61,7 @@ Without `--external-*-addr` flags the listeners bind 127.0.0.1, so peers on othe
 | Flag                               | Default                    | Description                                                                                                           |
 | ---------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `--address`, `--execution-address` | required                   | EVM address for fee recipient. Pass `0` for the zero address. Env: `EXECUTION_ADDRESS`                                |
-| `--workers`                        | `1`                        | Number of workers for the primary (range: 1-4, must be 1 currently)                                                   |
+| `--workers`                        | `1`                        | Worker entries to write, with consecutive ids from 0 (range: 1-65536). Cover the count governance sets; see [Worker-count changes](../../docs/src/getting-started/validator-operations.md#worker-count-changes) |
 | `--force`, `--overwrite`           | `false`                    | Overwrite existing keys. Existing keys are lost permanently                                                           |
 | `--name`                           | auto-derived               | Human-readable node name written to `node-info.yaml` (logging/RPC only). Defaults to `node-<bs58 of BLS key>`         |
 | `--external-primary-addr`          | localhost with random port | External multiaddr for the primary P2P network. Format: `/ip4/HOST/udp/PORT/quic-v1`. Env: `TN_EXTERNAL_PRIMARY_ADDR` |
@@ -69,12 +69,12 @@ Without `--external-*-addr` flags the listeners bind 127.0.0.1, so peers on othe
 
 ### BLS passphrase handling
 
-The `--bls-passphrase-source` global flag controls how the BLS private key is encrypted at rest. It applies to `keytool generate` (encryption) and `node` (decryption).
+The `--bls-passphrase-source` global flag controls how the BLS private key is encrypted at rest. It applies to `keytool generate` (encryption), and to `node`, `keytool verify`, `keytool rewrap` and `keytool generate pop` (decryption).
 
 | Value           | Behavior                                                                                                                                                                                                                                                                                                                                                                    |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `env` (default) | Read passphrase from `TN_BLS_PASSPHRASE` environment variable. The variable is removed from the process environment immediately after reading; on Linux the value bytes of every `TN_BLS_PASSPHRASE=` entry are zeroed first. The name and a run of zero bytes as long as the value stay visible in `/proc/<pid>/environ`, so the passphrase length can still be read there |
-| `stdin`         | Read the first line from stdin until EOF. All trailing whitespace, including the newline, is trimmed                                                                                                                                                                                                                                                                        |
+| `stdin`         | Read the first line from stdin until EOF. All trailing whitespace, including the newline, is trimmed. `keytool rewrap` reads the new passphrase from the second line                                                                                                                                                                                                        |
 | `ask`           | Prompt interactively on the terminal (foreground TTY required)                                                                                                                                                                                                                                                                                                              |
 | `no-passphrase` | Store the key unencrypted. Testing only; never use in production                                                                                                                                                                                                                                                                                                            |
 | `credential`    | Read the systemd credential named by `--bls-passphrase-credential` from `$CREDENTIALS_DIRECTORY`. Removes one final `\n` or `\r\n` only; other whitespace is kept                                                                                                                                                                                                           |
@@ -116,6 +116,57 @@ The current binary decrypts the BLS key into node process memory and does not pr
 
 When a passphrase is supplied but `node-keys/bls.kw` does not exist, `node` and `keytool generate pop` stop with an error instead of reading a cleartext `bls.key`. To use a cleartext key on purpose, pass `--bls-passphrase-source no-passphrase`. Mainnet refuses a cleartext key; see [Mainnet checks](#mainnet-checks).
 
+### Checking and changing the BLS passphrase
+
+`keytool verify` opens the BLS key with the passphrase from `--bls-passphrase-source` and prints the key file and its public key. It writes nothing, `node-info.yaml` included. It exits 0 when the key opens and 1 when it does not: a wrong passphrase, or a missing or unreadable key.
+
+```bash
+telcoin-network --bls-passphrase-source ask keytool verify --datadir /var/lib/telcoin
+```
+
+Compare the `bls_public_key` it prints with the one in `node-info.yaml`, which is the key registered on-chain.
+
+`keytool rewrap` changes the passphrase of `node-keys/bls.kw`. It opens the key with the current passphrase, wraps the same key under the new one, and writes the new `bls.kw` through an owner-only temp file, fsync and rename, so a failed rewrap leaves the old file whole. The key does not change: the public key, the network keys, `node-info.yaml` and the on-chain registration stay as they are, so no other validator has to do anything. The new file is wrapped at the production work factor, so a key the node warns was wrapped with a weak KDF is upgraded by a rewrap that gives the same passphrase as current and new.
+
+How the two passphrases are supplied depends on the source:
+
+| Source          | Current passphrase                                               | New passphrase                 |
+| --------------- | ---------------------------------------------------------------- | ------------------------------ |
+| `stdin`         | first line of stdin                                              | second line of stdin           |
+| `ask`           | prompted once on the terminal                                    | prompted twice on the terminal |
+| `env`           | `TN_BLS_PASSPHRASE`                                              | prompted twice on the terminal |
+| `credential`    | the systemd credential                                           | prompted twice on the terminal |
+| `no-passphrase` | none: refused, a cleartext `bls.key` has no passphrase to change | none                           |
+
+Only `stdin` reads both without a terminal, so use it in scripts. Both lines are trimmed of trailing whitespace, as for any `stdin` passphrase. An empty new passphrase is refused. The current passphrase is checked before the new one is asked for.
+
+`rewrap` keeps the previous file as `node-keys/bls.kw.bak` (mode 0600). The next node start that opens `bls.kw` with the new passphrase removes it and logs the removal at info; until then, the backup is the way back if the new passphrase was mistyped. A start that fails to open the key keeps it. `rewrap` refuses to run while a node holds the data directory.
+
+To rotate the passphrase:
+
+1. Stop the node.
+2. Run `keytool rewrap`, interactively:
+
+   ```bash
+   telcoin-network --bls-passphrase-source ask keytool rewrap --datadir /var/lib/telcoin
+   ```
+
+   or from a script, with both passphrases on stdin:
+
+   ```bash
+   # each command prints one passphrase line from your secret store
+   { print-current-passphrase; print-new-passphrase; } \
+     | telcoin-network --bls-passphrase-source stdin keytool rewrap --datadir /var/lib/telcoin
+   ```
+
+3. Check the new passphrase: `keytool verify` with it exits 0 and prints the same `bls_public_key` as before.
+4. Replace the passphrase where the node reads it. For the systemd credential, encrypt the new passphrase over the old credential file with the `systemd-creds encrypt` command in [Running under systemd](#running-under-systemd).
+5. Start the node. It opens the key with the new passphrase and removes `bls.kw.bak`.
+
+To roll back before step 5, move `node-keys/bls.kw.bak` over `node-keys/bls.kw`; the key then opens with the previous passphrase again.
+
+When the reason for the rotation is a leaked passphrase, every copy of `bls.kw` wrapped under it still opens with it: `bls.kw.bak` and any earlier backup of `node-keys/`. Delete `bls.kw.bak` as soon as step 3 passes rather than waiting for the node start, and replace older backups. If the key file leaked together with the passphrase, the key itself is compromised and a new passphrase does not protect it.
+
 ### Generated files
 
 After running `keytool generate`, the data directory contains:
@@ -125,6 +176,7 @@ After running `keytool generate`, the data directory contains:
   node-info.yaml           # public node identity (safe to share)
   node-keys/
     bls.key  or  bls.kw    # BLS private key (plain or encrypted)
+    bls.kw.bak              # previous bls.kw after keytool rewrap, until the next node start
     primary.seed            # seed for primary network key derivation
     worker.seed             # seed for worker network key derivation
 ```
@@ -434,6 +486,7 @@ Complete tree after the node has run:
   network-config                  # network settings (YAML), written with defaults on first start
   node-keys/                      # private key material
     bls.key  or  bls.kw           #   BLS keypair (plain or encrypted)
+    bls.kw.bak                    #   previous bls.kw after keytool rewrap, until the next start
     primary.seed                  #   primary network key seed
     worker.seed                   #   worker network key seed
   genesis/                        # chain genesis data
@@ -562,6 +615,7 @@ Enable the HTTP and WebSocket RPC servers with `--http` and `--ws`. By default, 
 | `--rpc.txfeecap`                         | `0` (no cap)          | Max transaction fee via RPC (0 = no cap)                        |
 | `--forward-txs`                          | none                  | Forward `eth_sendRawTransaction` and `eth_sendRawTransactionSync` to an ordered failover list of validator RPC targets instead of the local pool. Env: `TN_FORWARD_TXS`. See [Public RPC nodes](../../docs/src/getting-started/public-rpc-nodes.md) |
 | `--sanitize-txs`                         | `false`               | Decode each transaction, recover its signer, and check the transaction type and chain id before forwarding (requires `--forward-txs`). See [Public RPC nodes](../../docs/src/getting-started/public-rpc-nodes.md#sanitizing-submissions) |
+| `--forward-txs-mirror`                   | `false`               | After a target accepts a forwarded transaction, also insert it into this node's pool, so `eth_getTransactionByHash` and the `pending` nonce see it before it executes; the copy is never batched or forwarded again (requires `--forward-txs`). See [Public RPC nodes](../../docs/src/getting-started/public-rpc-nodes.md#pool-mirror) |
 
 ### available RPC namespaces
 
@@ -841,9 +895,9 @@ A Grafana dashboard covering both namespaces ships at
 If the address cannot be bound, node startup fails — the flag is an explicit request for
 the endpoint, not best-effort.
 
-Warning: like the health check, the endpoint answers any connection without limits or
-authentication. Bind to loopback and relay with a local collector (Prometheus, Grafana
-Alloy), or place the port behind a firewall.
+Warning: the endpoint answers any connection without limits or authentication. Bind to
+loopback and relay with a local collector (Prometheus, Grafana Alloy), or place the port
+behind a firewall.
 
 ### OpenTelemetry tracing
 
@@ -876,7 +930,9 @@ A bare port binds `127.0.0.1`; a socket address binds that interface; `0.0.0.0:<
 Network reachability is sampled every five seconds with bounded probes and served from a cache; it can recover after peers become reachable without restarting the node.
 It does not certify consensus or synchronization readiness, and is separate from transaction acceptance.
 
-Warning: This endpoint has no connection limits or rate limiting and exposes established-peer counts. Keep the bind private (loopback or an operator-selected interface); a firewall is defense in depth.
+The endpoint serves up to 64 connections at a time, and a client that sends no request holds its connection for at most 2 s, so idle clients do not hold up a probe.
+
+Warning: This endpoint has no authentication or rate limiting and exposes established-peer counts. Keep the bind private (loopback or an operator-selected interface); a firewall is defense in depth.
 
 Migration from the port-only flag:
 

@@ -228,19 +228,21 @@ async fn lifetime_expires_parked_transactions_only() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Local and private origins retain reth's expiry exemption unless nolocals is set.
+/// The local origin retains reth's expiry exemption unless nolocals is set. The private origin
+/// does not: on TN it marks a `--forward-txs-mirror` copy, which must expire with the lifetime.
 #[tokio::test]
 async fn lifetime_honors_local_exemptions() -> eyre::Result<()> {
     use futures::TryStreamExt as _;
 
+    // (origin, --txpool.nolocals, expires)
     futures::stream::iter([
-        (TransactionOrigin::Local, false),
-        (TransactionOrigin::Private, false),
-        (TransactionOrigin::Local, true),
-        (TransactionOrigin::Private, true),
+        (TransactionOrigin::Local, false, false),
+        (TransactionOrigin::Private, false, true),
+        (TransactionOrigin::Local, true, true),
+        (TransactionOrigin::Private, true, true),
     ])
     .map(Ok)
-    .try_for_each(|(origin, no_exemptions)| async move {
+    .try_for_each(|(origin, no_exemptions, expires)| async move {
         let directory = TempDir::new()?;
         let tasks = TaskManager::default();
         let mut factory = TransactionFactory::new();
@@ -256,10 +258,41 @@ async fn lifetime_honors_local_exemptions() -> eyre::Result<()> {
         assert_eq!(pool.pool_size().queued, 1);
         let pooled = pool.get(&hash).ok_or_else(|| eyre::eyre!("queued transaction missing"))?;
         pool.evict_stale_transactions(pooled.timestamp + Duration::from_secs(60));
-        assert_eq!(pool.get(&hash).is_none(), no_exemptions);
+        assert_eq!(pool.get(&hash).is_none(), expires, "{origin:?}, nolocals {no_exemptions}");
         Ok::<_, eyre::Report>(())
     })
     .await
+}
+
+/// A pending `--forward-txs-mirror` copy expires with the lifetime too, unlike a pending
+/// external transaction: the batch builder never packs it, so a copy the validator dropped would
+/// otherwise stay pending and keep raising this node's `pending` nonce for its sender.
+#[tokio::test]
+async fn lifetime_expires_pending_private_transactions() -> eyre::Result<()> {
+    let directory = TempDir::new()?;
+    let tasks = TaskManager::default();
+    let mut mirrored = TransactionFactory::new();
+    let mut external = TransactionFactory::new_random();
+    let (_env, pool) = configured_pool(
+        &[mirrored.address(), external.address()],
+        &directory,
+        &tasks,
+        &["tn", "--txpool.lifetime", "60"],
+    )?;
+    let private = transaction(&mut mirrored, 21_000, FEE_CAP, Bytes::new())?;
+    let private_hash = pool.0.add_transaction(TransactionOrigin::Private, private).await?.hash;
+    let other = transaction(&mut external, 21_000, FEE_CAP, Bytes::new())?;
+    let other_hash = pool.0.add_transaction(TransactionOrigin::External, other).await?.hash;
+    assert_eq!(pool.pool_size().pending, 2);
+    let private_tx =
+        pool.get(&private_hash).ok_or_else(|| eyre::eyre!("private transaction missing"))?;
+
+    pool.evict_stale_transactions(private_tx.timestamp + Duration::from_secs(59));
+    assert!(pool.get(&private_hash).is_some());
+    pool.evict_stale_transactions(private_tx.timestamp + Duration::from_secs(60));
+    assert!(pool.get(&private_hash).is_none());
+    assert!(pool.get(&other_hash).is_some());
+    Ok(())
 }
 
 /// A zero lifetime expires on a timer without canonical notifications or wall-clock sleeps.

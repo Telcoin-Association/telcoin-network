@@ -16,6 +16,7 @@
 //! `parse_listener_address_for_swarm`, plus the [`RunEpochMode`] /
 //! [`ReplayResult`] types that thread control flow through the loop.
 
+use super::worker_preflight::{spawn_worker_count_preflight, WorkerCountPreflight};
 use crate::{
     engine::ExecutionNode, manager::EpochManager, metrics::EpochMetrics,
     worker::worker_task_manager_name,
@@ -447,6 +448,19 @@ where
                 );
             }
         }
+
+        // Warn ahead of the boundary when governance has raised the worker count past this
+        // node's config (#1400). It only logs and sets a gauge, and it ends with the epoch.
+        spawn_worker_count_preflight(
+            &epoch_task_manager.get_spawner(),
+            reth_env.clone(),
+            WorkerCountPreflight::new(
+                self.builder.tn_config.node_info.p2p_info.num_workers(),
+                self.key_config.clone(),
+                self.metrics.worker_count_shortfall.clone(),
+            ),
+            current_epoch,
+        );
 
         // update tasks
         epoch_task_manager.update_tasks();

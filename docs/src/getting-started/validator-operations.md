@@ -83,11 +83,13 @@ For production today:
 - keep encrypted offline backups and test recovery on an isolated replacement host;
 - monitor changes to `node-info.yaml`, `node-keys/`, startup arguments, and process ownership.
 
+`keytool verify` checks that a passphrase opens the key, without starting the node or writing anything. `keytool rewrap` changes the passphrase. It keeps the key, so the public key, the network identity and the on-chain registration stay the same, and nothing has to be coordinated with other validators. Run it with the node stopped; it keeps the previous file as `node-keys/bls.kw.bak` until the node next opens the key with the new passphrase. If the old passphrase leaked, delete `bls.kw.bak` once `keytool verify` accepts the new passphrase, and replace backups of `node-keys/` made before the rewrap: they still open with the old passphrase. The [CLI operator guide](https://github.com/Telcoin-Association/telcoin-network/blob/main/crates/telcoin-network-cli/README.md#checking-and-changing-the-bls-passphrase) has the rotation procedure and how each passphrase source supplies the two passphrases.
+
 Consumer hardware wallets, phones, and Chromebooks do not currently implement the node's BLS signing interface. Do not assume they can custody or use the validator key without a dedicated integration.
 
 For stronger isolation, add a reviewed remote signer or HSM interface before mainnet. The interface should expose only the required domain-separated BLS operations, authenticate the validator client, rate limit requests, produce audit logs, and keep private key bytes outside the node host. This requires protocol integration and failure-mode testing. It is not available in the current binary.
 
-BLS identity rotation affects committee registration and peer identity. Treat it as a coordinated protocol and governance operation, not a local file replacement.
+BLS identity rotation, a new key rather than a new passphrase, affects committee registration and peer identity. Treat it as a coordinated protocol and governance operation, not a local file replacement.
 
 ## Release and network update process
 
@@ -115,6 +117,8 @@ Use this rollout order:
 2. Upgrade an observer or sentry canary and check sync, RPC, metrics, and peer behavior.
 3. Upgrade one validator and observe at least one normal consensus cycle.
 4. Continue in stake-weighted batches without taking enough stake offline to break quorum.
+   Before restarting the next batch, wait until every validator restarted in this one reports `"signing": true` from [tn\_signingStatus](../rpc-methods/tn/tn_signingstatus.md) on its loopback RPC listener.
+   A restarted validator that comes back behind the committee catches up as `CvvInactive` first and signs nothing until it rejoins, which under sustained load can take many minutes; until then its stake is as good as offline.
 5. Compare every node's running version, configuration digest, peer set, and chain progress with the release's signed checksums and release notes.
 6. Stop before the rollback cutoff if acceptance checks fail, restore the prior artifact and configuration, and verify recovery.
 
@@ -157,6 +161,61 @@ On a five-validator committee with a quorum of four, one validator out for a who
 For an emergency patch, name an incident owner, a release owner, and an independent verifier.
 Freeze unrelated rollout changes, state the affected versions and activation deadline, use the same signature and digest checks, and record each validator's completion.
 A protocol fork needs a separately approved activation plan and explicit readiness evidence from enough validator stake.
+
+## Worker-count changes
+
+Governance sets how many workers every node runs, with `setNumWorkers` on the `WorkerConfigs` contract.
+A change made during an epoch takes effect when the next epoch starts: a node entering an epoch reads the count at the closing block of the epoch before it.
+To enter an epoch, a node needs an entry in `node_info.p2p_info.workers` of its `node-info.yaml` for every worker id below that count.
+
+Entries beyond the count are allowed, and they stay inert until governance raises the count to include them.
+The node opens a swarm for every entry when it starts, but builds batches and accepts transactions for a worker only while its id is below the count.
+`/health/network` counts every configured swarm, so it reports not ready while a surplus swarm has no peer.
+A decrease needs no action: the entries above the new count go inert at the next boundary.
+
+### Before an increase
+
+Provision every validator and observer by the end of the epoch in which the governance transaction lands, and preferably before it is sent.
+
+1. Add the new entries to `node-info.yaml`.
+   For a new node, `telcoin-network keytool generate validator --workers N` writes entries for worker ids 0 to N - 1, with `--external-worker-addrs` giving one address per worker.
+   Never run `keytool generate` for an existing node: it creates new keys, which is a new identity.
+   Add the entries by hand instead, one per new worker id, after the existing ones:
+
+   ```yaml
+   p2p_info:
+     workers:
+       - network_address: "/ip4/203.0.113.10/udp/49594/quic-v1/p2p/12D3KooW..." # worker 0, unchanged
+         network_key: "4XTTMD3rST8E7..."
+         rpc: ~
+       - network_address: "/ip4/203.0.113.10/udp/49595/quic-v1" # worker 1
+         network_key: "<the key this node derives for worker 1>"
+         rpc: ~
+   ```
+
+2. Give each new worker a UDP port of its own in `network_address`, reachable from the other validators like worker 0's port (see [Firewall configuration](#firewall-configuration)).
+   The `/p2p/` suffix is optional.
+3. Set `network_key` to the key the node derives for that worker id from its BLS key; the node refuses to start with any other.
+   The node prints it in three places: the pre-flight error and the shortfall error below list it for each missing worker id, and startup with a wrong key fails with `does not match the key derived for worker <id> (expected <key>, ...)`.
+   Before governance acts, only the last one applies: add the entry with worker 0's `network_key` as a placeholder, start the node, and paste the expected key from the error.
+4. To let the worker receive forwarded transactions, advertise its RPC endpoint with `telcoin-network keytool set-rpc --worker-id <id> --http <URL>`.
+5. Restart the node. It runs with more entries than the count, and the new ones stay inert until the count includes them.
+
+### The pre-flight warning
+
+Every 30 seconds during an epoch, the node reads the worker count at the canonical tip, which is the count the next epoch will need, and compares it with its `node-info.yaml`.
+
+- `tn_epoch_worker_count_shortfall` is the number of entries missing for that count, and 0 when the config covers it. Alert on any value above 0.
+- While it is above 0, the node logs an error under the `epoch-manager` target that starts with `ACTION REQUIRED`. It names the count, each missing worker id and the `network_key` that entry needs, and repeats every 10 minutes while the shortfall lasts.
+- Before the multi-workers fork (adiri builds before epoch 570), every node stops at a boundary whose count is above 1, whatever its config lists. The error then says so and that the count has to be set back to 1, not which entries to add.
+- The check never stops the node. A failed read is logged at debug and leaves the gauge unchanged.
+
+### A node short at the boundary
+
+A node whose `node-info.yaml` lists fewer workers than the entered epoch needs stops at the boundary, with an error that names each missing worker id and its `network_key`.
+It cannot restart into the network until its config covers the count: startup runs the same check against the same count and stops again.
+Add the entries as described above and start the node.
+Every under-provisioned node stops at the same boundary, so enough of them to break quorum halt consensus until they are fixed.
 
 ## Capacity monitoring
 

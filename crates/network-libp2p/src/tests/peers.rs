@@ -261,6 +261,28 @@ fn test_upsert_peer_seeds_multiaddrs_for_new_peer() {
     );
 }
 
+/// `peer_id_for_bls` is the reverse of `bls_for_peer`: it resolves a confirmed record from the
+/// peer store alone, so a penalty reported by BLS key can reach a public peer (issue #1891).
+#[test]
+fn test_peer_id_for_bls_resolves_confirmed_record_only() {
+    let mut all_peers = create_all_peers(None);
+    let network_key: NetworkPublicKey = NetworkKeypair::generate_ed25519().public().into();
+    let peer_id: PeerId = network_key.clone().into();
+    let mut rng = StdRng::from_seed([11; 32]);
+    let bls = *BlsKeypair::generate(&mut rng).public();
+    let unknown_bls = *BlsKeypair::generate(&mut rng).public();
+
+    assert_eq!(all_peers.peer_id_for_bls(&bls), None, "no record before upsert");
+
+    all_peers.upsert_peer(bls, network_key, vec![create_multiaddr(None)]);
+    assert_eq!(all_peers.peer_id_for_bls(&bls), Some(peer_id), "confirmed record resolves");
+    assert_eq!(all_peers.bls_for_peer(&peer_id), Some(bls), "forward and reverse lookups agree");
+    assert_eq!(all_peers.peer_id_for_bls(&unknown_bls), None, "unknown key has no record");
+
+    assert!(all_peers.evict_confirmed(bls).is_some(), "record evicted");
+    assert_eq!(all_peers.peer_id_for_bls(&bls), None, "no record after evict");
+}
+
 /// Build a peer with a bls key and two network keys for rotation scenarios:
 /// (bls, first network key, its peer id, rotated network key, its peer id).
 fn rotation_keys(seed: u8) -> (BlsPublicKey, NetworkPublicKey, PeerId, NetworkPublicKey, PeerId) {
@@ -1161,6 +1183,52 @@ fn test_pruning_logic() {
     assert_eq!(all_peers.banned_peers.total(), config.max_banned_peers);
     let expected = peer_num - config.max_banned_peers;
     assert_eq!(pruned.len(), expected); // 1 peer should be pruned
+}
+
+/// Regression guard for issue #1893: `connected_peers_by_score_and_routability` orders peers
+/// with the same score and routability youngest first, so `prune_connected_peers` drops the
+/// newest connection before a long-lived one. A lower score still sorts ahead of any younger peer.
+#[test]
+fn test_connected_peers_by_score_sorts_youngest_first() {
+    let mut all_peers = create_all_peers(None);
+    let base = Instant::now();
+
+    // three public peers at the default score; a later instant is a younger connection
+    let connect = |all_peers: &mut AllPeers, age_secs: u64| {
+        let peer_id = PeerId::random();
+        all_peers.update_connection_status(
+            &peer_id,
+            NewConnectionStatus::Connected {
+                multiaddr: create_multiaddr(None),
+                direction: ConnectionDirection::Incoming,
+            },
+        );
+        all_peers
+            .get_peer_mut(&peer_id)
+            .into_iter()
+            .for_each(|peer| peer.set_connected_since(Some(base + Duration::from_secs(age_secs))));
+        peer_id
+    };
+    let oldest = connect(&mut all_peers, 0);
+    let middle = connect(&mut all_peers, 1);
+    let youngest = connect(&mut all_peers, 2);
+
+    let order = |all_peers: &AllPeers| {
+        all_peers
+            .connected_peers_by_score_and_routability()
+            .into_iter()
+            .map(|(peer_id, _)| peer_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&all_peers), vec![youngest, middle, oldest], "equal keys sort youngest first");
+
+    // a lower score sorts ahead of every younger peer
+    let _action = all_peers.process_penalty(&oldest, Penalty::Mild);
+    assert_eq!(
+        order(&all_peers),
+        vec![oldest, youngest, middle],
+        "a penalized peer sorts first regardless of age"
+    );
 }
 
 /// Regression guard for issue #799: overflow pruning must evict the OLDEST bans and keep the

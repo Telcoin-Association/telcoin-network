@@ -41,7 +41,7 @@ use tn_reth::{
     ExecutedBlock, NewCanonicalChain, OutputTrieOverlay, RethChainSpec, RethEnv,
 };
 use tn_rpc::{
-    ConsensusStorageError, EngineToPrimary, RpcAdmissionSnapshot, RpcNodeInfo,
+    ConsensusStorageError, EngineToPrimary, RpcAdmissionSnapshot, RpcNodeInfo, RpcSigningActivity,
     TelcoinNetworkRpcExt, TelcoinNetworkRpcExtApiServer as _,
 };
 use tn_storage::{consensus::ConsensusChain, mem_db::MemDatabase};
@@ -278,6 +278,10 @@ impl EngineToPrimary for NoopEngineToPrimary {
         unreachable!("EngineToPrimary RPC is not exercised in this test")
     }
 
+    fn signing_activity(&self) -> RpcSigningActivity {
+        unreachable!("EngineToPrimary RPC is not exercised in this test")
+    }
+
     async fn admission_snapshot(&self) -> Option<RpcAdmissionSnapshot> {
         unreachable!("EngineToPrimary RPC is not exercised in this test")
     }
@@ -510,6 +514,114 @@ async fn rpc_block_timestamp_millis_across_static_and_current_packs() -> eyre::R
     assert!(is_not_found(&result), "a block whose epoch has no local pack: {result:?}");
 
     Ok(())
+}
+
+/// `tn_signingStatus`, served by the node's own [`EngineToPrimaryRpc`], reads the signing record
+/// the proposer and the vote handler keep on the consensus bus, and measures it against the
+/// highest round of the epoch the bus knows of: the proposer's round, the committed round, or the
+/// leader round of the newest consensus header of the epoch.
+#[tokio::test]
+async fn rpc_signing_status_reads_the_consensus_bus() -> eyre::Result<()> {
+    let temp_dir = TempDir::with_prefix("rpc_signing_status")?;
+    let fixture = CommitteeFixture::builder(MemDatabase::default)
+        .with_rng(StdRng::seed_from_u64(8991))
+        .build();
+    let config = fixture.authorities().next().unwrap().consensus_config().clone();
+    let committee = fixture.committee();
+    let epoch = committee.epoch();
+    let consensus_bus = ConsensusBus::new();
+    let consensus_chain =
+        ConsensusChain::new_for_test(temp_dir.path().to_owned(), committee.clone()).await?;
+    let task_manager = TaskManager::new("rpc signing status test");
+    let reth_env = RethEnv::new_for_temp_chain(
+        test_chain_spec_arc(),
+        temp_dir.path().join("reth"),
+        &task_manager,
+        None,
+    )?;
+    let rpc = engine_to_primary_rpc(&config, &consensus_bus, &consensus_chain, "signing test");
+    let module = TelcoinNetworkRpcExt::new(reth_env, rpc).into_rpc();
+    let app = consensus_bus.app();
+
+    // an active validator that has entered the epoch but not signed yet
+    app.signing_activity().send_modify(|state| {
+        state.enter_epoch(epoch);
+    });
+    let status = signing_status(&module).await?;
+    assert_eq!(status["epoch"], json!(epoch));
+    assert_eq!(status["nodeMode"], json!("CvvActive"));
+    assert_eq!(status["lastHeaderRound"], JsonValue::Null);
+    assert_eq!(status["signing"], json!(false), "nothing signed in the epoch yet: {status}");
+
+    // it proposes a header for the round its proposer is in and votes for a peer's
+    app.primary_round_updates().send_replace(5);
+    app.record_header_signed(epoch, 5);
+    app.record_vote_signed(epoch, 5);
+    let status = signing_status(&module).await?;
+    assert_eq!(status["currentRound"], json!(5));
+    assert_eq!((&status["lastHeaderRound"], &status["lastVoteRound"]), (&json!(5), &json!(5)));
+    assert!(status["lastSignatureAgeMs"].is_u64(), "{status}");
+    assert_eq!(status["signing"], json!(true), "{status}");
+
+    // the committee commits a leader more than the window past its newest signature: a newer
+    // epoch-`epoch` header on the bus moves the current round and the node is behind
+    let ahead = 5 + tn_rpc::RpcSigningStatus::WINDOW_ROUNDS + 1;
+    app.last_consensus_header().send_replace(Some(consensus_header_at(epoch, ahead)));
+    let status = signing_status(&module).await?;
+    assert_eq!(status["currentRound"], json!(ahead));
+    assert_eq!(status["signing"], json!(false), "behind the committee: {status}");
+
+    // a header of another epoch says nothing about this one's rounds
+    app.last_consensus_header().send_replace(Some(consensus_header_at(epoch + 1, ahead)));
+    let status = signing_status(&module).await?;
+    assert_eq!(status["currentRound"], json!(5));
+    assert_eq!(status["signing"], json!(true), "{status}");
+
+    // a node demoted to catch up is not signing, however recent its last signature
+    app.node_mode().send_replace(tn_primary::NodeMode::CvvInactive);
+    let status = signing_status(&module).await?;
+    assert_eq!(status["nodeMode"], json!("CvvInactive"));
+    assert_eq!(status["signing"], json!(false), "{status}");
+
+    // entering the next epoch starts its record empty
+    app.node_mode().send_replace(tn_primary::NodeMode::CvvActive);
+    app.signing_activity().send_modify(|state| {
+        state.enter_epoch(epoch + 1);
+    });
+    let status = signing_status(&module).await?;
+    assert_eq!(status["epoch"], json!(epoch + 1));
+    assert_eq!(
+        (&status["lastHeaderRound"], &status["lastVoteRound"]),
+        (&JsonValue::Null, &JsonValue::Null)
+    );
+    assert_eq!(status["signing"], json!(false), "{status}");
+    Ok(())
+}
+
+/// Call `tn_signingStatus` on the `tn` namespace `methods`.
+async fn signing_status(methods: &Methods) -> eyre::Result<JsonValue> {
+    Ok(methods.call("tn_signingStatus", jsonrpsee::core::EmptyServerParams::new()).await?)
+}
+
+/// A consensus header whose leader is from `round` of `epoch`.
+fn consensus_header_at(epoch: Epoch, round: tn_types::Round) -> ConsensusHeader {
+    let mut leader = Certificate::default();
+    leader.update_header_epoch_for_test(epoch);
+    leader.update_header_round_for_test(round);
+    let sub_dag = CommittedSubDag::new(
+        vec![leader.clone()],
+        leader,
+        1,
+        ReputationScores::default(),
+        None,
+        EpochSeedChainValue::epoch_root(epoch),
+    );
+    ConsensusHeader {
+        parent_hash: ConsensusHeader::default().digest(),
+        sub_dag,
+        number: 1,
+        extra: B256::ZERO,
+    }
 }
 
 /// Consensus output `number` chained to `parent`, whose epoch-`epoch` leader was created at
@@ -781,19 +893,14 @@ async fn test_multi_worker_components_across_epochs() -> eyre::Result<()> {
     assert_eq!(engine.worker_http_local_address(&0).await?, Some(rpc_zero));
     assert_eq!(engine.worker_http_local_address(&1).await?, Some(rpc_one));
 
-    engine
-        .respawn_worker_network_tasks(
-            1,
-            WorkerNetworkHandle::new_for_test(task_manager.get_spawner()),
-        )
-        .await?;
-    assert!(engine
-        .respawn_worker_network_tasks(
-            2,
-            WorkerNetworkHandle::new_for_test(task_manager.get_spawner()),
-        )
-        .await
-        .is_err());
+    // the first start spawns worker 1's one peer-count task, for the worker its handle belongs
+    // to; a second start leaves it alone, and an uninitialized worker's handle is refused
+    let worker_handle = |worker_id| {
+        WorkerNetworkHandle::new_for_test_for_worker(worker_id, task_manager.get_spawner())
+    };
+    assert!(engine.spawn_worker_peer_count(worker_handle(1)).await?);
+    assert!(!engine.spawn_worker_peer_count(worker_handle(1)).await?);
+    assert!(engine.spawn_worker_peer_count(worker_handle(2)).await.is_err());
 
     let client = engine
         .worker_http_client(&1)

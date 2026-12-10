@@ -3,10 +3,10 @@
 > [!NOTE]
 > Served only when `debug` is named in `--http.api` or `--ws.api`; see [Enabling Namespaces](../enabling-namespaces.md).
 
-> [!WARNING]
-> **Witness of an epoch-closing block**
+> [!NOTE]
+> **No witness of an epoch-closing block**
 >
-> On a block that closes an epoch, the witness comes from a re-execution that runs the epoch-closing `applyIncentives` call with the node's current rewards counter rather than the counts the block distributed, so the witness for such a block can differ from the block's real execution. Other blocks are unaffected. Tracked in [#1589](https://github.com/Telcoin-Association/telcoin-network/issues/1589).
+> A block that closes an epoch fails with error `-32000` and a message such as `no execution witness for block 2 (0x…): it closes an epoch, and the node cannot re-execute an epoch close with the leader counts and gas totals the block used`. Re-executing that block would run the epoch-closing system calls with the node's current rewards counter and gas totals instead of the ones the block used, so its witness could differ from the block's real execution. An epoch-closing block is one whose `extraData` holds 32 bytes, the epoch's closing seed; every other block has empty `extraData` and gets its witness.
 
 Re-executes a block from its parent's state, system calls included, and returns what a stateless client needs to run the block again: the trie nodes, contract code, account and slot keys, and headers the execution and the state-root computation read. [debug\_executionWitnessByBlockHash](debug_executionwitnessbyblockhash.md) does the same for a block hash.
 

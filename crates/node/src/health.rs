@@ -22,6 +22,13 @@
 //! `--healthcheck 10.0.0.5:8080` bind exactly that address; `--healthcheck 0.0.0.0:8080` is the
 //! only way to listen on every interface (issue #1689). The bound endpoint and its reach are
 //! reported at startup through `tn_metrics::report_listener_bound`.
+//!
+//! # Concurrency
+//!
+//! Connections are served concurrently, at most [`MAX_CONNECTIONS`] at a time (issue #1729). The
+//! read, the readiness probe and the write each have a deadline, so an idle or slow client holds
+//! its connection slot for a few seconds at most and cannot hold up a probe on another
+//! connection. A connection beyond the limit waits in the listen backlog until a slot frees.
 
 use std::{
     fmt,
@@ -32,7 +39,7 @@ use std::{
 };
 
 use crate::network_readiness::NetworkReadiness;
-use futures::{Stream, StreamExt};
+use futures::{stream::FuturesUnordered, Stream, StreamExt};
 use serde::Serialize;
 use tn_types::{TaskSpawner, WorkerId};
 use tokio::{
@@ -59,14 +66,22 @@ const READINESS_VERSION: u32 = 1;
 const REQUEST_READ_BUF: usize = 1024;
 
 /// Upper bound on waiting for a client's request before falling back to the
-/// liveness response, so a slow or idle client cannot stall the synchronous
-/// accept loop and starve other probes.
+/// liveness response, and on writing the response, so a slow or idle client
+/// releases its connection slot quickly.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Upper bound on the readiness probe so a contended engine lock (e.g. held by
-/// a writer during an epoch transition) cannot stall the accept loop. On
+/// a writer during an epoch transition) cannot hold a connection slot. On
 /// timeout an empty worker list is reported (fail-closed).
 const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Most connections served at once. Past this the listener stops accepting and new connections
+/// wait in the kernel's listen backlog until a slot frees.
+///
+/// Each connection holds its slot for at most the read, probe and write deadlines above (5 s),
+/// so this many idle clients delay a probe by that long at worst, and fewer delay it not at all.
+/// A worker gateway polls with a 2 s timeout every 5 s, so ordinary monitoring needs a handful.
+const MAX_CONNECTIONS: usize = 64;
 
 /// Fixed liveness response: the process is up. Returned for paths other than
 /// `/health/workers` and `/health/network` (and for empty or malformed requests).
@@ -201,9 +216,9 @@ where
 /// Operators choose the bind address: a bare port binds loopback; a specific interface or a
 /// wildcard must be written out. The bound endpoint and its reach are reported at startup.
 /// Firewalls are defense in depth. This service is off by default, but can be enabled through
-/// the CLI node command. Each connection is handled synchronously in the accept loop, with a
-/// read timeout so a slow client cannot stall the loop. No connection limits or
-/// rate limiting are implemented. Connections are closed after the response.
+/// the CLI node command. Up to [`MAX_CONNECTIONS`] connections are served concurrently, each
+/// with read, probe and write deadlines, so idle clients cannot starve a probe unless they hold
+/// every slot. There is no rate limiting. Connections are closed after the response.
 ///
 /// To enable on node startup, use `telcoin-network node --healthcheck <PORT|ADDR>`.
 /// See `telcoin-network-cli::node` for more info.
@@ -245,7 +260,7 @@ impl HealthcheckServer {
         network_readiness: watch::Receiver<NetworkReadiness>,
     ) -> eyre::Result<SocketAddr>
     where
-        F: Fn() -> Fut + Send + 'static,
+        F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Vec<WorkerReadiness>> + Send,
     {
         let listener = TcpListener::bind(bind.socket_addr()).await?;
@@ -257,7 +272,13 @@ impl HealthcheckServer {
         // (`serve` below): production feeds it the real `TcpListenerStream`, and
         // tests feed it a stream that injects a failing accept.
         task_spawner.spawn_critical_task("healthcheck", async move {
-            serve(TcpListenerStream::new(listener), worker_ready, network_readiness).await;
+            serve(
+                TcpListenerStream::new(listener),
+                worker_ready,
+                network_readiness,
+                MAX_CONNECTIONS,
+            )
+            .await;
             Ok(())
         });
 
@@ -267,9 +288,10 @@ impl HealthcheckServer {
 
 /// Drive the accept loop over a stream of accepted connections.
 ///
-/// Serves each connection synchronously (bounded per-connection read timeout),
-/// routing `/health/workers` to transaction readiness, `/health/network` to cached
-/// swarm reachability, and other paths to liveness.
+/// Serves up to `max_connections` connections concurrently (see [`serve_connection`]). Every
+/// connection is a future polled by this one task, so the size of the in-flight set is the
+/// number of connections being served; while it is full the accept stream is not polled, and the
+/// kernel queues new connections in the listen backlog. A finished connection frees its slot.
 ///
 /// A transient `accept()` error (fd exhaustion `EMFILE`/`ENFILE`,
 /// `ECONNABORTED`, `EINTR`, `ENOBUFS`) is logged and skipped: the loop must
@@ -281,68 +303,87 @@ async fn serve<S, F, Fut>(
     mut incoming: S,
     worker_ready: F,
     network_readiness: watch::Receiver<NetworkReadiness>,
+    max_connections: usize,
 ) where
     S: Stream<Item = std::io::Result<TcpStream>> + Unpin,
     F: Fn() -> Fut,
     Fut: Future<Output = Vec<WorkerReadiness>>,
 {
-    // the loop survives a transient accept error because the `Some(Err(..))`
-    // arm below logs and skips instead of breaking. `worker_ready` is called
-    // inline in the loop body (rather than from a per-connection `for_each`
-    // closure) for a separate reason: it keeps a `Sync` bound off the public
-    // `spawn` signature.
+    // connections borrow the probe and the readiness receiver from this frame, so dropping the
+    // task (node shutdown) drops every connection with it and no per-connection task outlives it
+    let mut in_flight = FuturesUnordered::new();
+    let mut accepting = true;
     loop {
-        match incoming.next().await {
-            Some(Ok(mut socket)) => {
-                // read the request with a bounded timeout so a slow or idle
-                // client cannot stall the loop; treat a timeout/error/empty
-                // read as "no path" and fall through to the liveness response.
-                let mut buf = [0u8; REQUEST_READ_BUF];
-                let n = timeout(REQUEST_READ_TIMEOUT, socket.read(&mut buf))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(0);
-
-                // Route workers to transaction readiness, network to cached reachability,
-                // and other request-line paths to liveness.
-                let path = buf.get(..n).and_then(request_path);
-                if path.is_some_and(|path| path == WORKERS_PATH) {
-                    // bound the readiness probe too: if it cannot resolve
-                    // quickly (e.g. the engine lock is held during an epoch
-                    // transition) report not-ready rather than stalling the loop
-                    let body = readiness_json(probe_readiness(worker_ready()).await);
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        body.len(),
-                        body,
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                } else if path.is_some_and(|path| path == NETWORK_PATH) {
-                    let readiness = network_readiness.borrow().clone();
-                    let status =
-                        if readiness.is_reachable() { "200 OK" } else { "503 Service Unavailable" };
-                    let body = serde_json::to_string(&readiness)
-                        .unwrap_or_else(|_| r#"{"version":1,"status":"not_ready"}"#.to_string());
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        body.len(),
-                        body,
-                    );
-                    let _ =
-                        timeout(REQUEST_READ_TIMEOUT, socket.write_all(response.as_bytes())).await;
-                } else {
-                    // write liveness response, ignore errors (client disconnect)
-                    let _ = socket.write_all(LIVENESS_RESPONSE).await;
+        tokio::select! {
+            Some(()) = in_flight.next(), if !in_flight.is_empty() => {}
+            accepted = incoming.next(), if accepting && in_flight.len() < max_connections => {
+                match accepted {
+                    Some(Ok(socket)) => in_flight.push(serve_connection(
+                        socket,
+                        &worker_ready,
+                        &network_readiness,
+                    )),
+                    // transient accept errors (e.g. fd exhaustion) must not kill the node
+                    Some(Err(e)) => debug!(target: "epoch-manager", ?e, "healthcheck accept error"),
+                    // the production `TcpListenerStream` is infinite; a finite test stream ends
+                    // here once drained, and the loop ends after its last connection
+                    None => accepting = false,
                 }
             }
-            // transient accept errors (e.g. fd exhaustion) must not kill the node
-            Some(Err(e)) => debug!(target: "epoch-manager", ?e, "healthcheck accept error"),
-            // the production `TcpListenerStream` is infinite; a finite test
-            // stream ends here once drained.
-            None => break,
+            else => break,
         }
     }
+}
+
+/// Answer one connection, then close it.
+///
+/// Routes `/health/workers` to transaction readiness, `/health/network` to cached swarm
+/// reachability, and other paths to liveness. The read, the readiness probe and the write each
+/// have a deadline, which bounds how long the connection holds its slot in [`serve`].
+async fn serve_connection<F, Fut>(
+    mut socket: TcpStream,
+    worker_ready: &F,
+    network_readiness: &watch::Receiver<NetworkReadiness>,
+) where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Vec<WorkerReadiness>>,
+{
+    // treat a timeout/error/empty read as "no path" and fall through to the liveness response
+    let mut buf = [0u8; REQUEST_READ_BUF];
+    let n = timeout(REQUEST_READ_TIMEOUT, socket.read(&mut buf))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
+
+    let path = buf.get(..n).and_then(request_path);
+    let response = if path.is_some_and(|path| path == WORKERS_PATH) {
+        // if the probe cannot resolve quickly (e.g. the engine lock is held during an epoch
+        // transition) report not-ready rather than hold the slot
+        let body = readiness_json(probe_readiness(worker_ready()).await);
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body,
+        )
+        .into_bytes()
+    } else if path.is_some_and(|path| path == NETWORK_PATH) {
+        let readiness = network_readiness.borrow().clone();
+        let status = if readiness.is_reachable() { "200 OK" } else { "503 Service Unavailable" };
+        let body = serde_json::to_string(&readiness)
+            .unwrap_or_else(|_| r#"{"version":1,"status":"not_ready"}"#.to_string());
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body,
+        )
+        .into_bytes()
+    } else {
+        LIVENESS_RESPONSE.to_vec()
+    };
+    // ignore write errors (client disconnect); the deadline frees the slot of a client that
+    // stops reading
+    let _ = timeout(REQUEST_READ_TIMEOUT, socket.write_all(&response)).await;
 }
 
 /// Extract the request-target (path) from the first line of an HTTP request.
@@ -370,7 +411,7 @@ mod tests {
 
     use super::{
         probe_readiness, readiness_json, request_path, serve, HealthcheckBind, HealthcheckServer,
-        WorkerReadiness,
+        WorkerReadiness, MAX_CONNECTIONS,
     };
     use crate::network_readiness::NetworkReadiness;
     use futures::StreamExt;
@@ -552,6 +593,7 @@ mod tests {
                 || async { Vec::new() },
                 tokio::sync::watch::channel(crate::network_readiness::NetworkReadiness::pending())
                     .1,
+                MAX_CONNECTIONS,
             )
             .await
         });
@@ -732,6 +774,85 @@ mod tests {
                 "{raw:?} must be rejected, got {error:?}"
             );
         });
+        Ok(())
+    }
+
+    /// An explicit `0.0.0.0` bind listens on every IPv4 interface, loopback included.
+    #[tokio::test]
+    async fn explicit_wildcard_bind_listens_on_every_interface() -> eyre::Result<()> {
+        let task_manager = TaskManager::default();
+        let addr = HealthcheckServer::spawn(
+            task_manager.get_spawner(),
+            "0.0.0.0:0".parse()?,
+            || async { Vec::new() },
+            pending_readiness(),
+        )
+        .await?;
+        assert!(addr.is_ipv4() && addr.ip().is_unspecified(), "got: {addr}");
+        let liveness =
+            roundtrip((Ipv4Addr::LOCALHOST, addr.port()).into(), b"GET / HTTP/1.1\r\n\r\n").await?;
+        assert!(liveness.starts_with("HTTP/1.1 200 OK"), "got: {liveness}");
+        Ok(())
+    }
+
+    /// Idle clients do not hold up a probe on another connection (#1729).
+    ///
+    /// None of the idle connections sends a request, so a serial accept loop would wait out the
+    /// 2 s request deadline on each before it read the probe. Served concurrently, the probe is
+    /// answered within `roundtrip`'s 500 ms budget while every idle connection is still open.
+    #[tokio::test]
+    async fn idle_connections_do_not_delay_a_probe() -> eyre::Result<()> {
+        let task_manager = TaskManager::default();
+        let addr = HealthcheckServer::spawn(
+            task_manager.get_spawner(),
+            HealthcheckBind::LegacyPort(0),
+            || async { vec![WorkerReadiness::new(0, true)] },
+            pending_readiness(),
+        )
+        .await?;
+        let idle = futures::future::try_join_all((0..8).map(|_| TcpStream::connect(addr))).await?;
+
+        let workers = roundtrip(addr, b"GET /health/workers HTTP/1.1\r\n\r\n").await?;
+        assert!(workers.contains("\"accepting_transactions\":true"), "got: {workers}");
+        let liveness = roundtrip(addr, b"GET / HTTP/1.1\r\n\r\n").await?;
+        assert!(liveness.starts_with("HTTP/1.1 200 OK"), "got: {liveness}");
+        drop(idle);
+        Ok(())
+    }
+
+    /// The listener stops accepting at its connection limit and resumes once a slot frees.
+    #[tokio::test]
+    async fn connections_in_flight_are_bounded() -> eyre::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(serve(
+            tokio_stream::wrappers::TcpListenerStream::new(listener),
+            || async { vec![WorkerReadiness::new(0, true)] },
+            pending_readiness(),
+            2,
+        ));
+
+        // two idle clients take both slots; the kernel accepts in connect order
+        let first = TcpStream::connect(addr).await?;
+        let second = TcpStream::connect(addr).await?;
+        let probe = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await?;
+            stream.write_all(b"GET /health/workers HTTP/1.1\r\n\r\n").await?;
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await?;
+            eyre::Ok(String::from_utf8_lossy(&response).into_owned())
+        });
+        // well inside the 2 s request deadline that would free the idle slots on its own
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!probe.is_finished(), "a third connection must wait while two hold both slots");
+
+        // a closed client ends its connection at once, which frees a slot for the probe
+        drop(first);
+        let workers = tokio::time::timeout(Duration::from_secs(1), probe).await???;
+        assert!(workers.contains("\"accepting_transactions\":true"), "got: {workers}");
+        assert!(!server.is_finished(), "the accept loop keeps running");
+        drop(second);
+        server.abort();
         Ok(())
     }
 }
