@@ -87,7 +87,7 @@ For production today:
 
 Consumer hardware wallets, phones, and Chromebooks do not currently implement the node's BLS signing interface. Do not assume they can custody or use the validator key without a dedicated integration.
 
-For stronger isolation, add a reviewed remote signer or HSM interface before mainnet. The interface should expose only the required domain-separated BLS operations, authenticate the validator client, rate limit requests, produce audit logs, and keep private key bytes outside the node host. This requires protocol integration and failure-mode testing. It is not available in the current binary.
+The current binary holds the BLS key in the node process's memory; it has no remote signer or HSM interface. One is planned for after mainnet launch ([#1733](https://github.com/Telcoin-Association/telcoin-network/issues/1733)). It would expose only the required domain-separated BLS operations, authenticate the validator client, rate limit requests, produce audit logs, keep private key bytes outside the node host, and refuse to sign twice for the same epoch and round. It needs protocol integration and failure-mode testing before it ships.
 
 BLS identity rotation, a new key rather than a new passphrase, affects committee registration and peer identity. Treat it as a coordinated protocol and governance operation, not a local file replacement.
 
