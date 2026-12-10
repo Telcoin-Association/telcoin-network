@@ -1,0 +1,71 @@
+# Prometheus Operator PrometheusRule: alerts on the gateway's upstream
+# readiness and on worker forwards that fail.
+#
+# Requires the Prometheus Operator CRDs (monitoring.coreos.com) to be installed
+# in the cluster; without them, applying this manifest will fail. Prometheus
+# loads it only if its `ruleSelector` matches these labels; add the label your
+# Prometheus selects on (often `release: <helm release>`).
+#
+# The readiness probe (`/ready/any`) keeps a replica Ready while its redirect
+# endpoint answers, so a replica can be Ready while every submission is refused
+# with 503. These alerts are how an operator learns of that (issue #1900).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: worker-gateway
+  labels:
+    app: worker-gateway
+    app.kubernetes.io/name: worker-gateway
+    app.kubernetes.io/part-of: telcoin-network
+spec:
+  groups:
+    - name: worker-gateway
+      rules:
+        # Every worker this replica forwards to is not-ready, so every
+        # submission it takes is refused with 503.
+        - alert: WorkerGatewayNoReadyUpstream
+          expr: max by (namespace, pod) (tn_worker_gateway_upstream_ready) == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Worker gateway {{ $labels.pod }} has no ready worker"
+            description: >-
+              Every upstream worker of {{ $labels.pod }} has been not-ready for
+              2 minutes, so it refuses every submission with 503. Check the
+              node's healthcheck port and the worker's RPC port from the
+              gateway's network; the gateway logs the cause of each not-ready
+              transition at warn.
+        # One worker is not-ready; submissions go to the next ready upstream.
+        - alert: WorkerGatewayUpstreamNotReady
+          expr: tn_worker_gateway_upstream_ready == 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Worker {{ $labels.worker_id }} at {{ $labels.upstream }} is not ready"
+            description: >-
+              {{ $labels.pod }} has marked worker {{ $labels.worker_id }} at
+              {{ $labels.upstream }} not-ready for 10 minutes. Its submissions
+              go to the next ready upstream.
+        # Most worker forwards fail although a worker may be marked ready. This
+        # catches the cycle where the healthcheck port answers and the RPC port
+        # does not (the upstream flaps between ready and not-ready faster than
+        # a scrape), and a gateway started with --upstream-failure-threshold 0,
+        # which never marks a worker not-ready from its forwards.
+        - alert: WorkerGatewayWorkerForwardsFailing
+          expr: |
+            sum by (namespace, pod) (rate(tn_worker_gateway_routed_requests_total{route="worker", result=~"unreachable|timeout"}[5m]))
+              / sum by (namespace, pod) (rate(tn_worker_gateway_routed_requests_total{route="worker"}[5m]))
+              > 0.5
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Most worker forwards from {{ $labels.pod }} fail"
+            description: >-
+              Over half of the requests {{ $labels.pod }} forwarded to workers
+              in the last 5 minutes failed to connect or timed out, for 10
+              minutes. A firewall that drops the worker's RPC port but not the
+              node's healthcheck port shows this way; see the README's
+              "Passive health on the RPC path".
