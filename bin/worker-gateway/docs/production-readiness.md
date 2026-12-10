@@ -299,9 +299,9 @@ Status refers to the rows of the [plan](#plan-to-address-medium-and-above) (P1-P
   The README's "Connection handling" section states the same bound.
   #1899 also found a gap before the cap applies: with `--proxy-protocol`, a connection from a `--proxy-protocol-from` peer holds its global slot while it waits for its PROXY header, and no client is known yet to count it against.
   The header had the full `--header-read-timeout` (10 s), and no per-source bound applied, so about 50 silent connections a second held every slot; behind a front that sends the header only with the client's first bytes, any client could open them.
-  Fixed by `fix(worker-gateway): bound the PROXY header wait in time and per peer (#1899)`: the header gets at most 2 s (`--header-read-timeout`, if that is shorter), and one peer may have at most half of `--max-connections` connections waiting for their headers, so a connection past that is closed at accept and counted under `tn_worker_gateway_connections_refused_total{reason="proxy_header_cap"}`.
-  Silent connections through one front now hold at most half the slots, each for at most 2 s, and the other half stays for connections whose client is known.
-  Behind a front that sends the header only with the client's first bytes, a flood of silent clients can still have that front's new connections refused while it lasts; a front that sends the header as it connects leaves its clients nothing to hold.
+  Fixed by `fix(worker-gateway): bound the PROXY header wait in time and in number (#1899)`: the header gets at most 2 s (`--header-read-timeout`, if that is shorter), and at most half of `--max-connections` connections may wait for their headers at once, counted across every `--proxy-protocol-from` peer, so a connection past that is closed at accept and counted under `tn_worker_gateway_connections_refused_total{reason="proxy_header_cap"}`.
+  Silent connections through the fronts now hold at most half the slots, however many addresses the fronts connect from (an L4 balancer often connects from one per zone, or from a range), each for at most 2 s, and the other half stays for connections whose client is known.
+  Behind a front that sends the header only with the client's first bytes, a flood of silent clients can still have new connections through every front refused while it lasts; a front that sends the header as it connects leaves its clients nothing to hold.
 
 ### WG-07 Health probes share the client connection permits — High
 

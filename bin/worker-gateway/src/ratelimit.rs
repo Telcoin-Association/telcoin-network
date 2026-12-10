@@ -390,13 +390,6 @@ impl PrefixPolicy {
         Self { v4, v6 }
     }
 
-    /// A policy that keys every address on its own, at the full width of its
-    /// family: what the accept loop counts a PROXY protocol peer's connections
-    /// by while they wait for their header (see [`crate::server`]).
-    pub(crate) fn exact() -> Self {
-        Self { v4: PrefixLen(V4_BITS), v6: PrefixLen(V6_BITS) }
-    }
-
     /// The IPv4 prefix width, in bits.
     pub(crate) fn v4_bits(&self) -> u8 {
         self.v4.bits()

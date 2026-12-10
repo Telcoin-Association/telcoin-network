@@ -243,9 +243,9 @@ for its PROXY header (`--header-read-timeout`, if that is shorter) and then the
 full header read deadline for its request headers, so a slow client behind a
 front that sends the PROXY header only with the client's first bytes can hold a
 connection slot for 2 s plus `--header-read-timeout` before its headers complete.
-Until its PROXY header names the client, a connection counts against its front instead, and one front may have at most half of `--max-connections` (rounded up) waiting for their headers at once: a connection past that is closed at accept without a response, counted under `tn_worker_gateway_connections_refused_total{reason="proxy_header_cap"}`, and logged as a warning naming the front (throttled to one line per 10 s).
-So silent connections through one front hold at most half the slots, each for at most 2 s, and the other half stays for connections whose client is known, other fronts' and direct clients' included.
-A front that sends the PROXY header as it connects keeps about one connection waiting at a time; behind a front that sends it only with the client's first bytes, every new client waits there until it speaks, so a flood of silent clients through that front can still have its new connections refused while it lasts.
+Until its PROXY header names the client, a connection counts against no client, so the connections waiting for their PROXY headers are counted together, across every listed front and every address a front connects from: at most half of `--max-connections` (rounded up) may wait at once, and a connection past that is closed at accept without a response, counted under `tn_worker_gateway_connections_refused_total{reason="proxy_header_cap"}`, and logged as a warning naming the front's address (throttled to one line per 10 s).
+So silent connections through the fronts hold at most half the slots, however many addresses the fronts connect from, each for at most 2 s, and the other half stays for connections whose client is known, direct clients' included.
+A front that sends the PROXY header as it connects keeps about one connection waiting at a time; behind a front that sends it only with the client's first bytes, every new client waits there until it speaks, so a flood of silent clients through any front can still have new connections through every front refused while it lasts.
 Each request additionally has a whole-request deadline of
 `--upstream-request-timeout` + `--header-read-timeout` covering the body read
 and the upstream response headers, so a request body trickled in below the
@@ -461,9 +461,15 @@ host):
   (`--header-read-timeout`, if that is shorter) closes the connection without
   a response, counts under
   `tn_worker_gateway_connections_refused_total{reason="proxy_header"}` and logs
-  a warning naming the peer (throttled to one line per 10 s). A peer may have
-  at most half of `--max-connections` connections waiting for their headers at
-  once, and one past that is closed at accept (`reason="proxy_header_cap"`; see
+  a warning naming the peer (throttled to one line per 10 s). The 2 s cannot
+  be raised, and behind a front that sends the header only with the client's
+  first bytes it applies to the client too: one that connects and sends
+  nothing for 2 s, such as a browser's preconnect, is closed and counted the
+  same way, while a direct client has the full `--header-read-timeout`, so a
+  few such warnings are expected behind that kind of front.
+  At most half of `--max-connections` connections, counted across every listed
+  peer, may wait for their headers at once, and one past that is closed at
+  accept (`reason="proxy_header_cap"`; see
   [Connection handling](#connection-handling)). A peer that is not in
   `--proxy-protocol-from` is served as plain HTTP. The
   `X-Forwarded-For` rule then runs against the address from the header, so it
@@ -909,7 +915,7 @@ the same Prometheus stay out of it.
 | `tn_worker_gateway_upstream_inflight` | gauge | | Requests this gateway is forwarding to the worker, under `--max-upstream-inflight`. |
 | `tn_worker_gateway_inflight_request_bytes` | gauge | | Request-body bytes held against `--max-inflight-request-bytes` by requests in flight. |
 | `tn_worker_gateway_dns_lookups_total` | counter | `result` (`hit` / `miss` / `error` / `rejected`) | Upstream name resolutions: answered from the cache (fresh or stale), lookup started, lookup failed, or refused because every lookup slot was busy. A request that waits on a lookup already running for its host adds nothing. A stale answer whose background refresh is refused counts as both `hit` and `rejected`, and the request is still answered. The proxy and the readiness poller share the series. |
-| `tn_worker_gateway_connections_refused_total` | counter | `reason` (`per_ip_cap` / `proxy_header` / `proxy_header_cap`) | Inbound connections closed before any request is read, by reason (`per_ip_cap`: the connection's client prefix already held `--max-connections-per-ip` connections, see [Connection handling](#connection-handling); `proxy_header`: a connection from a peer that must send a PROXY protocol v2 header sent a missing, malformed or late one, see [Client identity behind a front](#client-identity-behind-a-front); a peer that closes before its first byte, such as a TCP connect health check, is not counted; `proxy_header_cap`: that peer already had half of `--max-connections` connections waiting for their PROXY headers, see [Connection handling](#connection-handling)). |
+| `tn_worker_gateway_connections_refused_total` | counter | `reason` (`per_ip_cap` / `proxy_header` / `proxy_header_cap`) | Inbound connections closed before any request is read, by reason (`per_ip_cap`: the connection's client prefix already held `--max-connections-per-ip` connections, see [Connection handling](#connection-handling); `proxy_header`: a connection from a peer that must send a PROXY protocol v2 header sent a missing, malformed or late one, see [Client identity behind a front](#client-identity-behind-a-front); a peer that closes before its first byte, such as a TCP connect health check, is not counted; `proxy_header_cap`: half of `--max-connections` connections from such peers, counted across all of them, were already waiting for their PROXY headers, see [Connection handling](#connection-handling)). |
 | `tn_worker_gateway_open_connections` | gauge | | Client-listener connections holding a `--max-connections` slot; at the cap, new connections wait in the kernel's accept backlog (the probe listener is not counted). |
 | `tn_worker_gateway_access_log_suppressed_total` | counter | | Sampled access-log lines dropped because `--access-log-max-lines-per-second` was reached; see [Access log](#access-log). |
 | `tn_worker_gateway_accept_errors_total` | counter | `listener` (`client` / `probe`), `kind` (`connection` / `resource`) | Failed `accept()` calls on the client or probe listener: `connection` is an error about the one connection being accepted, retried at once; `resource` is one about the process, such as fd exhaustion (`EMFILE`, `ENFILE`) or memory, after which the listener waits 100 ms. The warning for a `resource` failure is throttled; this counts every one. |

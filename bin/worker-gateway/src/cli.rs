@@ -591,9 +591,9 @@ pub(crate) struct Cli {
     /// believed only when that address is itself in `--trusted-proxies`. A
     /// connection from such a peer whose header is missing, malformed or not
     /// complete within 2s (`--header-read-timeout`, if that is shorter) is
-    /// closed, and so is one that finds half of `--max-connections` from the
-    /// same peer still waiting for their headers; any other peer is served as
-    /// plain HTTP. Off by default; requires a non-empty
+    /// closed, and so is one that finds half of `--max-connections` from such
+    /// peers, counted across all of them, still waiting for their headers; any
+    /// other peer is served as plain HTTP. Off by default; requires a non-empty
     /// `--proxy-protocol-from` or `--trusted-proxies`. Turn it on only once
     /// every listed peer sends the header on every connection: from a listed
     /// peer that does not, a client's own first bytes are read as the header.

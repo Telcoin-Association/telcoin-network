@@ -148,8 +148,9 @@ const DNS_LOOKUPS_TOTAL: &str = "tn_worker_gateway_dns_lookups_total";
 /// Inbound connections closed at accept without being served, by `reason`
 /// (`per_ip_cap`: the client's prefix already held `--max-connections-per-ip`
 /// connections; `proxy_header`: a `--proxy-protocol` peer's PROXY header was
-/// missing, malformed or late; `proxy_header_cap`: that peer already had half
-/// of `--max-connections` connections waiting for their PROXY header).
+/// missing, malformed or late; `proxy_header_cap`: half of `--max-connections`
+/// connections from such peers, counted across all of them, were already
+/// waiting for their PROXY headers).
 const CONNECTIONS_REFUSED_TOTAL: &str = "tn_worker_gateway_connections_refused_total";
 
 /// Client-listener connections holding a `--max-connections` slot. While it
