@@ -37,7 +37,7 @@ use alloy::{
 };
 use tn_types::{
     gas_accumulator::{WorkerConfigEntry, WorkerFeeConfig},
-    Address, Epoch,
+    Address, Bytes, Epoch,
 };
 use tracing::info;
 
@@ -437,6 +437,36 @@ pub struct EpochState {
     /// This time plus the `EpochInfo::epochDuration` creates the timestamp for the next epoch
     /// boundary.
     pub epoch_start: u64,
+}
+
+/// One successful epoch-close system call that went through the executor's shared system-call
+/// path, as `RethEnv::replay_epoch_close` re-executed it, in execution order.
+///
+/// Not every system call of the block is traced: the method's "Trace scope" section lists what
+/// is left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SystemCallTrace {
+    /// Stable call name, the same value as the epoch-close gas gauge's `call` label:
+    /// `apply_incentives`, `apply_slashes`, `conclude_epoch`, `record_base_fees`, or
+    /// `registry_migration` (the `adiri` registry fork block only).
+    pub label: &'static str,
+    /// Contract the call targeted ([`CONSENSUS_REGISTRY_ADDRESS`] or the `WorkerConfigs`
+    /// address).
+    pub target: Address,
+    /// ABI-encoded calldata this build's executor sends when it re-executes the block.
+    ///
+    /// The replay's stored-state check proves the state the block's calls left, not these bytes,
+    /// the logs or `gas_used`: an argument that changes no state, such as a fee word rewritten
+    /// with its current value, is not bound by it. The bytes match the producer's when the
+    /// producer built its calls the way this build does.
+    pub calldata: Bytes,
+    /// Logs the call emitted. A system call builds no receipt, so these logs are in no receipt,
+    /// in neither the header's `logs_bloom` nor `eth_getLogs`.
+    pub logs: Vec<Log>,
+    /// Gas used after refunds, as revm reports it. This is not the epoch-close gas gauge's
+    /// value, which adds the refund back (`crate::metrics::gas_spent`).
+    pub gas_used: u64,
 }
 
 /// Decode a `getAllWorkerConfigs()` return payload into the on-chain worker count and one

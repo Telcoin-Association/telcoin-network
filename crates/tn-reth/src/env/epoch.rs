@@ -2136,10 +2136,9 @@ mod tests {
         Ok(())
     }
 
-    /// Re-executing a sealed epoch-closing block, as `debug_executionWitness` and the block
-    /// traces do through `executor_for_block`, publishes no epoch-close gas: an RPC client cannot
-    /// overwrite the gauges the production close published. The replay still computes the
-    /// block's result.
+    /// Re-executing a sealed epoch-closing block through `executor_for_block`, as
+    /// `debug_executionWitness` does, publishes no epoch-close gas: an RPC client cannot overwrite
+    /// the gauges the production close published. The replay still computes the block's result.
     #[tokio::test]
     async fn test_replayed_epoch_close_records_no_gas() -> eyre::Result<()> {
         use metrics_util::debugging::DebuggingRecorder;

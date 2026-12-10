@@ -98,9 +98,9 @@
 //! AND is stored as the block's `extra_data`, which is how the replay path (`context_for_block`)
 //! rebuilds the ctx from the sealed header — identical up to `gas_accumulator`, which is the live
 //! shared accumulator rather than header-derived (see the `evm/config.rs` module docs for the
-//! replay caveat and the `block.body.withdrawals` reconstruction follow-up). The RNG draw order
-//! inside the shuffle is consensus-critical: any refactor that reorders the draws selects a
-//! different committee.
+//! replay caveat; `RethEnv::replay_epoch_close` rebuilds the close's inputs from the block
+//! itself). The RNG draw order inside the shuffle is consensus-critical: any refactor that
+//! reorders the draws selects a different committee.
 //!
 //! From the PREVRANDAO fork epoch onward the same epoch seed chain value also feeds each block's
 //! `mix_hash` (the EVM's `PREVRANDAO`, derived per block by `ConsensusOutput::prev_randao`). It
@@ -113,7 +113,7 @@ use crate::{
     system_calls::{
         decode_worker_fee_configs, log_registry_event,
         ConsensusRegistry::{self, RewardInfo, ValidatorStatus},
-        RegistryEvents, WorkerConfigs, CONSENSUS_REGISTRY_ADDRESS,
+        RegistryEvents, SystemCallTrace, WorkerConfigs, CONSENSUS_REGISTRY_ADDRESS,
     },
     SYSTEM_ADDRESS,
 };
@@ -186,13 +186,15 @@ pub struct TNBlockExecutionCtx {
     /// Difficulty- this contains the worker id and batch index:
     /// `U256::from(payload.batch_index << 16 | payload.worker_id as usize)`
     pub difficulty: U256,
-    /// Live shared accumulator for the current epoch: per-worker gas totals, current base fees,
+    /// Shared accumulator for the current epoch: per-worker gas totals, current base fees,
     /// worker count, and the leader counts used to allocate block rewards.
     ///
     /// Cloned from the EVM config by both context builders, so it is the same object every other
     /// component holds rather than a header-derived snapshot (see the `evm/config.rs` module docs
     /// for the replay caveat that follows from that). Execution reads only the rewards counter
     /// today — the gas and fee data is carried so the epoch-closing block executor can reach it.
+    /// `RethEnv::replay_epoch_close` replaces it with a detached `GasAccumulator::default()` and
+    /// sets [`Self::epoch_close_replay`], so a replayed close takes no value from it.
     pub gas_accumulator: GasAccumulator,
     /// Whether this context re-executes a sealed block (`context_for_block`), as the RPC's
     /// traces and `debug_executionWitness` do, rather than executing the block being produced
@@ -203,9 +205,20 @@ pub struct TNBlockExecutionCtx {
     /// warning (`crate::metrics::record_epoch_close_gas`) and no registry event logs
     /// ([`surface_system_call_logs`]). Those describe the node's own execution and were
     /// published when the block was produced; an RPC client replaying a closing block would
-    /// otherwise overwrite the gauges operators alert on. Execution never reads this field, so
-    /// a replay computes the same block.
+    /// otherwise overwrite the gauges operators alert on. Execution reads this field only to
+    /// decide whether to honour [`Self::epoch_close_replay`], so with that field `None` a replay
+    /// computes the same block.
     pub replay: bool,
+    /// Inputs and trace sink for `RethEnv::replay_epoch_close`, the only place that sets it.
+    ///
+    /// `None` on every canonical path: both context builders set `None`, and with `None` the
+    /// executor runs exactly the code it runs without this field. The executor honours it only
+    /// when [`Self::replay`] is set, so a `Some` on a context that executes the block being
+    /// produced is inert. When honoured, the epoch close takes its leader counts and next-epoch
+    /// fee words from here instead of from `gas_accumulator`, and every system call that
+    /// succeeds through `transact_and_commit_system_call` is pushed to its `traces`. See
+    /// [`EpochCloseReplay`].
+    pub epoch_close_replay: Option<EpochCloseReplay>,
     /// Test-only slash injection for the epoch boundary, copied from the payload
     /// (`context_for_next_block`). Feeds the executor's `epoch_boundary_slashes` seam so a test
     /// can drive a non-empty slash list through the production close path. Production builds have
@@ -257,6 +270,60 @@ impl TNBlockExecutionCtx {
     /// sealed header afterwards (the gas accumulator's per-worker totals depend on that).
     fn worker_id(&self) -> WorkerId {
         (self.difficulty.into_limbs()[0] & 0xffff) as WorkerId
+    }
+}
+
+/// The epoch-close inputs a sealed closing block carries, and the sink its system calls are
+/// traced into, for [`TNBlockExecutionCtx::epoch_close_replay`].
+///
+/// Set only by `RethEnv::replay_epoch_close`, which also gives the ctx a detached
+/// `GasAccumulator::default()` in place of the live one. With this set, the close takes no value
+/// from `gas_accumulator`: the two values it would take from there (the leader counts and the
+/// accumulator's gas and fee data) are replaced by the values the block itself committed to.
+/// The fee words come from the block being checked, which is sound only because the replay then
+/// checks its post-state against what this node stored for the block: a replayed close that
+/// writes other state than the stored execution fails as a state mismatch.
+#[derive(Debug, Clone)]
+pub struct EpochCloseReplay {
+    /// Leader counts for `applyIncentives`, rebuilt from the block's `body.withdrawals`.
+    ///
+    /// The assembler writes one withdrawal per counter entry (`amount` = count, ascending
+    /// address), reading the same counter right after the close that canonical execution passes
+    /// to `applyIncentives`, so this map is that argument.
+    pub rewards: BTreeMap<Address, u32>,
+    /// The `data` word of every `WorkerConfigs` row in the closing block's post-state, indexed
+    /// by worker id in row order, the same order `record_next_epoch_base_fees` enumerates.
+    ///
+    /// `setWorkerConfigsData` is the last state write of the block, so for every EIP-1559 worker
+    /// the post-state word is the word the block wrote. This holds an error only when
+    /// `WorkerConfigs` cannot be read at the closing block at all: the account is missing, or the
+    /// call reverts or returns data that does not decode. That does not happen on the committed
+    /// `adiri` genesis, whose pre-fork `WorkerConfigs` code answers the read. The error is kept
+    /// rather than returned up front because only the base-fee write consumes the words: a
+    /// pre-fork `adiri` close never makes that write, and a post-fork close reads `WorkerConfigs`
+    /// itself just before it, so an unreadable `WorkerConfigs` fails the replay there first.
+    pub next_epoch_fee_words: Result<Vec<U184>, String>,
+    /// Every system call that succeeded through `transact_and_commit_system_call`, in order.
+    pub traces: Arc<parking_lot::Mutex<Vec<SystemCallTrace>>>,
+}
+
+impl EpochCloseReplay {
+    /// The word the replayed block wrote for `worker_id`.
+    ///
+    /// Errors if the post-state read failed or has no row for `worker_id`.
+    fn next_epoch_fee_word(&self, worker_id: WorkerId) -> TnRethResult<U184> {
+        let words = self.next_epoch_fee_words.as_ref().map_err(|e| {
+            TnRethError::EVMCustom(format!(
+                "epoch close replay: worker configs read at the closing block failed: {e}"
+            ))
+        })?;
+        words.get(usize::from(worker_id)).copied().ok_or_else(|| {
+            TnRethError::EVMCustom(format!(
+                "epoch close replay: closing block post-state has no worker config row for \
+                 worker {worker_id} ({} rows)",
+                words.len()
+            ))
+        })
     }
 }
 
@@ -411,6 +478,14 @@ where
         }
     }
 
+    /// The epoch-close replay inputs, honoured only on a replay context.
+    ///
+    /// Every read of [`TNBlockExecutionCtx::epoch_close_replay`] goes through here, so inputs
+    /// left on a context that executes the block being produced cannot reach its close.
+    fn epoch_close_replay(&self) -> Option<&EpochCloseReplay> {
+        self.ctx.epoch_close_replay.as_ref().filter(|_| self.ctx.replay)
+    }
+
     /// Execute a system call from [`SYSTEM_ADDRESS`] to `contract` and commit its state changes.
     ///
     /// Shared implementation for the epoch system calls (`applyIncentives`, `applySlashes`,
@@ -445,6 +520,7 @@ where
         description: &str,
         label: &'static str,
     ) -> TnRethResult<()> {
+        let traced_calldata = self.epoch_close_replay().map(|_| calldata.clone());
         let mut res = match self.evm.transact_system_call(SYSTEM_ADDRESS, contract, calldata) {
             Ok(res) => res,
             Err(e) => {
@@ -461,6 +537,16 @@ where
                 self.epoch_close_gas.push(label, gas_spent(*gas_used, *gas_refunded));
                 if !self.ctx.replay {
                     surface_system_call_logs(description, logs);
+                }
+                if let (Some(replay), Some(calldata)) = (self.epoch_close_replay(), traced_calldata)
+                {
+                    replay.traces.lock().push(SystemCallTrace {
+                        label,
+                        target: contract,
+                        calldata,
+                        logs: logs.clone(),
+                        gas_used: *gas_used,
+                    });
                 }
             }
             ExecutionResult::Revert { output, gas_used } => {
@@ -642,6 +728,14 @@ where
                 WorkerFeeConfig::Eip1559 { .. } => {}
                 // a static worker's fee is the config's `value` on-chain already
                 WorkerFeeConfig::Static { .. } => continue,
+            }
+
+            // a replay writes the word the replayed block wrote, never the accumulator's
+            if let Some(replay) = self.epoch_close_replay() {
+                let data = replay.next_epoch_fee_word(worker_id)?;
+                worker_ids.push(worker_id);
+                datas.push(data);
+                continue;
             }
 
             let (current_fee, gas_used) = if (worker_id as usize) < accumulator_workers {
@@ -1958,7 +2052,10 @@ where
 
             self.apply_closing_epoch_contract_call(
                 randomness,
-                self.ctx.gas_accumulator.rewards_counter().get_address_counts(),
+                match self.epoch_close_replay() {
+                    Some(replay) => replay.rewards.clone(),
+                    None => self.ctx.gas_accumulator.rewards_counter().get_address_counts(),
+                },
             )
             .map_err(|e| {
                 BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into()))
@@ -2073,7 +2170,9 @@ where
 /// The block bloom is the OR of the receipt blooms, so the blooms computed for the receipts root
 /// are reused instead of hashing every log's address and topics a second time. Both values are
 /// the same as `Receipt::calculate_receipt_root_no_memo` and `logs_bloom` over all logs.
-fn receipts_root_and_logs_bloom(receipts: &[Receipt]) -> (B256, Bloom) {
+/// `RethEnv::replay_epoch_close` calls it too, so a replay checks a header with the computation
+/// that built it.
+pub(crate) fn receipts_root_and_logs_bloom(receipts: &[Receipt]) -> (B256, Bloom) {
     let receipts_with_bloom = receipts.iter().map(TxReceipt::with_bloom_ref).collect::<Vec<_>>();
     let receipts_root = proofs::calculate_receipt_root(&receipts_with_bloom);
     let logs_bloom = receipts_with_bloom.iter().fold(Bloom::ZERO, |acc, r| acc | r.bloom_ref());
@@ -2380,6 +2479,47 @@ mod tests {
                 Address::with_last_byte(1),
                 Address::with_last_byte(3),
             ])
+        );
+    }
+
+    /// A replayed close asking for a worker the closing block's rows do not cover fails, naming
+    /// the worker and the row count, rather than sending a default word.
+    #[test]
+    fn test_epoch_close_replay_fee_word_missing_row_is_an_error() {
+        let replay = EpochCloseReplay {
+            rewards: BTreeMap::new(),
+            next_epoch_fee_words: Ok(vec![]),
+            traces: Default::default(),
+        };
+        let err = replay.next_epoch_fee_word(0).expect_err("no row for worker 0");
+        assert!(
+            matches!(
+                &err,
+                TnRethError::EVMCustom(msg)
+                    if msg.contains("no worker config row for worker 0 (0 rows)")
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A fee-word read failure the replay kept surfaces when the close asks for a word, with the
+    /// read's own reason.
+    #[test]
+    fn test_epoch_close_replay_fee_word_surfaces_the_kept_read_error() {
+        let replay = EpochCloseReplay {
+            rewards: BTreeMap::new(),
+            next_epoch_fee_words: Err("getAllWorkerConfigs reverted".to_string()),
+            traces: Default::default(),
+        };
+        let err = replay.next_epoch_fee_word(0).expect_err("the kept error surfaces");
+        assert!(
+            matches!(
+                &err,
+                TnRethError::EVMCustom(msg)
+                    if msg.contains("worker configs read at the closing block failed")
+                        && msg.contains("getAllWorkerConfigs reverted")
+            ),
+            "{err:?}"
         );
     }
 
