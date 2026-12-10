@@ -22,6 +22,7 @@ pub enum PassSource {
     /// Get the passphrase from then environment variable TN_BLS_PASSPHRASE.
     Env,
     /// Read the passphrase from stdin.  Will read the first line of stdin or until EOF.
+    /// `keytool rewrap` reads the new passphrase from the second line.
     Stdin,
     /// Ask the user on startup, only works if running in foreground on a TTY.
     Ask,
@@ -218,7 +219,7 @@ impl<Ext: clap::Args + fmt::Debug> Cli<Ext> {
             }
             Commands::Keytool(command) => {
                 let _guard = self.logs.init_tracing()?;
-                command.execute(datadir, passphrase)
+                command.execute_with_source(datadir, passphrase, self.bls_passphrase_source)
             }
         }
     }

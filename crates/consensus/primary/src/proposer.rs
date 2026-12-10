@@ -539,6 +539,9 @@ impl<DB: Database> Proposer<DB> {
 
         // store and send newly built header
         Proposer::store_and_send_header(&header, proposer_store, consensus_bus).await?;
+        // only a new header counts for `tn_signingStatus`: a re-sent one carries no new
+        // signature, and a node cut off from its peers keeps re-sending its last header
+        consensus_bus.app().record_header_signed(current_epoch, current_round);
 
         Ok(header)
     }

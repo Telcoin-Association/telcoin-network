@@ -1376,17 +1376,22 @@ where
     /// certified record for this epoch, proves it must catch up, and otherwise starts as
     /// `CvvActive`. `CvvActive` is optimistic: the node assumes it is caught up and is demoted to
     /// inactive later if that turns out to be false.
-    /// The chosen mode is written to the [`ConsensusBus`] before returning.
+    /// The chosen mode is written to the [`ConsensusBus`] before returning. Entering an epoch also
+    /// starts its record of this node's signatures (`SigningActivity`), which a mode change inside
+    /// the epoch keeps.
     async fn identify_node_mode(
         &self,
         consensus_config: &ConsensusConfig<DB>,
         consensus_bus: &ConsensusBus,
     ) -> eyre::Result<NodeMode> {
+        // `tn_signingStatus` reports only this epoch's signatures; re-entering the same epoch on a
+        // mode change keeps them
+        let epoch = consensus_config.committee().epoch();
+        self.consensus_bus.signing_activity().send_if_modified(|state| state.enter_epoch(epoch));
         if self.consensus_bus.is_cvv_inactive() {
             // If we have an inactive mode then it was set so keep it for now.
             // entering a new epoch inactive starts its rejoin count again; a restart inside the
             // epoch (a demotion) keeps it, so the per-epoch cap on failed promotions holds
-            let epoch = consensus_config.committee().epoch();
             self.consensus_bus.rejoin_state().send_if_modified(|state| state.enter_epoch(epoch));
             return Ok(NodeMode::CvvInactive);
         }
@@ -1801,7 +1806,16 @@ mod tests {
         if mode.is_cvv_inactive() {
             manager.consensus_bus.node_mode().send_replace(NodeMode::CvvInactive);
         }
+        // a signature left from another epoch, which entering this one must clear in every mode
+        let epoch = consensus_config.committee().epoch();
+        manager.consensus_bus.record_vote_signed(epoch + 1, 9);
         let identified = manager.identify_node_mode(&consensus_config, &consensus_bus).await?;
+        let signing = *manager.consensus_bus.signing_activity().borrow();
+        assert_eq!(
+            (signing.epoch(), signing.header_round(), signing.vote_round(), signing.signed_at()),
+            (epoch, None, None, None),
+            "entering the epoch starts its signing record empty"
+        );
         assert!(
             match mode {
                 NodeMode::Observer => identified.is_observer(),
@@ -2298,10 +2312,16 @@ mod tests {
                 signed_authorities: Default::default(),
             };
             manager.consensus_chain.epochs().save(record, certificate).await?;
+            manager.consensus_bus.record_vote_signed(epoch, 9);
             let identified = manager.identify_node_mode(&consensus_config, &consensus_bus).await?;
             assert!(
                 identified.is_cvv_inactive(),
                 "a certified record for the local epoch must demote the validator: {identified:?}",
+            );
+            assert_eq!(
+                manager.consensus_bus.signing_activity().borrow().vote_round(),
+                Some(9),
+                "re-entering the same epoch on a mode change keeps its signing record"
             );
         }
         Ok(())

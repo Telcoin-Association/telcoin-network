@@ -1528,7 +1528,9 @@ impl PeerManager {
     /// Prune peers to reach target peer counts.
     ///
     /// Trusted peers and validators are ignored. Peers are sorted from lowest to highest score and
-    /// removed until excess peer count reaches target.
+    /// removed until excess peer count reaches target. Among peers with the same score and
+    /// routability the youngest connection is pruned first, so a stable long-lived public peer
+    /// outlives churn from fresh connections (issue #1893).
     fn prune_connected_peers(&mut self) {
         // connected peers sorted from lowest to highest aggregate score
         // peers that do not participate in the kad routing table are prioritized for disconnect
@@ -2720,6 +2722,17 @@ impl PeerManager {
     /// Configuration stubs remain dial hints until a verified signed record confirms the binding.
     pub(crate) fn peer_to_bls(&self, peer_id: &PeerId) -> Option<BlsPublicKey> {
         self.peers.bls_for_peer(peer_id).filter(|bls| !self.stub_records.contains(bls))
+    }
+
+    /// Find the peer id that confirmed `bls_key` through a verified signed record.
+    ///
+    /// The reverse of [`Self::peer_to_bls`]: it reads the peer store, not the committee-only
+    /// `known_peers` cache, so a non-committee, unpinned peer that advertised its own record
+    /// resolves as well. A configuration stub is a dial hint, not a confirmed identity, so it is
+    /// filtered the same way. This only routes an application penalty reported by BLS key
+    /// (issue #1891); the dial and send paths keep using [`Self::auth_to_peer`].
+    pub(crate) fn confirmed_peer_id(&self, bls_key: &BlsPublicKey) -> Option<PeerId> {
+        self.peers.peer_id_for_bls(bls_key).filter(|_| !self.stub_records.contains(bls_key))
     }
 
     /// Visibility helper for behavior to evaluate pending outbound connection attempts.

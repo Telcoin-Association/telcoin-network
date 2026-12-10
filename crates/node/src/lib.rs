@@ -11,7 +11,9 @@ use engine::TnBuilder;
 use manager::EpochManager;
 use tn_config::{KeyConfig, TelcoinDirs};
 use tn_primary::ConsensusBusApp;
-use tn_rpc::{ConsensusStorageError, EngineToPrimary, RpcAdmissionSnapshot, RpcNodeInfo};
+use tn_rpc::{
+    ConsensusStorageError, EngineToPrimary, RpcAdmissionSnapshot, RpcNodeInfo, RpcSigningActivity,
+};
 use tn_storage::consensus::ConsensusChain;
 use tn_types::{
     ConsensusHeader, ConsensusHeaderDigest, Epoch, EpochCertificate, EpochDigest, EpochRecord,
@@ -189,6 +191,29 @@ impl EngineToPrimary for EngineToPrimaryRpc {
 
     fn node_mode(&self) -> tn_types::NodeMode {
         self.consensus_bus.current_node_mode().into()
+    }
+
+    fn signing_activity(&self) -> RpcSigningActivity {
+        let bus = &self.consensus_bus;
+        let activity = *bus.signing_activity().borrow();
+        let epoch = activity.epoch();
+        // a follower's own rounds stand still, so the newest header it has seen is how it learns
+        // the committee's round; until this epoch's first commit that header is from the previous
+        // epoch, whose rounds mean nothing here
+        let head_round = bus
+            .last_consensus_header()
+            .borrow()
+            .as_ref()
+            .filter(|header| header.sub_dag.leader_epoch() == epoch)
+            .map_or(0, |header| header.sub_dag.leader_round());
+        RpcSigningActivity {
+            epoch,
+            node_mode: bus.current_node_mode().into(),
+            current_round: bus.primary_round().max(bus.committed_round()).max(head_round),
+            last_header_round: activity.header_round(),
+            last_vote_round: activity.vote_round(),
+            since_last_signature: activity.signed_at().map(|at| at.elapsed()),
+        }
     }
 
     async fn admission_snapshot(&self) -> Option<RpcAdmissionSnapshot> {
