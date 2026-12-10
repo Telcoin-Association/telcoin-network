@@ -684,7 +684,12 @@ impl OrderHoldHandles {
 /// certificate's author, as the `origin=` field of the consensus logs prints it.
 ///
 /// The node's own certificates count too. After the proposer jumps ahead (catch-up, a rejoin),
-/// every certificate of the rounds it skipped counts, so read the rate over steady rounds.
+/// every certificate of the rounds it skipped that reaches it counts, so read the rate over steady
+/// rounds. The count is approximate in two ways. Each start of the primary (a restart, a promotion
+/// mid-epoch) replays the last two stored rounds to the proposer, and a replayed round it has
+/// already passed counts its quorum of certificates again. And a round that never reaches a quorum
+/// before it is garbage-collected is never forwarded to the proposer, so its certificates never
+/// count.
 #[derive(Clone, Debug)]
 pub(crate) struct LateParentsHandles {
     /// One counter per committee member.
