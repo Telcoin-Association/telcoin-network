@@ -3387,6 +3387,31 @@ async fn test_behind_consensus_late_member_kept_up_to_the_rebuild_window() {
     assert!(consensus_bus.is_cvv_inactive(), "demoted past the rebuild window");
 }
 
+/// The rebuild window covers a member late to a close only until it executes an output of the
+/// epoch it entered (#1806 review). From then on the activity window applies, measured from the
+/// member's own commits, so a member whose commits still trail by more than that window is demoted
+/// at a round inside the rebuild window. Nothing is executed here, so the executed epoch reads 0:
+/// epoch 1 stands for the entered epoch before the first execution, epoch 0 for it after.
+#[tokio::test]
+async fn test_behind_consensus_first_execution_hands_off_to_the_activity_window() {
+    let temp_dir = TempDir::new().unwrap();
+    let TestTypes { committee, handler, consensus_bus, .. } =
+        create_test_types(temp_dir.path()).await;
+    let gc_depth = committee.first_authority().consensus_config().parameters().gc_depth;
+    let activity_window = tn_types::gc_activity_window(gc_depth);
+    let entry_window = tn_types::dag_rebuild_window(gc_depth);
+    // the member's commits near the start of the dag it rebuilt
+    let committed = 5;
+    consensus_bus.committed_round_updates().send_replace(committed);
+    let round = committed + activity_window + 1;
+    assert!(round <= entry_window, "the round is inside the rebuild window");
+
+    assert!(!handler.behind_consensus(1, round, None).await, "kept before the first execution");
+    assert!(consensus_bus.is_active_cvv());
+    assert!(handler.behind_consensus(0, round, None).await, "demoted after it");
+    assert!(consensus_bus.is_cvv_inactive());
+}
+
 /// Serving a partial prefix over the sync protocol (`EpochPackPartial`, item 9)
 /// writes `Ack` then streams exactly the verifiable prefix bytes as `Data` frames:
 /// the bytes reassembled from the frames must equal the data file truncated at

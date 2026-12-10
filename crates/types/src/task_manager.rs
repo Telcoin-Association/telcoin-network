@@ -436,11 +436,12 @@ impl TaskManager {
     /// Give the tasks up to `grace` to exit on their own (after their shutdown was signalled), so
     /// each can run its graceful exit, and report whether all of them did. Unlike
     /// [`Self::wait_for_task_shutdown`], tasks still running when the grace lapses are not
-    /// reported as a failure: the caller is expected to abort them next. Tasks a [`TaskSpawner`]
-    /// queued are taken in first, so they get the grace too.
+    /// reported as a failure: the caller is expected to abort them next. The tasks a
+    /// [`TaskSpawner`] queued, before the wait or during it, are taken in and get the grace too: a
+    /// task that keeps running through the grace, such as an epoch's network loop, can keep
+    /// spawning, and a queue left unread overflows into tasks the abort cannot reach.
     pub async fn wait_for_exit(&mut self, grace: Duration) -> bool {
-        self.update_tasks();
-        self.join_tasks_within(grace).await.all_exited
+        self.join_tasks_within(grace, true).await.all_exited
     }
 
     /// Run `work` to its end while tracking the tasks this manager's [`TaskSpawner`]s spawn
@@ -509,7 +510,7 @@ impl TaskManager {
     /// that holds work (the engine's drain) finishes it, so its error is the stop's.
     pub async fn shutdown_tasks(&mut self, grace: Duration) -> TasksStopped {
         self.update_tasks();
-        let first = self.join_tasks_within(grace).await;
+        let first = self.join_tasks_within(grace, false).await;
         if first.all_exited {
             return first;
         }
@@ -535,20 +536,37 @@ impl TaskManager {
     }
 
     /// Abort every task, the queued ones included, and join them, as [`Self::abort_all_tasks`]
-    /// and then [`Self::wait_for_task_shutdown`] do, until no task is left queued.
+    /// and then [`Self::wait_for_task_shutdown`] do, until no task is left queued or `budget` is
+    /// spent. Returns whether every task ended with none left queued.
     ///
     /// An abort takes effect at a task's next yield, so a task being polled on another thread when
     /// it lands finishes that poll, and a task it spawns in it reaches the queue after the abort
     /// took the queue in. Once the join has seen the tasks that spawned end, another pass aborts
     /// what they left queued. A pass runs again only for tasks queued since the previous one, so a
-    /// task that outlives its abort (a blocking one) does not by itself repeat it; a caller that
-    /// must not wait on a task that keeps spawning bounds this with a timeout.
-    pub async fn abort_and_join_tasks(&mut self) {
+    /// task that outlives its abort (a blocking one) does not by itself repeat it.
+    ///
+    /// A spawner this manager does not run, such as a long-lived handle holding the manager's
+    /// [`TaskSpawner`], can refill the queue on every pass, so the passes stop at `budget`: each
+    /// join is cut to what is left of it, and once it is spent the tasks still queued are aborted
+    /// without a join. The tasks left running are logged and end at their next yield.
+    pub async fn abort_and_join_tasks(&mut self, budget: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + budget;
         loop {
             self.abort_all_tasks();
-            self.wait_for_task_shutdown().await;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let wait = Duration::from_millis(self.join_wait_millis).min(left);
+            let stopped = self.join_tasks_within(wait, false).await;
             if self.new_task_rx.is_empty() {
-                return;
+                if !stopped.all_exited {
+                    self.log_running_tasks();
+                }
+                return stopped.all_exited;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // the queue refilled once more and no time is left to join what it holds
+                self.abort_all_tasks();
+                self.log_running_tasks();
+                return false;
             }
         }
     }
@@ -637,23 +655,39 @@ impl TaskManager {
     /// Attempt to wait for all the tasks to complete or timeout waiting on them. When some did
     /// not, the ones still running are logged.
     async fn wait_for_task_shutdown_internal(&mut self) -> TasksStopped {
-        let task_name = self.name.clone();
         let join_wait = Duration::from_millis(self.join_wait_millis);
-        let stopped = self.join_tasks_within(join_wait).await;
+        let stopped = self.join_tasks_within(join_wait, false).await;
         if !stopped.all_exited {
-            let running: Vec<&str> =
-                self.tasks.iter().map(|task| task.info.name.as_str()).collect();
-            tracing::error!(target:"tn::tasks", ?running, "{}: All tasks NOT shutdown", task_name);
+            self.log_running_tasks();
         }
         stopped
     }
 
+    /// Log the tasks still in the set after a join ran out of time.
+    fn log_running_tasks(&self) {
+        let running: Vec<&str> = self.tasks.iter().map(|task| task.info.name.as_str()).collect();
+        tracing::error!(target:"tn::tasks", ?running, "{}: All tasks NOT shutdown", self.name);
+    }
+
     /// Join the tasks as they finish, logging each, for up to `wait`.
-    async fn join_tasks_within(&mut self, wait: Duration) -> TasksStopped {
+    ///
+    /// With `take_in_queued`, the tasks the spawners queue meanwhile are taken in and joined too,
+    /// and the join ends before `wait` only once no task is left running or queued.
+    async fn join_tasks_within(&mut self, wait: Duration, take_in_queued: bool) -> TasksStopped {
         let mut failed = None;
         let all_exited = tokio::time::timeout(wait, async {
             tracing::debug!(target: "tn::tasks", "awaiting shutdown for task manager\n{self:?}");
-            while let Some(res) = self.tasks.next().await {
+            loop {
+                // biased: the queue first, so an empty set ends the join only with nothing queued
+                let next = tokio::select! {
+                    biased;
+                    Some(task) = self.new_task_rx.recv(), if take_in_queued => {
+                        self.tasks.push(task);
+                        continue;
+                    }
+                    next = self.tasks.next() => next,
+                };
+                let Some(res) = next else { break };
                 match res {
                     Ok(info) => {
                         tracing::info!(
@@ -1448,6 +1482,8 @@ mod test {
         });
         manager.track_tasks_while(done_rx).await.expect("the producer finished");
         assert!(manager.tasks.len() < 1_000, "{} finished tasks kept", manager.tasks.len());
+        // the set stays small even if nothing is taken in, so check the queue was read
+        assert!(manager.new_task_rx.is_empty(), "every spawned task was taken in");
     }
 
     /// A critical task that ends while `track_tasks_while` runs does not cut the work short: a
@@ -1465,6 +1501,7 @@ mod test {
             })
             .await;
         assert_eq!(out, 7, "the work ran to its end");
+        assert!(manager.new_task_rx.is_empty(), "the task was taken in");
         assert!(manager.tasks.is_empty(), "the ended task left the set");
     }
 
@@ -1508,7 +1545,7 @@ mod test {
         assert_eq!(manager.tasks.len(), SPAWNED + 1, "every task is tracked, the failed one too");
         let ended = manager.until_task_ends(ShutdownNotifier::new()).await;
         assert!(ended.is_err(), "the join reports the failed critical task");
-        manager.abort_and_join_tasks().await;
+        assert!(manager.abort_and_join_tasks(Duration::from_secs(5)).await, "every task ended");
         assert_eq!(Arc::strong_count(&alive), 1, "every spawned task was aborted");
     }
 
@@ -1541,7 +1578,7 @@ mod test {
             std::thread::sleep(Duration::from_millis(50));
             resume_tx.send(()).expect("resume the poll");
         });
-        manager.abort_and_join_tasks().await;
+        assert!(manager.abort_and_join_tasks(Duration::from_secs(5)).await, "every task ended");
         resume.join().expect("the poll resumed");
         assert_eq!(Arc::strong_count(&alive), 1, "the task spawned during the abort was aborted");
     }
@@ -1561,5 +1598,89 @@ mod test {
         });
         assert!(manager.wait_for_exit(Duration::from_secs(5)).await, "the task exited in time");
         assert!(finished.load(Ordering::SeqCst), "the wait lasted until the queued task ended");
+    }
+
+    /// An epoch's network loops do not end at the epoch's shutdown, only at the abort, so they
+    /// keep spawning a task per message through the exit grace (#1806 review). `wait_for_exit`
+    /// reads the queue for the whole grace: past its 1,000 slots, a task spawned during the grace
+    /// went untracked and outlived the abort.
+    #[tokio::test]
+    async fn tasks_spawned_during_the_exit_grace_are_tracked_and_aborted() {
+        const SPAWNED: usize = 1_500;
+        let mut manager = TaskManager::new("closing");
+        let spawner = manager.get_spawner();
+        let alive = Arc::new(());
+        let loop_alive = alive.clone();
+        let inner = spawner.clone();
+        spawner.spawn_task("network events loop", async move {
+            for i in 0..SPAWNED {
+                spawn_holder(&inner, format!("message-{i}"), &loop_alive);
+                tokio::task::yield_now().await;
+            }
+            drop(loop_alive);
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        assert!(
+            !manager.wait_for_exit(Duration::from_millis(500)).await,
+            "the loop runs through the grace"
+        );
+        assert!(manager.abort_and_join_tasks(Duration::from_secs(5)).await, "every task ended");
+        assert_eq!(Arc::strong_count(&alive), 1, "every task spawned during the grace was aborted");
+    }
+
+    /// A pending task that, once dropped (an abort drops it), spawns its successor through
+    /// `spawner` while `respawn` is set, so the queue refills after every abort, as a spawner the
+    /// manager does not run can refill it.
+    struct Successor {
+        spawner: crate::TaskSpawner,
+        respawn: Arc<std::sync::atomic::AtomicBool>,
+        alive: Arc<()>,
+    }
+
+    impl Successor {
+        fn spawn(
+            spawner: &crate::TaskSpawner,
+            respawn: &Arc<std::sync::atomic::AtomicBool>,
+            alive: &Arc<()>,
+        ) {
+            let successor =
+                Self { spawner: spawner.clone(), respawn: respawn.clone(), alive: alive.clone() };
+            spawner.spawn_task("message", async move {
+                let _successor = successor;
+                std::future::pending::<()>().await;
+                Ok(())
+            });
+        }
+    }
+
+    impl Drop for Successor {
+        fn drop(&mut self) {
+            if self.respawn.load(std::sync::atomic::Ordering::SeqCst) {
+                Self::spawn(&self.spawner, &self.respawn, &self.alive);
+            }
+        }
+    }
+
+    /// A spawner the manager does not run, such as a long-lived network handle holding the
+    /// epoch's spawner, can refill the queue on every pass of `abort_and_join_tasks` (#1806
+    /// review). The passes ran until the caller's timeout ended the epoch with an error; they now
+    /// stop at the budget, and the tasks taken in are aborted.
+    #[tokio::test]
+    async fn abort_and_join_tasks_stops_at_its_budget() {
+        let mut manager = TaskManager::new("closing");
+        let respawn = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive = Arc::new(());
+        Successor::spawn(&manager.get_spawner(), &respawn, &alive);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.abort_and_join_tasks(Duration::from_millis(100)),
+        )
+        .await
+        .expect("the passes stopped at the budget");
+        assert!(!ended, "the queue refilled after every pass");
+        respawn.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(manager.abort_and_join_tasks(Duration::from_secs(5)).await, "no task is left");
+        assert_eq!(Arc::strong_count(&alive), 1, "every task was aborted");
     }
 }

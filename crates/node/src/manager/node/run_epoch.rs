@@ -54,6 +54,11 @@ const EPOCH_TASK_MANAGER: &str = "Epoch Task Manager";
 /// before the rest are aborted. Matches the epoch task manager's join wait: epoch handoff must not
 /// wait long.
 const EPOCH_TASK_EXIT_GRACE: Duration = Duration::from_millis(200);
+/// How long aborting and joining the epoch's tasks may take once the exit grace is over
+/// ([`TaskManager::abort_and_join_tasks`]). A task still running after it is logged and left to end
+/// at its next yield, so a task that outlives its abort, or a long-lived handle that keeps
+/// spawning through the epoch's spawner, cannot stop the node at an epoch change.
+const EPOCH_TASK_ABORT_BUDGET: Duration = Duration::from_millis(500);
 
 /// Why `run_epoch` is being entered, and on exit what kind of transition just happened.
 ///
@@ -621,11 +626,16 @@ where
         // certificate pack once they are gone). Then abort whatever is still running, including
         // tasks spawned during this wait.
         epoch_task_manager.wait_for_exit(EPOCH_TASK_EXIT_GRACE).await;
-        // Expect complaints from join so swallow those errors...
-        // If we timeout here something is not playing nice and shutting down so return the
-        // timeout. A task spawned while the abort lands is aborted in a further pass.
-        tokio::time::timeout(Duration::from_millis(500), epoch_task_manager.abort_and_join_tasks())
-            .await?;
+        // Abort the rest, and in a further pass what a task spawns while the abort lands. The
+        // manager logs a task still running when the budget is spent, and the epoch goes on to
+        // finish: stopping the node for it would turn one slow task into a validator restart.
+        if !epoch_task_manager.abort_and_join_tasks(EPOCH_TASK_ABORT_BUDGET).await {
+            warn!(
+                target: "epoch-manager",
+                epoch = current_epoch,
+                "the epoch's tasks did not all end within the abort budget; finishing the epoch",
+            );
+        }
         let certificate_pack = self.certificate_pack.take();
         self.finish_epoch(
             engine,
