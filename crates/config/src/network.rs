@@ -905,7 +905,8 @@ pub struct PeerConfig {
     /// already has 55 peers, this value provisions a few more slots for dialing priority peers
     /// for validator responsibilities.
     pub priority_peer_excess: f32,
-    /// A fraction of `Self::target_num_peers` that are outbound-only connections.
+    /// A fraction of `Self::target_num_peers`: the number of peers this node dialed that the
+    /// heartbeat's prune keeps.
     pub target_outbound_only_factor: f32,
     /// A fraction of `Self::target_num_peers` that sets a threshold before the node tries to
     /// discovery peers.
@@ -976,7 +977,7 @@ impl PeerConfig {
         (self.target_num_peers as f32 * self.min_outbound_only_factor).ceil() as usize
     }
 
-    /// The minimum number of outbound peers that we reach before we start another discovery query.
+    /// The number of peers this node dialed that the heartbeat's prune keeps (issue #1939).
     pub fn target_outbound_peers(&self) -> usize {
         (self.target_num_peers as f32 * self.target_outbound_only_factor).ceil() as usize
     }

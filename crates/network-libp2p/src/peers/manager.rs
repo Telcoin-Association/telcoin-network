@@ -1503,6 +1503,10 @@ impl PeerManager {
     /// removed until excess peer count reaches target. Among peers with the same score and
     /// routability the youngest connection is pruned first, so a stable long-lived public peer
     /// outlives churn from fresh connections (issue #1893).
+    ///
+    /// Peers this node dialed are not pruned while there are `target_outbound_peers` or fewer of
+    /// them, so peers that dial in cannot push out the peers this node chose (issue #1939). The
+    /// node stays above its target if only those peers are left to prune.
     fn prune_connected_peers(&mut self) {
         // connected peers sorted from lowest to highest aggregate score
         // peers that do not participate in the kad routing table are prioritized for disconnect
@@ -1514,25 +1518,32 @@ impl PeerManager {
             return;
         }
 
+        // every outbound peer counts toward the floor, including exempt ones, which always stay
+        let outbound_floor = self.config.target_outbound_peers();
+        let mut outbound_count =
+            connected_peers.iter().filter(|(_, peer)| peer.is_outbound()).count();
+
         // Retention protection does not exempt any peer from protocol bans or resource budgets.
         let ready_to_prune = connected_peers
             .iter()
             .filter(|(peer_id, _)| !self.admission_is_privileged(peer_id))
-            .filter_map(|(peer_id, _)| {
-                (!self.peer_policy(peer_id).protects_retention()).then_some(*peer_id)
-            })
+            .filter(|(peer_id, _)| !self.peer_policy(peer_id).protects_retention())
+            .map(|(peer_id, peer)| (*peer_id, peer.is_outbound()))
             .collect::<Vec<_>>();
 
         // disconnect peers until excess_peer_count is 0 or no more peers
-        for peer_id in ready_to_prune {
-            if excess_peer_count > 0 {
-                self.disconnect_peer(peer_id, true);
-                excess_peer_count = excess_peer_count.saturating_sub(1);
-                continue;
+        for (peer_id, outbound) in ready_to_prune {
+            if excess_peer_count == 0 {
+                break;
             }
-
-            // excess peers 0 - finish pruning
-            break;
+            if outbound {
+                if outbound_count <= outbound_floor {
+                    continue;
+                }
+                outbound_count = outbound_count.saturating_sub(1);
+            }
+            self.disconnect_peer(peer_id, true);
+            excess_peer_count = excess_peer_count.saturating_sub(1);
         }
     }
 
