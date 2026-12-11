@@ -50,7 +50,7 @@ use tn_types::{
     BlsPublicKey, BootstrapServer, Committee, ConsensusHeader, ConsensusHeaderDigest,
     ConsensusNumHash, ConsensusOutput, Database as TNDatabase, EngineUpdate, Epoch, EpochRecord,
     Multiaddr, NetworkPublicKey, P2pNode, Protocol, SealedHeader, ShutdownNotifier, TaskError,
-    TaskManager, TaskSpawner, TimestampSec, WorkerId, DEFAULT_WORKER_ID,
+    TaskManager, TaskSpawner, TimestampMs, TimestampSec, WorkerId, DEFAULT_WORKER_ID,
 };
 // The canonical worker-attribution helper lives in `tn-types` (one implementation, no drift);
 // re-export so the crate-internal call sites and tests keep referring to it by bare name.
@@ -345,6 +345,10 @@ pub(crate) struct EpochManager<P, DB> {
     /// to the DB). Carried across epochs to avoid waiting on consensus that was stored but never
     /// sent to the engine.
     last_forwarded_consensus_number: u64,
+
+    /// Commit timestamp of the closing output of the epoch whose close this node detected live,
+    /// taken when the next `run_epoch` starts to set `tn_epoch_entry_lag_seconds`.
+    closing_committed_at: Option<TimestampMs>,
 
     /// Handle to the epoch pack files that durably store consensus data. Persisted on startup and
     /// at shutdown; read by the fetch tasks that backfill missing epochs.
@@ -911,6 +915,7 @@ where
             worker_event_streams,
             last_consensus_header: None,
             last_forwarded_consensus_number: 0,
+            closing_committed_at: None,
             consensus_chain,
             genesis_committee,
             certificate_pack: None,

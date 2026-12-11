@@ -277,12 +277,12 @@ async fn test_rpc_simulation_fill_preserves_explicit_cap() -> eyre::Result<()> {
     assert_filled_transfer(filled, cap, 0)
 }
 
-/// Enable eth and debug on a single transport, with explicit pending-block behavior.
+/// Enable eth, debug and trace on a single transport, with explicit pending-block behavior.
 fn remaining_rpc_args(
     http: bool,
     pending: PendingBlockKind,
 ) -> reth_node_core::args::RpcServerArgs {
-    let modules = vec![RethRpcModule::Eth, RethRpcModule::Debug];
+    let modules = vec![RethRpcModule::Eth, RethRpcModule::Debug, RethRpcModule::Trace];
     reth_node_core::args::RpcServerArgs {
         http,
         ws: !http,
@@ -300,7 +300,7 @@ fn remaining_requests(
     block: Option<BlockId>,
     block_override: &Option<BlockOverrides>,
     state_override: &Option<StateOverride>,
-) -> [(&'static str, Vec<Value>, &'static str); 4] {
+) -> [(&'static str, Vec<Value>, &'static str); 5] {
     let bundle = json!({"transactions": [request], "blockOverride": block_override});
     let context = json!({"blockNumber": block});
     let opts = json!({
@@ -328,6 +328,17 @@ fn remaining_requests(
         ),
         ("debug_traceCall", vec![json!(request), json!(block), opts.clone()], "/output"),
         ("debug_traceCallMany", vec![json!([bundle]), context, opts], "/0/0/output"),
+        (
+            "trace_call",
+            vec![
+                json!(request),
+                json!(["trace"]),
+                json!(block),
+                json!(state_override),
+                json!(block_override),
+            ],
+            "/output",
+        ),
     ]
 }
 
@@ -533,6 +544,52 @@ async fn test_rpc_simulation_named_debug_trace_call() -> eyre::Result<()> {
     Ok(())
 }
 
+/// `trace_call` takes reth's parameter names, in snake case and camel case, and keeps the
+/// selected block's fee environment.
+#[tokio::test]
+async fn test_rpc_simulation_named_trace_call() -> eyre::Result<()> {
+    init_reth_defaults();
+    let tmp_dir = TempDir::new()?;
+    let task_manager = TaskManager::default();
+    let (methods, _) = epoch_fee_methods(
+        LOW_FEE,
+        HIGH_FEE,
+        remaining_rpc_args(true, PendingBlockKind::Full),
+        &task_manager,
+        &tmp_dir,
+    )?;
+    let (request, state) = fee_probe()?;
+    let methods = &methods;
+    let request = &request;
+    let state = &state;
+    let names = [
+        ("trace_types", "block_id", "state_overrides"),
+        ("traceTypes", "blockId", "stateOverrides"),
+    ];
+    try_join_all(names.map(|(types, block_name, state_name)| async move {
+        try_join_all([("latest", LOW_FEE), ("pending", LOW_FEE), ("0x0", HIGH_FEE)].map(
+            |(block, fee)| async move {
+                let mut params = ObjectParams::new();
+                params.insert("call", request)?;
+                params.insert(types, ["trace"])?;
+                params.insert(block_name, block)?;
+                params.insert(state_name, state)?;
+                let response: Value = methods.call("trace_call", params).await?;
+                assert_eq!(
+                    response.pointer("/output"),
+                    Some(&json!(fee_probe_output(fee, fee + 5))),
+                    "{block_name}={block}: {response}"
+                );
+                Ok::<(), eyre::Report>(())
+            },
+        ))
+        .await?;
+        Ok::<(), eyre::Report>(())
+    }))
+    .await?;
+    Ok(())
+}
+
 /// Historical selections and explicit overrides, including zero, retain their execution fees.
 #[tokio::test]
 async fn test_rpc_simulation_remaining_fee_environments() -> eyre::Result<()> {
@@ -633,7 +690,7 @@ async fn test_rpc_simulation_remaining_legacy_prices() -> eyre::Result<()> {
         &task_manager,
         &tmp_dir,
     )?;
-    // Reth disables execution-time fee checks for callMany and debug calls. Preserve
+    // Reth disables execution-time fee checks for callMany, debug and trace calls. Preserve
     // their legacy-price behavior, while simulateV1 with validation keeps its check.
     let methods = &methods;
     try_join_all(remaining_requests(&request, Some(BlockId::latest()), &None, &Some(state)).map(
@@ -1022,6 +1079,174 @@ async fn test_rpc_simulation_signed_bundle_overrides_and_history() -> eyre::Resu
     assert_eq!(
         response.pointer("/results/0/value"),
         Some(&json!(fee_probe_output(LOW_FEE, LOW_FEE + 5)))
+    );
+    Ok(())
+}
+
+/// The fee probe call at [`bundle_probe_genesis`]'s probe address, capped at [`MID_FEE`] with a
+/// five-wei priority fee, for methods that take no state override.
+fn mid_capped_probe() -> TransactionRequest {
+    TransactionRequest { max_priority_fee_per_gas: Some(5), ..priced_transfer(MID_FEE.into()) }
+}
+
+/// One request of [`test_rpc_simulation_trace_methods_follow_eth_call`].
+struct ProbeRequest {
+    /// The method called.
+    method: &'static str,
+    /// Its positional parameters.
+    params: Vec<Value>,
+    /// Where each probe result sits in the response.
+    outputs: Vec<&'static str>,
+    /// The GASPRICE the probe reports when the cap covers the base fee.
+    price: u64,
+}
+
+/// The requests that must agree with `eth_call`, each running the probe with a [`MID_FEE`] cap at
+/// `block`, whose base fee is `fee`.
+fn trace_requests(block: &Value, fee: u64) -> eyre::Result<Vec<ProbeRequest>> {
+    let call = mid_capped_probe();
+    let traced = json!([call.clone(), ["trace"]]);
+    let legacy = signed_bundle_probe(BundleFeeStyle::Legacy, MID_FEE.into())?;
+    let dynamic = signed_bundle_probe(BundleFeeStyle::Dynamic, MID_FEE.into())?;
+    let request = |method, params, outputs, price| ProbeRequest { method, params, outputs, price };
+    Ok(vec![
+        request("eth_call", vec![json!(call), block.clone()], vec![""], fee + 5),
+        request(
+            "trace_call",
+            vec![json!(call), json!(["trace"]), block.clone()],
+            vec!["/output"],
+            fee + 5,
+        ),
+        request(
+            "trace_callMany",
+            vec![json!([traced.clone(), traced]), block.clone()],
+            vec!["/0/output", "/1/output"],
+            fee + 5,
+        ),
+        request(
+            "trace_rawTransaction",
+            vec![json!(dynamic), json!(["trace"]), block.clone()],
+            vec!["/output"],
+            fee + 5,
+        ),
+        // a legacy transaction pays its gas price whatever the base fee
+        request(
+            "trace_rawTransaction",
+            vec![json!(legacy), json!(["trace"]), block.clone()],
+            vec!["/output"],
+            MID_FEE,
+        ),
+    ])
+}
+
+/// The trace simulations accept and refuse an explicit fee cap exactly where `eth_call` does
+/// (#1587): at `latest`, `pending` or an omitted block they run at the worker's epoch fee, and at
+/// a numbered, hashed, safe or finalized block at that header's fee, whether the epoch fee is
+/// below the recorded header fee or above it. `pending` is also checked under the default
+/// `--rpc.pending-block none`.
+#[tokio::test]
+async fn test_rpc_simulation_trace_methods_follow_eth_call() -> eyre::Result<()> {
+    init_reth_defaults();
+    let cases = [
+        (LOW_FEE, HIGH_FEE, PendingBlockKind::Full),
+        (HIGH_FEE, LOW_FEE, PendingBlockKind::Full),
+        (LOW_FEE, HIGH_FEE, PendingBlockKind::None),
+    ];
+    try_join_all(cases.map(|(epoch_fee, header_fee, pending)| async move {
+        let tmp_dir = TempDir::new()?;
+        let task_manager = TaskManager::default();
+        let (methods, chain) = epoch_fee_methods_from_genesis(
+            epoch_fee,
+            bundle_probe_genesis(header_fee)?,
+            remaining_rpc_args(true, pending),
+            &task_manager,
+            &tmp_dir,
+        )?;
+        let blocks = [
+            (Value::Null, epoch_fee),
+            (json!("latest"), epoch_fee),
+            (json!("pending"), epoch_fee),
+            (json!("0x0"), header_fee),
+            (json!(chain.genesis_hash()), header_fee),
+            (json!("safe"), header_fee),
+            (json!("finalized"), header_fee),
+        ];
+        let methods = &methods;
+        try_join_all(blocks.map(|(block, fee)| async move {
+            for ProbeRequest { method, params, outputs, price } in trace_requests(&block, fee)? {
+                let mut call = ArrayParams::new();
+                for param in params {
+                    call.insert(param)?;
+                }
+                let result = methods.call::<_, Value>(method, call).await;
+                let context =
+                    format!("{method} at {block} (epoch {epoch_fee}, header {header_fee})");
+                if fee > MID_FEE {
+                    assert!(
+                        result.as_ref().err().is_some_and(|err| {
+                            err.to_string().contains("max fee per gas less than block base fee")
+                        }),
+                        "{context}: {result:?}"
+                    );
+                } else {
+                    let response = result.map_err(|err| eyre::eyre!("{context}: {err}"))?;
+                    for path in outputs {
+                        assert_eq!(
+                            response.pointer(path),
+                            Some(&json!(fee_probe_output(fee, price))),
+                            "{context}, {path}: {response}"
+                        );
+                    }
+                }
+            }
+            Ok::<(), eyre::Report>(())
+        }))
+        .await?;
+        Ok::<(), eyre::Report>(())
+    }))
+    .await?;
+    Ok(())
+}
+
+/// TN's `trace_rawTransaction` decodes the transaction before it resolves the block, as reth's
+/// handler does: malformed bytes at a block this node does not have get the decode error, and
+/// a well-formed transaction there gets the missing block.
+#[tokio::test]
+async fn test_rpc_simulation_trace_raw_transaction_decodes_first() -> eyre::Result<()> {
+    init_reth_defaults();
+    let tmp_dir = TempDir::new()?;
+    let task_manager = TaskManager::default();
+    let (methods, _) = epoch_fee_methods_from_genesis(
+        LOW_FEE,
+        bundle_probe_genesis(HIGH_FEE)?,
+        remaining_rpc_args(true, PendingBlockKind::None),
+        &task_manager,
+        &tmp_dir,
+    )?;
+    let trace_at_unknown_block = |data: Value| {
+        let mut params = ArrayParams::new();
+        [data, json!(["trace"]), json!("0x99")]
+            .into_iter()
+            .try_for_each(|param| params.insert(param))
+            .map(|()| params)
+    };
+    let malformed = methods
+        .call::<_, Value>("trace_rawTransaction", trace_at_unknown_block(json!("0x02ff"))?)
+        .await;
+    assert!(
+        malformed
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.to_string().contains("failed to decode signed transaction")),
+        "{malformed:?}"
+    );
+    let probe = signed_bundle_probe(BundleFeeStyle::Dynamic, MID_FEE.into())?;
+    let well_formed = methods
+        .call::<_, Value>("trace_rawTransaction", trace_at_unknown_block(json!(probe))?)
+        .await;
+    assert!(
+        well_formed.as_ref().err().is_some_and(|err| err.to_string().contains("block not found")),
+        "{well_formed:?}"
     );
     Ok(())
 }

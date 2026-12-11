@@ -13,10 +13,9 @@ use super::{
     PeerExchangeMap, Penalty,
 };
 use crate::{
-    diagnostics::{bounded_error, bounded_reply_error as error, bounded_warn},
+    diagnostics::{bounded_error, bounded_warn},
     error::NetworkError,
     peers::{score::Reputation, status::NewConnectionStatus, types::PeerAction},
-    send_or_log_error,
     types::NetworkResult,
 };
 use libp2p::{Multiaddr, PeerId};
@@ -299,10 +298,25 @@ impl AllPeers {
         // the confirmed identity, not to the transport key, so carry the worse of the two
         // reputations onto the promoted record before releasing the displaced record's counter
         // bookkeeping. Otherwise a banned peer could shed its ban by reconnecting anonymously under
-        // a fresh network key before its kad record arrives (issue #998).
+        // a fresh network key before its kad record arrives (issue #998). the displaced record's
+        // observed IPs move with its reputation, so the ban the promoted record completes on close
+        // counts them again after the release below. the caller starts that ban with
+        // [`Self::ban_live_connection`] (issue #1925).
         let mut migrated = self.peers.remove(&current);
         if let (Some(promoted), Some(displaced)) = (migrated.as_mut(), rotated.as_ref()) {
-            promoted.retain_worse_reputation(displaced);
+            // a promoted record that is already `Banned` is counted in `banned_peers` with its own
+            // IPs only. release that count before the carry and add it back after, so the counted
+            // set always equals the record's set: `remove_banned_peer` decrements every IP of the
+            // set when the record is unbanned, pruned or displaced, and an IP carried in
+            // uncounted would lift an IP ban other banned peers still hold.
+            let counted = promoted.connection_status().is_banned();
+            if counted {
+                let _ = self.banned_peers.remove_banned_peer(promoted.known_ip_addresses());
+            }
+            promoted.retain_protocol_reputation(displaced);
+            if counted {
+                self.banned_peers.add_banned_peer(promoted);
+            }
             self.release_displaced_record(displaced);
         }
         // otherwise the rotated record carries forward (same domain peer, new transport key),
@@ -334,6 +348,30 @@ impl AllPeers {
             self.peers.insert(PeerIdentity::Unidentified(old_id), stub);
             needs_disconnect.then_some(old_id)
         })
+    }
+
+    /// Start the ban of a live connection whose record holds a banned reputation.
+    ///
+    /// A record promoted over a banned one by [`Self::upsert_peer`] inherits its score but keeps
+    /// the status of its connection. A banned reputation never reaches the `Banned` transition
+    /// again, since later penalties see no change, so nothing else would close it or complete its
+    /// ban (issue #1925). A record already closing without a ban (`Disconnecting { banned:
+    /// false }`) is switched to banning on close. Any other record is left as is.
+    pub(super) fn ban_live_connection(&mut self, peer_id: &PeerId) -> PeerAction {
+        let banned_live = self.get_peer(peer_id).is_some_and(|peer| {
+            peer.reputation().banned()
+                && matches!(
+                    peer.connection_status(),
+                    ConnectionStatus::Connected { .. }
+                        | ConnectionStatus::Dialing { .. }
+                        | ConnectionStatus::Disconnecting { banned: false }
+                )
+        });
+        if banned_live {
+            self.update_connection_status(peer_id, NewConnectionStatus::Banned)
+        } else {
+            PeerAction::NoAction
+        }
     }
 
     /// Handle reported action.
@@ -593,10 +631,16 @@ impl AllPeers {
     }
 
     /// Notify the caller about the result of a dial attempt.
+    ///
+    /// A caller that stopped waiting is expected, not an error: the node's dialers wait a second
+    /// for the outcome while a handshake can take ten, so an unanswered dial's result usually
+    /// finds no reader.
     pub(super) fn notify_dial_result(&mut self, peer_id: &PeerId, result: NetworkResult<()>) {
         // return result to caller
         if let Some(reply) = self.reply_for_dial_attempt(peer_id) {
-            send_or_log_error!(reply, result, "DialResult", peer = peer_id);
+            if let Err(result) = reply.send(result) {
+                debug!(target: "network", ?peer_id, ?result, "dial result arrived after its caller stopped waiting");
+            }
         }
     }
 

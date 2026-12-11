@@ -1277,6 +1277,105 @@ async fn test_request_vote_already_voted() {
     assert!(response.is_err());
 }
 
+/// A new vote lands in the bus's signing record, which `tn_signingStatus` reads, under the
+/// header's epoch and round. Returning the stored vote again for the same header, or refusing a
+/// conflicting header, signs nothing new and leaves the record as it was.
+#[tokio::test]
+async fn test_created_vote_records_signing_activity() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default)
+        .randomize_ports(true)
+        .committee_size(NonZeroUsize::new(4).unwrap())
+        .build();
+    let primary = fixture.authorities().next().unwrap();
+    let id = primary.id();
+    let author = fixture.authorities().nth(2).unwrap();
+    let author_peer = *author.authority().protocol_key();
+    let client =
+        primary.consensus_config().local_network(0).expect("worker 0 local network").clone();
+    let certificate_store = primary.consensus_config().node_storage().clone();
+    let payload_store = primary.consensus_config().node_storage().clone();
+
+    let cb = ConsensusBus::new();
+    let temp_dir = TempDir::new().unwrap();
+    let consensus_chain =
+        ConsensusChain::new_for_test(temp_dir.path().to_owned(), fixture.committee())
+            .await
+            .unwrap();
+    let dummy_parent = SealedHeader::seal_slow(ExecHeader::default());
+    let dummy_hash = dummy_parent.hash();
+    cb.app().recent_blocks().send_modify(|blocks| {
+        blocks.push_latest(
+            0,
+            ConsensusNumHash::new(0, ConsensusHeaderDigest::default()),
+            Some(dummy_parent),
+        )
+    });
+    let task_manager = TaskManager::default();
+    let synchronizer =
+        StateSynchronizer::new(primary.consensus_config(), cb.clone(), task_manager.get_spawner());
+    synchronizer.spawn(&task_manager);
+    let handler = RequestHandler::new(
+        primary.consensus_config(),
+        cb.app().clone(),
+        synchronizer.clone(),
+        consensus_chain,
+    );
+
+    // round-1 certificates from the other authorities, the parents of the header to vote on
+    let mut parents = BTreeSet::new();
+    for primary in fixture.authorities().filter(|a| a.id() != id) {
+        let header = primary
+            .header_builder_at_round(&fixture.committee(), 1)
+            .with_payload_batch(&fixture_batch_with_transactions(10), 0)
+            .build();
+        let certificate = fixture.certificate(&header);
+        parents.insert(certificate.digest());
+        certificate_store.write(certificate.clone()).unwrap();
+        for (digest, worker_id) in certificate.header().payload() {
+            payload_store.write_payload(digest, worker_id).unwrap();
+        }
+    }
+    client
+        .set_primary_to_worker_local_handler(Arc::new(MockPrimaryToWorkerClient::default()))
+        .expect("register mock worker client");
+    let header_at_round_2 = || {
+        author
+            .header_builder_at_round(&fixture.committee(), 2)
+            .parents(parents.clone())
+            .latest_execution_block(BlockNumHash::new(0, dummy_hash))
+            .with_payload_batch(&fixture_batch_with_transactions(10), 0)
+            .build()
+    };
+    let test_header = header_at_round_2();
+    cb.app().committed_round_updates().send_replace(1);
+    let nothing_signed = *cb.app().signing_activity().borrow();
+    assert_eq!((nothing_signed.vote_round(), nothing_signed.signed_at()), (None, None));
+
+    let response = timeout(
+        Duration::from_secs(10),
+        handler.vote(author_peer, test_header.clone(), Vec::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(response, PrimaryResponse::Vote(_)), "{response:?}");
+    let created = *cb.app().signing_activity().borrow();
+    assert_eq!(
+        (created.epoch(), created.vote_round(), created.header_round()),
+        (test_header.epoch(), Some(2), None)
+    );
+    assert!(created.signed_at().is_some());
+
+    // the same request gets its stored vote back: a recast, not a new signature
+    let response = handler.vote(author_peer, test_header, Vec::new()).await.unwrap();
+    assert!(matches!(response, PrimaryResponse::Vote(_)), "{response:?}");
+    assert_eq!(*cb.app().signing_activity().borrow(), created, "a recast records nothing");
+
+    // a different header from the same author and round is refused
+    assert!(handler.vote(author_peer, header_at_round_2(), Vec::new()).await.is_err());
+    assert_eq!(*cb.app().signing_activity().borrow(), created, "a refusal records nothing");
+}
+
 #[tokio::test]
 async fn test_request_vote_created_at_in_future() {
     let fixture = CommitteeFixture::builder(MemDatabase::default)

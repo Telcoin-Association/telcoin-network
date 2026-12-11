@@ -407,7 +407,8 @@ impl Peer {
         }
     }
 
-    /// Preserve protocol reputation and bounded observed-IP evidence across a trust reload.
+    /// Preserve protocol reputation and bounded observed-IP evidence across a trust reload or the
+    /// promotion of an anonymous inbound record over the record of its confirmed identity.
     pub(super) fn retain_protocol_reputation(&mut self, other: &Peer) {
         self.retain_worse_reputation(other);
         let capacity = MAX_OBSERVED_IPS_PER_PEER.saturating_sub(self.observed_ip_addresses.len());

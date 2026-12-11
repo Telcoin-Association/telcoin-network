@@ -989,6 +989,94 @@ impl RejoinState {
     }
 }
 
+/// This node's own signatures in one epoch: the highest round of a header it proposed and of a
+/// vote it created, and when it last made either.
+///
+/// Held in a node-lifetime watch ([`ConsensusBusApp::signing_activity`]) that the
+/// `tn_signingStatus` RPC reads. The proposer records each new header once it is stored and sent to
+/// the certifier, which signs it; the vote handler records each new vote it signs and returns. A
+/// header sent again (a restart or max-delay re-send) and a vote returned again carry no new
+/// signature and record nothing, so a node cut off from its peers, which keeps re-sending its last
+/// header, stops looking active.
+///
+/// Keyed by epoch instead of being cleared by [`ConsensusBusApp::reset_for_epoch`], which also
+/// runs when a mode change restarts the epoch's tasks. The node's epoch entry starts a new record
+/// with [`Self::enter_epoch`]. A record for an older epoch, from a task of that epoch still winding
+/// down, is ignored, and one for a newer epoch starts that epoch's record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SigningActivity {
+    /// The epoch the rounds belong to.
+    epoch: Epoch,
+    /// The highest round of a header this node proposed in `epoch`.
+    header_round: Option<Round>,
+    /// The highest round of a vote this node created in `epoch`.
+    vote_round: Option<Round>,
+    /// When this node last proposed a header or created a vote in `epoch`, on the tokio clock so
+    /// a test can pause it.
+    signed_at: Option<Instant>,
+}
+
+impl SigningActivity {
+    /// Start a new record for `epoch` unless it is the epoch held. Returns true when the state
+    /// changed.
+    pub fn enter_epoch(&mut self, epoch: Epoch) -> bool {
+        if self.epoch == epoch {
+            return false;
+        }
+        *self = Self { epoch, ..Self::default() };
+        true
+    }
+
+    /// Record a header this node proposed for `round` of `epoch` at `now`. Returns true when the
+    /// state changed; a record for an epoch older than the one held changes nothing.
+    pub fn record_header(&mut self, epoch: Epoch, round: Round, now: Instant) -> bool {
+        self.record(epoch, now).is_some_and(|state| {
+            state.header_round = state.header_round.max(Some(round));
+            true
+        })
+    }
+
+    /// Record a vote this node created for a header of `round` in `epoch` at `now`. Returns true
+    /// when the state changed; a record for an epoch older than the one held changes nothing.
+    pub fn record_vote(&mut self, epoch: Epoch, round: Round, now: Instant) -> bool {
+        self.record(epoch, now).is_some_and(|state| {
+            state.vote_round = state.vote_round.max(Some(round));
+            true
+        })
+    }
+
+    /// The epoch the record belongs to.
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// The highest round of a header this node proposed in [`Self::epoch`], if any.
+    pub fn header_round(&self) -> Option<Round> {
+        self.header_round
+    }
+
+    /// The highest round of a vote this node created in [`Self::epoch`], if any.
+    pub fn vote_round(&self) -> Option<Round> {
+        self.vote_round
+    }
+
+    /// When this node last proposed a header or created a vote in [`Self::epoch`], if ever.
+    pub fn signed_at(&self) -> Option<Instant> {
+        self.signed_at
+    }
+
+    /// Stamp a signature in `epoch` at `now` and return the record to update, or `None` when
+    /// `epoch` is older than the one held.
+    fn record(&mut self, epoch: Epoch, now: Instant) -> Option<&mut Self> {
+        if epoch < self.epoch {
+            return None;
+        }
+        self.enter_epoch(epoch);
+        self.signed_at = Some(now);
+        Some(self)
+    }
+}
+
 /// The thread-safe inner type that holds all the channels for inner-consensus
 /// communication between different tasks.
 /// This contains things that exist for the app lifetime.
@@ -1051,6 +1139,10 @@ pub struct ConsensusBusAppInner {
     ///
     /// Not reset between epochs: the state is keyed by epoch.
     tx_rejoin_state: watch::Sender<RejoinState>,
+    /// This node's own signatures in the current epoch (see [`SigningActivity`]).
+    ///
+    /// Not reset between epochs: the state is keyed by epoch.
+    tx_signing_activity: watch::Sender<SigningActivity>,
 
     /// Produce new epoch certs as they are recieved.
     new_epoch_votes: QueChannel<EpochVote>,
@@ -1242,6 +1334,7 @@ impl ConsensusBusApp {
         let (tx_recent_blocks, _) = watch::channel(RecentBlocks::new(recent_blocks as usize));
         let (tx_sync_status, _) = watch::channel(NodeMode::default());
         let (tx_rejoin_state, _) = watch::channel(RejoinState::default());
+        let (tx_signing_activity, _) = watch::channel(SigningActivity::default());
 
         let sync_output = QueChannel::with_capacity(SYNC_OUTPUT_CHANNEL_CAPACITY);
         let consensus_output = QueChannel::with_capacity(CONSENSUS_OUTPUT_CHANNEL_CAPACITY);
@@ -1271,6 +1364,7 @@ impl ConsensusBusApp {
                 exex_consensus_output,
                 tx_sync_status,
                 tx_rejoin_state,
+                tx_signing_activity,
                 new_epoch_votes: QueChannel::new(),
                 tx_epoch_record,
                 tx_certified_record_epoch,
@@ -1533,6 +1627,31 @@ impl ConsensusBusApp {
     /// (see [`RejoinState::record_demotion`]).
     pub fn rejoin_state(&self) -> &watch::Sender<RejoinState> {
         &self.inner.tx_rejoin_state
+    }
+
+    /// This node's own signatures in the current epoch, which the `tn_signingStatus` RPC reads.
+    ///
+    /// The node's epoch entry starts each epoch's record ([`SigningActivity::enter_epoch`]); the
+    /// proposer and the vote handler fill it through [`Self::record_header_signed`] and
+    /// [`Self::record_vote_signed`].
+    pub fn signing_activity(&self) -> &watch::Sender<SigningActivity> {
+        &self.inner.tx_signing_activity
+    }
+
+    /// Record that this node proposed a new header for `round` of `epoch`.
+    pub fn record_header_signed(&self, epoch: Epoch, round: Round) {
+        let now = Instant::now();
+        self.inner
+            .tx_signing_activity
+            .send_if_modified(|activity| activity.record_header(epoch, round, now));
+    }
+
+    /// Record that this node created a new vote for a header of `round` in `epoch`.
+    pub fn record_vote_signed(&self, epoch: Epoch, round: Round) {
+        let now = Instant::now();
+        self.inner
+            .tx_signing_activity
+            .send_if_modified(|activity| activity.record_vote(epoch, round, now));
     }
 
     /// Return the channel for primary network events.
@@ -3139,6 +3258,58 @@ mod tests {
         });
         bus.reset_for_epoch();
         assert_eq!(bus.rejoin_state().borrow().attempts(4), 1, "reset_for_epoch keeps it");
+    }
+
+    /// The signing record keeps the highest header and vote rounds of one epoch: entering another
+    /// epoch, or a signature in a newer one, starts a new record, a signature from an older epoch
+    /// changes nothing, and neither re-entering the same epoch nor `reset_for_epoch` clears it.
+    #[test]
+    fn signing_activity_is_keyed_by_epoch() {
+        use super::SigningActivity;
+
+        let start = tokio::time::Instant::now();
+        let later = start + Duration::from_secs(1);
+        let mut state = SigningActivity::default();
+        assert_eq!(
+            (state.header_round(), state.vote_round(), state.signed_at()),
+            (None, None, None)
+        );
+
+        assert!(state.record_header(4, 7, start));
+        assert!(state.record_vote(4, 9, later));
+        assert!(state.record_header(4, 5, later), "a lower round still stamps the time");
+        assert_eq!(
+            (state.epoch(), state.header_round(), state.vote_round(), state.signed_at()),
+            (4, Some(7), Some(9), Some(later)),
+            "each round keeps its highest value"
+        );
+
+        assert!(!state.record_vote(3, 50, later), "an older epoch changes nothing");
+        assert!(!state.enter_epoch(4), "re-entering the epoch keeps its record");
+        assert_eq!((state.header_round(), state.vote_round()), (Some(7), Some(9)));
+
+        assert!(state.record_vote(5, 2, start), "a newer epoch starts its own record");
+        assert_eq!(
+            (state.epoch(), state.header_round(), state.vote_round(), state.signed_at()),
+            (5, None, Some(2), Some(start))
+        );
+        assert!(state.enter_epoch(6));
+        assert_eq!(state, SigningActivity { epoch: 6, ..Default::default() });
+
+        let bus = ConsensusBusApp::new();
+        bus.signing_activity().send_modify(|state| {
+            state.enter_epoch(4);
+        });
+        bus.record_header_signed(4, 3);
+        bus.record_vote_signed(4, 2);
+        bus.reset_for_epoch();
+        let state = *bus.signing_activity().borrow();
+        assert_eq!(
+            (state.epoch(), state.header_round(), state.vote_round()),
+            (4, Some(3), Some(2)),
+            "reset_for_epoch keeps it"
+        );
+        assert!(state.signed_at().is_some());
     }
 
     /// Only a promotion that a demotion follows inside the rejoin grace counts: one that holds

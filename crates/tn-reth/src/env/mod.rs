@@ -366,11 +366,13 @@ impl RethEnv {
                     targets,
                     sanitize,
                     node_config.rpc.rpc_max_request_size_bytes(),
-                )?;
+                )?
+                .with_mirror(config.mirror);
                 info!(
                     target: "tn::rpc",
                     targets = targets.as_slice().len(),
                     sanitize = config.sanitize,
+                    mirror = config.mirror,
                     "forwarding raw transaction submissions"
                 );
                 Ok(Arc::new(forwarder))

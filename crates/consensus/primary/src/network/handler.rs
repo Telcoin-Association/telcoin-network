@@ -299,6 +299,11 @@ where
     /// activity window is held instead: logged, counted in `rejoin_grace_holds_total`, and
     /// answered as not behind. A demotion for an epoch behind is never held.
     ///
+    /// A certificate of the epoch after the one this node last executed demotes it only past the
+    /// rebuild window ([`tn_types::dag_rebuild_window`]), counted from that epoch's first round: a
+    /// member late to a close under load enters the next epoch active as long as peers still hold
+    /// the rounds it rebuilds from.
+    ///
     /// A demotion settles the latest rejoin in the rejoin state: it failed when the demotion came
     /// inside the grace, or was the one the grace held taking effect when the grace ended.
     pub(crate) async fn behind_consensus(
@@ -365,15 +370,22 @@ where
             // `saturating_add` keeps the test total when the watch holds a far-future number.
             epoch > exec_epoch && exec_number.max(last_consensus_number).saturating_add(1) < number
         } else if exec_epoch + 1 == epoch {
-            // This check is a little hand-wavy, basically if we don't have the number (i.e.
-            // checking a cert) then we let the next epoch early rounds through. Having the
-            // number is better: a consensus result passes one only after f + 1 distinct
-            // committee members signed it.
-            // Also, these checks for certs are probably not 100% needed anyway...
-            // observation only: how far this node trails the committee in an epoch it has not
+            // A certificate (no number) of the epoch after the one this node last executed: the
+            // node is still executing the previous epoch's last outputs, as a slow executor does
+            // after a close under load, or it has entered this epoch and executed nothing of it
+            // yet. Once it enters, it rebuilds this epoch's DAG from peers, starting at the first
+            // round, as a promoted node does. That works while peers still hold the rounds the
+            // rebuild needs, so the bound is the rebuild window (78 rounds at a `gc_depth` of 50),
+            // not the activity window: at the activity window (40) a member that finished its
+            // drain about 30 s after the committee was demoted into minutes of catch-up (#1806).
+            // Having the number is better: a consensus result passes one only after f + 1
+            // distinct committee members signed it.
+            // the gauge shows how far this node trails the committee in an epoch it has not
             // executed any of yet
             self.consensus_bus.metrics().record_epoch_entry_rounds_behind(epoch, round);
-            round > gc_depth.max(6)
+            let entry_window =
+                tn_types::dag_rebuild_window(self.consensus_config.parameters().gc_depth);
+            round > entry_window.max(6)
         } else {
             epoch > exec_epoch
         };
@@ -381,8 +393,8 @@ where
             // a promoted node commits again only once its dag is refilled from peers; until then
             // the window measures the rejoin, not a new fall behind. an epoch behind is never
             // held, nor a lag past the rounds peers still keep, which no refill can recover
-            let rebuild_bound = tn_types::ROUNDS_TO_KEEP
-                .saturating_sub(self.consensus_config.parameters().gc_depth);
+            let rebuild_bound =
+                tn_types::dag_rebuild_window(self.consensus_config.parameters().gc_depth);
             // the epoch the subscriber's `promote` stamped: both come from this epoch's config
             // (see `RejoinState`)
             let since_promotion = self
@@ -979,7 +991,10 @@ where
         let outcome = VoteOutcome::of(res, &timing);
         self.vote_metrics.record_outcome(outcome);
         match outcome {
-            VoteOutcome::Created => self.vote_metrics.record_created(),
+            VoteOutcome::Created => {
+                self.vote_metrics.record_created();
+                self.consensus_bus.record_vote_signed(epoch, round);
+            }
             VoteOutcome::Recast => self.vote_metrics.record_recast(),
             _ => {}
         }

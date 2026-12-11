@@ -148,7 +148,7 @@ Every flag has an environment-variable fallback.
 | `--upstream-client-key` | `WORKER_GATEWAY_UPSTREAM_CLIENT_KEY` | (none) | Unencrypted PEM private key for `--upstream-client-cert`; requires `--upstream-client-cert`. |
 | `--dns-cache-ttl` | `WORKER_GATEWAY_DNS_CACHE_TTL` | `30s` | How long an upstream host's resolved addresses are reused (`0` disables the cache); see [DNS and the DDoS front](#dns-and-the-ddos-front). |
 | `--max-concurrent-dns-lookups` | `WORKER_GATEWAY_MAX_CONCURRENT_DNS_LOOKUPS` | `8` | Upstream DNS lookups that may run at once, for the proxy and the readiness poller each (at least `1`); a lookup over the cap fails at once and does not count toward `--upstream-failure-threshold`. |
-| `--header-read-timeout` | `WORKER_GATEWAY_HEADER_READ_TIMEOUT` | `10s` | Inbound header read deadline (slow-loris guard), for every request on a connection, so a kept-alive connection idle that long is closed (see [Connection handling](#connection-handling)); a `--proxy-protocol` connection from a listed front gets one more for its PROXY header. |
+| `--header-read-timeout` | `WORKER_GATEWAY_HEADER_READ_TIMEOUT` | `10s` | Inbound header read deadline (slow-loris guard), for every request on a connection, so a kept-alive connection idle that long is closed (see [Connection handling](#connection-handling)); a `--proxy-protocol` connection from a listed front first has up to 2s for its PROXY header (this long, if that is shorter). |
 | `--max-connections` | `WORKER_GATEWAY_MAX_CONNECTIONS` | `500` | Concurrent inbound connection cap. Each connection needs a file descriptor: the gateway raises its soft `RLIMIT_NOFILE` to the hard limit at startup and warns when this cap plus the upstream caps exceed it. |
 | `--max-connections-per-ip` | `WORKER_GATEWAY_MAX_CONNECTIONS_PER_IP` | `32` | Concurrent inbound connections per client prefix, keyed on the resolved client (the PROXY header's source, else the peer); connections from `--trusted-proxies` are not counted (`0` disables; see [Connection handling](#connection-handling)); keep it at or below `--rate-limit-per-ip-burst`, so that with the submission budget on (`--rate-limit-submissions`) the first requests of every connection a client opens at once are charged against its bucket. |
 | `--max-inflight-submissions` | `WORKER_GATEWAY_MAX_INFLIGHT_SUBMISSIONS` | `256` | In-flight cap for requests made only of submissions; over it the gateway answers `503` at once (`0` = unlimited). |
@@ -172,7 +172,7 @@ Every flag has an environment-variable fallback.
 | `--proxy-protocol` | `WORKER_GATEWAY_PROXY_PROTOCOL` | `false` | Expect a PROXY protocol v2 header on every connection from a `--proxy-protocol-from` peer (the env value is `true` or `false`); requires a non-empty `--proxy-protocol-from` or `--trusted-proxies`. |
 | `--proxy-protocol-from` | `WORKER_GATEWAY_PROXY_PROTOCOL_FROM` | `--trusted-proxies` | Comma-separated CIDR ranges of the peers that must open every connection with a PROXY protocol v2 header; unset or blank, the `--trusted-proxies` ranges. Listing a peer here does not make its `X-Forwarded-For` believed or exempt it from `--max-connections-per-ip`; requires `--proxy-protocol`. |
 | `--shutdown-delay` | `WORKER_GATEWAY_SHUTDOWN_DELAY` | `0s` | How long to keep serving after SIGTERM, with `/ready` and `/ready/any` reporting draining, before the listeners close (`0` disables; at most `60s`); see [Graceful shutdown](#graceful-shutdown). |
-| `--graceful-shutdown-timeout` | `WORKER_GATEWAY_GRACEFUL_SHUTDOWN_TIMEOUT` | the request deadline (`45s` at the defaults) | Drain deadline on SIGTERM. Defaults to the request deadline, `--upstream-request-timeout` + `--header-read-timeout`, so a request whose head has arrived when the drain starts can run to its deadline; a connection still sending its head can be cut up to `--header-read-timeout` (twice that with `--proxy-protocol`) before its own deadline; an explicit value is kept as given, and one below the deadline logs a startup warning. |
+| `--graceful-shutdown-timeout` | `WORKER_GATEWAY_GRACEFUL_SHUTDOWN_TIMEOUT` | the request deadline (`45s` at the defaults) | Drain deadline on SIGTERM. Defaults to the request deadline, `--upstream-request-timeout` + `--header-read-timeout`, so a request whose head has arrived when the drain starts can run to its deadline; a connection still sending its head can be cut up to `--header-read-timeout` (2s more with `--proxy-protocol`) before its own deadline; an explicit value is kept as given, and one below the deadline logs a startup warning. |
 | `--metrics` | `WORKER_GATEWAY_METRICS_ADDR` | (none) | Prometheus scrape endpoint address (`GET /metrics`); unset disables metrics. |
 | `--cors-allowed-origins` | `WORKER_GATEWAY_CORS_ALLOWED_ORIGINS` | (none) | Comma-separated browser origins (`scheme://host[:port]`) allowed to call the gateway cross-origin, or `*` for any; unset disables CORS; see [CORS](#cors). |
 | `--access-log-sample` | `WORKER_GATEWAY_ACCESS_LOG_SAMPLE` | `0` | Fraction of proxied requests written to the access log, from `0` to `1` (`0` disables); see [Access log](#access-log). |
@@ -238,11 +238,14 @@ Preflights are answered ahead of the [rate limiter](#rate-limiting) and spend no
 Every inbound connection is served with a header read deadline
 (`--header-read-timeout`), `TCP_NODELAY`, and a global concurrency cap
 (`--max-connections`; further connections wait in the OS accept backlog).
-With `--proxy-protocol`, a connection from a listed front first has up to
-`--header-read-timeout` for its PROXY header and then the full deadline again
-for its request headers, so a slow client behind a front that sends the PROXY
-header only with the client's first bytes can hold a connection slot for twice
-`--header-read-timeout` before its headers complete.
+With `--proxy-protocol`, a connection from a listed front first has up to 2 s
+for its PROXY header (`--header-read-timeout`, if that is shorter) and then the
+full header read deadline for its request headers, so a slow client behind a
+front that sends the PROXY header only with the client's first bytes can hold a
+connection slot for 2 s plus `--header-read-timeout` before its headers complete.
+Until its PROXY header names the client, a connection counts against no client, so the connections waiting for their PROXY headers are counted together, across every listed front and every address a front connects from: at most half of `--max-connections` (rounded up) may wait at once, and a connection past that is closed at accept without a response, counted under `tn_worker_gateway_connections_refused_total{reason="proxy_header_cap"}`, and logged as a warning naming the front's address (throttled to one line per 10 s).
+So silent connections through the fronts hold at most half the slots, however many addresses the fronts connect from, each for at most 2 s, and the other half stays for connections whose client is known, direct clients' included.
+A front that sends the PROXY header as it connects keeps about one connection waiting at a time; behind a front that sends it only with the client's first bytes, every new client waits there until it speaks, so a flood of silent clients through any front can still have new connections through every front refused while it lasts.
 Each request additionally has a whole-request deadline of
 `--upstream-request-timeout` + `--header-read-timeout` covering the body read
 and the upstream response headers, so a request body trickled in below the
@@ -285,10 +288,10 @@ gets the whole-request deadline above to finish before the connection is
 closed, so a response still streaming then is cut off; size the cap well above
 the longest legitimate transfer.
 It must be at least the gateway's single-request bound
-(`--header-read-timeout` + the whole-request deadline above, plus one more
-`--header-read-timeout` for the PROXY header with `--proxy-protocol`) so the
-first request on a connection can never be cut off.
-With the default timeouts that bound is 55 s (10 s + 35 s + 10 s), or 65 s with `--proxy-protocol`, and an explicit `--max-connection-duration` below it fails startup.
+(`--header-read-timeout` + the whole-request deadline above, plus the PROXY
+header's 2 s with `--proxy-protocol`) so the first request on a connection can
+never be cut off.
+With the default timeouts that bound is 55 s (10 s + 35 s + 10 s), or 57 s with `--proxy-protocol`, and an explicit `--max-connection-duration` below it fails startup.
 
 An answer the gateway gives before it has read the request body to its end, such as the rate limiter's `429`, the `413` for a declared `Content-Length` over `--max-request-bytes` or a `405`, carries `Connection: close`, and the connection ends after it, so a client that pools connections opens a new one for its next request instead of sending it on a connection that is closing.
 A request without a body, one whose body was read, and one whose short body arrived with its head (hyper, the HTTP library underneath, has read it already) keep their connection.
@@ -454,11 +457,21 @@ host):
   `X-Forwarded-Proto` on that connection are ignored: a `LOCAL` connection
   carries no forwarded client, so a balancer that sends `LOCAL` for relayed
   traffic puts those clients under its own address. A missing or malformed
-  header, a header for another protocol, or one not complete within
-  `--header-read-timeout` closes the connection without a response, counts
-  under `tn_worker_gateway_connections_refused_total{reason="proxy_header"}`
-  and logs a warning naming the peer (throttled to one line per 10 s); a peer
-  that is not in `--proxy-protocol-from` is served as plain HTTP. The
+  header, a header for another protocol, or one not complete within 2 s
+  (`--header-read-timeout`, if that is shorter) closes the connection without
+  a response, counts under
+  `tn_worker_gateway_connections_refused_total{reason="proxy_header"}` and logs
+  a warning naming the peer (throttled to one line per 10 s). The 2 s cannot
+  be raised, and behind a front that sends the header only with the client's
+  first bytes it applies to the client too: one that connects and sends
+  nothing for 2 s, such as a browser's preconnect, is closed and counted the
+  same way, while a direct client has the full `--header-read-timeout`, so a
+  few such warnings are expected behind that kind of front.
+  At most half of `--max-connections` connections, counted across every listed
+  peer, may wait for their headers at once, and one past that is closed at
+  accept (`reason="proxy_header_cap"`; see
+  [Connection handling](#connection-handling)). A peer that is not in
+  `--proxy-protocol-from` is served as plain HTTP. The
   `X-Forwarded-For` rule then runs against the address from the header, so it
   applies only when that address is itself in `--trusted-proxies` (an HTTP
   proxy behind the balancer). Set `--proxy-protocol-from` apart from
@@ -869,7 +882,7 @@ On SIGTERM (or ctrl-c) the gateway shuts down in two phases.
 The probe listener (`--probe-addr`) follows the same phases: it keeps answering through the delay and stops accepting at the same moment as the client listener.
 With the delay at `0` the first phase is skipped: the listeners close as soon as the signal arrives, and a front that has not noticed yet sees refused connections.
 Set the delay to at least the time your fronts outside Kubernetes take to act on a failing `/ready` or `/ready/any` (health-check interval times unhealthy threshold, plus the record TTL for DNS).
-A request whose head has arrived when the listener closes can run for the whole request deadline, `--upstream-request-timeout` plus `--header-read-timeout` (45s at the defaults), and the drain defaults to that deadline so such a request can finish (one whose head is still arriving can be cut up to `--header-read-timeout` early, twice that with `--proxy-protocol`); an explicit `--graceful-shutdown-timeout` below it is kept, with a startup warning.
+A request whose head has arrived when the listener closes can run for the whole request deadline, `--upstream-request-timeout` plus `--header-read-timeout` (45s at the defaults), and the drain defaults to that deadline so such a request can finish (one whose head is still arriving can be cut up to `--header-read-timeout` early, 2s more with `--proxy-protocol`); an explicit `--graceful-shutdown-timeout` below it is kept, with a startup warning.
 Keep the delay plus the drain timeout plus about 2s (the join margin and the runtime shutdown) inside the orchestrator's termination grace period.
 Kubernetes' default `terminationGracePeriodSeconds` is 30s, shorter than the 45s default drain, so set the pod's grace period explicitly (the shutdown delay plus the drain plus about 2s); a pod spec that omits it is killed 30s into the drain.
 The reference manifest uses a 5s delay, a 45s drain and a 55s grace period; the 5s covers Kubernetes endpoint removal only (see `deploy/README.md`).
@@ -902,7 +915,7 @@ the same Prometheus stay out of it.
 | `tn_worker_gateway_upstream_inflight` | gauge | | Requests this gateway is forwarding to the worker, under `--max-upstream-inflight`. |
 | `tn_worker_gateway_inflight_request_bytes` | gauge | | Request-body bytes held against `--max-inflight-request-bytes` by requests in flight. |
 | `tn_worker_gateway_dns_lookups_total` | counter | `result` (`hit` / `miss` / `error` / `rejected`) | Upstream name resolutions: answered from the cache (fresh or stale), lookup started, lookup failed, or refused because every lookup slot was busy. A request that waits on a lookup already running for its host adds nothing. A stale answer whose background refresh is refused counts as both `hit` and `rejected`, and the request is still answered. The proxy and the readiness poller share the series. |
-| `tn_worker_gateway_connections_refused_total` | counter | `reason` (`per_ip_cap` / `proxy_header`) | Inbound connections closed before any request is read, by reason (`per_ip_cap`: the connection's client prefix already held `--max-connections-per-ip` connections, see [Connection handling](#connection-handling); `proxy_header`: a connection from a peer that must send a PROXY protocol v2 header sent a missing, malformed or late one, see [Client identity behind a front](#client-identity-behind-a-front); a peer that closes before its first byte, such as a TCP connect health check, is not counted). |
+| `tn_worker_gateway_connections_refused_total` | counter | `reason` (`per_ip_cap` / `proxy_header` / `proxy_header_cap`) | Inbound connections closed before any request is read, by reason (`per_ip_cap`: the connection's client prefix already held `--max-connections-per-ip` connections, see [Connection handling](#connection-handling); `proxy_header`: a connection from a peer that must send a PROXY protocol v2 header sent a missing, malformed or late one, see [Client identity behind a front](#client-identity-behind-a-front); a peer that closes before its first byte, such as a TCP connect health check, is not counted; `proxy_header_cap`: half of `--max-connections` connections from such peers, counted across all of them, were already waiting for their PROXY headers, see [Connection handling](#connection-handling)). |
 | `tn_worker_gateway_open_connections` | gauge | | Client-listener connections holding a `--max-connections` slot; at the cap, new connections wait in the kernel's accept backlog (the probe listener is not counted). |
 | `tn_worker_gateway_access_log_suppressed_total` | counter | | Sampled access-log lines dropped because `--access-log-max-lines-per-second` was reached; see [Access log](#access-log). |
 | `tn_worker_gateway_accept_errors_total` | counter | `listener` (`client` / `probe`), `kind` (`connection` / `resource`) | Failed `accept()` calls on the client or probe listener: `connection` is an error about the one connection being accepted, retried at once; `resource` is one about the process, such as fd exhaustion (`EMFILE`, `ENFILE`) or memory, after which the listener waits 100 ms. The warning for a `resource` failure is throttled; this counts every one. |
