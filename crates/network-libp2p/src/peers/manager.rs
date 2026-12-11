@@ -1402,21 +1402,22 @@ impl PeerManager {
     /// include additional connected peers to help the peer discovery other nodes.
     /// Peers that are disconnected because of excess peer limits support discovery.
     pub(crate) fn disconnect_peer(&mut self, peer_id: PeerId, support_discovery: bool) {
-        // include peer exchange or not
-        let event = if support_discovery {
-            let exchange = self.peers.peer_exchange();
-            PeerEvent::DisconnectPeerX(peer_id, exchange)
-        } else {
-            PeerEvent::DisconnectPeer(peer_id)
-        };
-
-        self.events.push_back(event);
         let action = self.peers.update_connection_status(
             &peer_id,
             NewConnectionStatus::Disconnecting { banned: false },
         );
 
         debug!(target: "peer-manager", ?action, "disconnect peer results in:");
+
+        // include peer exchange or not
+        if !support_discovery {
+            self.events.push_back(PeerEvent::DisconnectPeer(peer_id));
+        } else if !matches!(action, PeerAction::DisconnectWithPX) {
+            // `DisconnectWithPX` (a connected or dialing peer) emits `DisconnectPeerX` itself
+            let exchange = self.peers.peer_exchange();
+            self.events.push_back(PeerEvent::DisconnectPeerX(peer_id, exchange));
+        }
+
         self.apply_peer_action(peer_id, action);
     }
 
@@ -2403,6 +2404,9 @@ impl PeerManager {
                     "confirming self-advertised connected peer identity"
                 );
                 self.peers.upsert_peer(bls_key, info.pubkey, info.multiaddrs);
+                // the record may carry a ban onto the connection that advertised it
+                let action = self.peers.ban_live_connection(&source);
+                self.apply_peer_action(source, action);
             }
             () => {
                 trace!(
