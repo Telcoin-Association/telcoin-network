@@ -74,7 +74,7 @@ Nor is a forward that failed because the gateway itself is out of file descripto
 While the health listener answers and the RPC port stays down, the upstream cycles: the poller turns it ready after its run of successful polls, and the next `--upstream-failure-threshold` worker requests fail before it is marked again.
 A firewall that lets the gateway reach the node's healthcheck port but not its RPC port is enough to cause it.
 If that firewall drops the packets rather than refusing them, each worker request sent in a ready window waits out `--upstream-connect-timeout` (2 s by default) before it fails, and holds its in-flight slot for that time.
-Under light traffic the upstream stays ready between the few requests that fail and is not-ready only for about two poll intervals after each run of them, so a scrape usually reads the readiness gauge as `1` while nearly every submission fails.
+Under light traffic the upstream stays ready between the few requests that fail and is not-ready for only one to two poll intervals after each run of them, so a scrape usually reads the readiness gauge as `1` while nearly every submission fails.
 The `WorkerGatewayWorkerForwardsFailing` alert in `deploy/k8s/prometheusrule.yaml` watches the failed forwards instead (see `deploy/README.md`).
 A worker behind a proxy or TLS terminator that answers the gateway with a `502` of its own stays ready, since any answer resets the count; the `WorkerGatewayWorkerErrorAnswers` alert watches for that.
 

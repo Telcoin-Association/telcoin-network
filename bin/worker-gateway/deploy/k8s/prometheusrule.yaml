@@ -77,8 +77,8 @@ spec:
               "Passive health on the RPC path". The gateway's own failures
               count too, so check its logs for DNS or file descriptor
               exhaustion.
-        # Most worker forwards get an error status without a JSON-RPC body, or a
-        # status that cannot carry one. Any answer counts as a sign of life for
+        # Most worker forwards get an error status whose Content-Type is not JSON,
+        # or a status that cannot carry a body. Any answer counts as a sign of life for
         # passive health, so a worker behind a proxy or TLS terminator that
         # answers 502 for it stays ready, and the alert above does not see it.
         # A worker rate limiting the gateway (429), and client requests the
@@ -95,8 +95,8 @@ spec:
             summary: "Most worker forwards from {{ $labels.pod }} get an error answer"
             description: >-
               Over half of the requests {{ $labels.pod }} forwarded to workers
-              in the last 5 minutes got an error status without a JSON-RPC body,
-              for 10 minutes. The worker stays ready, since any answer counts
+              in the last 5 minutes got an error status whose Content-Type is not
+              JSON, for 10 minutes. The worker stays ready, since any answer counts
               as a sign of life. A proxy or TLS terminator in front of the
               worker that cannot reach its RPC port shows this way, as do a
               worker rate limiting the gateway (429) and clients sending
