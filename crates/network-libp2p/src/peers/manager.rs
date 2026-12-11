@@ -2387,6 +2387,9 @@ impl PeerManager {
                     "confirming self-advertised connected peer identity"
                 );
                 self.peers.upsert_peer(bls_key, info.pubkey, info.multiaddrs);
+                // the record may carry a ban onto the connection that advertised it
+                let action = self.peers.ban_live_connection(&source);
+                self.apply_peer_action(source, action);
             }
             () => {
                 trace!(
