@@ -144,6 +144,9 @@ impl NetworkBehaviour for PeerManager {
         // do not check peer connection limits since kad may try to find better peers for routing
         // excess peers are pruned next heartbeat
         //
+        // a kad dial counts as outbound, so the prune's outbound floor protects it like a dial the
+        // peer manager chose, although its target came from another peer's answer (issue #1939)
+        //
         // NOTE: kademlia extends addresses by default
         // See swarm `WithPeerId::build` -> DialOpts
         Ok(vec![])

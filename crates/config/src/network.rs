@@ -958,6 +958,24 @@ impl Default for PeerConfig {
 }
 
 impl PeerConfig {
+    /// Reject an outbound floor the heartbeat's prune cannot honour.
+    ///
+    /// The prune keeps `Self::target_outbound_peers` of the peers this node dialed (issue
+    /// #1939). A `target_outbound_only_factor` above `1.0` puts that floor above
+    /// `target_num_peers`, so the prune can leave the node above its target with only dialed
+    /// peers; above about `4/3` it never removes a dialed peer, since an outbound dial is refused
+    /// at `Self::max_outbound_dialing_peers`. A `NaN` or negative factor would silently turn the
+    /// floor off. Validate at startup beside [`ScoreConfig::validate`] so a bad value is refused
+    /// with a field-named error.
+    pub fn validate(&self) -> eyre::Result<()> {
+        let factor = self.target_outbound_only_factor;
+        eyre::ensure!(
+            factor.is_finite() && (0.0..=1.0).contains(&factor),
+            "PeerConfig.target_outbound_only_factor must be between 0.0 and 1.0, got {factor}",
+        );
+        Ok(())
+    }
+
     /// The maximum number of peers allowed to connect to this node.
     pub fn max_peers(&self) -> usize {
         (self.target_num_peers as f32 * (1.0 + self.peer_excess_factor)).ceil() as usize
@@ -1888,6 +1906,20 @@ hostname: "my-validator"
                 .expect("deserialize libp2p config with an explicit chain_id");
         assert_eq!(from_disk.chain_id, 0, "an on-disk chain_id must be ignored on read");
         assert_eq!(from_disk.max_rpc_message_size, 1, "other fields still load");
+    }
+
+    #[test]
+    fn peer_config_refuses_an_outbound_floor_outside_zero_to_one() {
+        PeerConfig::default().validate().expect("default peer config must validate");
+        for factor in [0.0, 1.0] {
+            let config = PeerConfig { target_outbound_only_factor: factor, ..Default::default() };
+            config.validate().expect("the bounds are allowed");
+        }
+        for factor in [-0.1, 1.01, f32::NAN, f32::INFINITY] {
+            let config = PeerConfig { target_outbound_only_factor: factor, ..Default::default() };
+            let err = config.validate().expect_err("out of range");
+            assert!(err.to_string().contains("target_outbound_only_factor"), "{err}");
+        }
     }
 
     #[test]

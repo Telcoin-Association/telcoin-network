@@ -101,8 +101,8 @@ An inbound connection is refused once connected-or-dialing peers reach 39.
 An outbound connection is refused once connected peers reach 42, the higher ceiling reflecting that this node chose to dial.
 The discovery candidate pool is trimmed to 60.
 An important peer bypasses both connection ceilings.
-The heartbeat's prune reads the target of 9 outbound peers (see [The heartbeat](#the-heartbeat)).
-The other two values, 45 priority peers and 6 minimum outbound-only, are configured and resolvable but are not read by any production code path at present.
+The heartbeat's prune reads the target of 9 outbound peers (see [The heartbeat](#the-heartbeat)), and the QUIC listener sizes its queue of incoming connection attempts from the 45 priority peers.
+The 6 minimum outbound-only is configured and resolvable but is not read by any production code path at present.
 
 A separate per-peer ceiling caps concurrent established connections from a single peer at **8**.
 A peer needs at most one inbound and one outbound connection at a time, so eight is headroom for reconnection churn while bounding a hostile peer to a fixed, small fan-out.
@@ -136,9 +136,12 @@ The heartbeat then prunes back to the target of 30 connected peers.
 Candidates are sorted by score, then by Kademlia routability, then by connection age, so the lowest-scoring peers that do not participate in routing are dropped first and, among equals, the youngest connection goes first.
 Exact ties are broken at random.
 Important peers are filtered out of the candidate list entirely.
-Peers this node dialed are kept while there are 9 (`target_outbound_peers`) or fewer of them, counting important peers it dialed, so inbound connections cannot push out the peers this node chose.
+Peers this node dialed are kept while there are 9 (`target_outbound_peers`) or fewer of them, counting important peers it dialed, so inbound connections cannot push out the peers this node dialed.
 A peer counts as dialed when this node opened the first connection of its current connection span.
 If only such peers are left to prune, the node stays above 30.
+The floor protects by direction alone, and it never dials to fill itself: discovery dials only while the node has fewer than 30 peers connected or dialing.
+A dial Kademlia opens for its own queries counts, and a query's targets come from other peers' answers, so a remote peer can place peers of its choosing in the floor's free slots, at most 9.
+A peer inside the floor is also kept over a higher-scoring inbound peer, as long as its score stays above the disconnect threshold.
 Pruned peers are disconnected with a peer-exchange payload so they can find other nodes, and are temporarily banned so they do not immediately reconnect.
 
 ## Two ban tables
