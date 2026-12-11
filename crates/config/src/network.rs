@@ -963,10 +963,11 @@ impl PeerConfig {
     /// The prune keeps `Self::target_outbound_peers` of the peers this node dialed (issue
     /// #1939). A `target_outbound_only_factor` above `1.0` puts that floor above
     /// `target_num_peers`, so the prune can leave the node above its target with only dialed
-    /// peers; above about `4/3` it never removes a dialed peer, since an outbound dial is refused
-    /// at `Self::max_outbound_dialing_peers`. A `NaN` or negative factor would silently turn the
-    /// floor off. Validate at startup beside [`ScoreConfig::validate`] so a bad value is refused
-    /// with a field-named error.
+    /// peers. At the default excess factors, above about `4/3` it never removes a dialed peer
+    /// that is not exempt, since a connection this node dialed is closed once
+    /// `Self::max_outbound_dialing_peers` peers are connected. A `NaN` or negative factor would
+    /// silently turn the floor off. Validate at startup beside [`ScoreConfig::validate`] so a bad
+    /// value is refused with a field-named error.
     pub fn validate(&self) -> eyre::Result<()> {
         let factor = self.target_outbound_only_factor;
         eyre::ensure!(

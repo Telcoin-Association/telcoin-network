@@ -1537,11 +1537,11 @@ impl PeerManager {
     /// them, so peers that dial in cannot push out the peers this node dialed (issue #1939). The
     /// node stays above its target if only those peers are left to prune.
     ///
-    /// The floor protects by direction alone. A dial Kademlia opens for its own queries counts,
-    /// and a query's targets come from other peers' answers, so a remote peer can place peers of
-    /// its choosing in the floor's free slots. A peer inside the floor is also kept over a
-    /// higher-scoring peer that dialed in, as long as its score stays above the disconnect
-    /// threshold. Exempt peers are never affected.
+    /// The floor protects by direction alone. Under Open admission (the default), a dial Kademlia
+    /// opens for its own queries counts, and a query's targets come from other peers' answers,
+    /// so a remote peer can place peers of its choosing in the floor's free slots. A peer inside
+    /// the floor is also kept over a higher-scoring peer that dialed in, as long as its score
+    /// stays above the disconnect threshold. Exempt peers are never affected.
     fn prune_connected_peers(&mut self) {
         // connected peers sorted from lowest to highest aggregate score
         // peers that do not participate in the kad routing table are prioritized for disconnect

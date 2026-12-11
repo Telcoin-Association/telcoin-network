@@ -140,7 +140,7 @@ Peers this node dialed are kept while there are 9 (`target_outbound_peers`) or f
 A peer counts as dialed when this node opened the first connection of its current connection span.
 If only such peers are left to prune, the node stays above 30.
 The floor protects by direction alone, and it never dials to fill itself: discovery dials only while the node has fewer than 30 peers connected or dialing.
-A dial Kademlia opens for its own queries counts, and a query's targets come from other peers' answers, so a remote peer can place peers of its choosing in the floor's free slots, at most 9.
+Under Open admission (the default), a dial Kademlia opens for its own queries counts, and a query's targets come from other peers' answers, so a remote peer can place peers of its choosing in the floor's free slots, at most 9.
 A peer inside the floor is also kept over a higher-scoring inbound peer, as long as its score stays above the disconnect threshold.
 Pruned peers are disconnected with a peer-exchange payload so they can find other nodes, and are temporarily banned so they do not immediately reconnect.
 
