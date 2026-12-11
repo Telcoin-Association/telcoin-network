@@ -132,9 +132,11 @@ pub(super) struct Peer {
     /// rotation. Validator (committee) trust is NOT stored here - it is derived from the
     /// committee sets in `AllPeers` - so the two provenances can never be conflated (issue #715).
     operator_allowlisted: bool,
-    /// Direction of the most recent connection with this peer.
+    /// Direction of the connection that began the current connection span, or the last span while
+    /// the peer is disconnected.
     ///
-    /// `None` if this peer was never connected.
+    /// Further connections in the same span leave it unchanged. `None` if this peer was never
+    /// connected.
     connection_direction: Option<ConnectionDirection>,
     /// Indicates if the peer is part of the node's kademlia routing table.
     ///
@@ -575,6 +577,15 @@ impl Peer {
     /// Instant the current connection span began, `None` while the peer is not connected.
     pub(super) fn connected_since(&self) -> Option<Instant> {
         self.connected_since
+    }
+
+    /// Whether this node dialed the connection that began the current connection span.
+    ///
+    /// The prune keeps a floor of these peers (issue #1939). A peer this node dialed stays outbound
+    /// if it later dials back, since the connection counts are not decremented when a connection
+    /// closes and cannot tell which connections are still open.
+    pub(super) fn is_outbound(&self) -> bool {
+        matches!(self.connection_direction, Some(ConnectionDirection::Outgoing))
     }
 
     /// Number of distinct multiaddrs currently retained for this peer.

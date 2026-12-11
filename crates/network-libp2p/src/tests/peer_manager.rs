@@ -1595,6 +1595,129 @@ async fn test_prune_connected_peers_drops_youngest_first() {
     assert_eq!(remaining.len(), target, "every older peer stays connected");
 }
 
+/// Register a public peer that this node dialed.
+fn register_outbound_peer(peer_manager: &mut PeerManager) -> PeerId {
+    let peer_id = PeerId::random();
+    let connection = ConnectionType::OutgoingConnection { multiaddr: create_multiaddr(None) };
+    assert!(peer_manager.register_peer_connection(&peer_id, connection));
+    peer_id
+}
+
+/// Start peer `k`'s connection span `k` seconds after the first, so the last peer is the youngest.
+fn age_peers_in_order(peer_manager: &mut PeerManager, peer_ids: &[PeerId]) {
+    let base = std::time::Instant::now();
+    peer_ids.iter().zip(0u64..).for_each(|(peer_id, secs)| {
+        peer_manager
+            .peers
+            .get_peer_mut(peer_id)
+            .into_iter()
+            .for_each(|peer| peer.set_connected_since(Some(base + Duration::from_secs(secs))))
+    });
+}
+
+/// The peers still connected after a prune.
+fn connected_peer_ids(peer_manager: &PeerManager) -> HashSet<PeerId> {
+    peer_manager
+        .peers
+        .connected_peers_by_score_and_routability()
+        .into_iter()
+        .map(|(peer_id, _)| peer_id)
+        .collect()
+}
+
+/// Regression guard for issue #1939: a node above its target holding `target` older inbound peers
+/// and `target_outbound_peers` younger outbound peers, all at the default score. Youngest first
+/// alone would prune every outbound peer; the floor keeps them and prunes inbound peers instead.
+#[tokio::test]
+async fn test_prune_connected_peers_keeps_outbound_floor() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let target = peer_manager.config.target_num_peers;
+    let floor = peer_manager.config.target_outbound_peers();
+    assert!(floor > 0 && floor < target, "the default config has a usable floor");
+
+    let inbound = (0..target).map(|_| register_peer(&mut peer_manager, None)).collect::<Vec<_>>();
+    let outbound =
+        (0..floor).map(|_| register_outbound_peer(&mut peer_manager)).collect::<Vec<_>>();
+    let all = inbound.iter().chain(&outbound).copied().collect::<Vec<_>>();
+    age_peers_in_order(&mut peer_manager, &all);
+
+    peer_manager.heartbeat();
+    let remaining = connected_peer_ids(&peer_manager);
+    assert_eq!(remaining.len(), target, "the prune reaches the target");
+    assert!(
+        outbound.iter().all(|peer_id| remaining.contains(peer_id)),
+        "every outbound peer stays"
+    );
+    // the youngest inbound peers make up the excess
+    let pruned = inbound.iter().filter(|peer_id| !remaining.contains(peer_id)).collect::<Vec<_>>();
+    assert_eq!(pruned, inbound[target - floor..].iter().collect::<Vec<_>>());
+}
+
+/// Outbound peers above the floor are pruned in the usual order: the two youngest go first, then
+/// the floor holds and the youngest inbound peers make up the rest of the excess.
+#[tokio::test]
+async fn test_prune_connected_peers_prunes_outbound_above_floor() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let target = peer_manager.config.target_num_peers;
+    let floor = peer_manager.config.target_outbound_peers();
+
+    let inbound = (0..target).map(|_| register_peer(&mut peer_manager, None)).collect::<Vec<_>>();
+    let outbound =
+        (0..floor + 2).map(|_| register_outbound_peer(&mut peer_manager)).collect::<Vec<_>>();
+    let all = inbound.iter().chain(&outbound).copied().collect::<Vec<_>>();
+    age_peers_in_order(&mut peer_manager, &all);
+
+    peer_manager.heartbeat();
+    let remaining = connected_peer_ids(&peer_manager);
+    assert_eq!(remaining.len(), target, "the prune reaches the target");
+    let pruned_out =
+        outbound.iter().filter(|peer_id| !remaining.contains(peer_id)).collect::<Vec<_>>();
+    assert_eq!(pruned_out, outbound[floor..].iter().collect::<Vec<_>>(), "the two youngest go");
+    let pruned_in =
+        inbound.iter().filter(|peer_id| !remaining.contains(peer_id)).collect::<Vec<_>>();
+    assert_eq!(pruned_in, inbound[target - floor..].iter().collect::<Vec<_>>());
+}
+
+/// Exempt peers this node dialed count toward the floor and are never pruned themselves. With
+/// `target_outbound_peers` trusted outbound peers the floor is already met, so the public outbound
+/// peers are pruned youngest first like any other.
+#[tokio::test]
+async fn test_prune_connected_peers_counts_exempt_outbound_toward_floor() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let target = peer_manager.config.target_num_peers;
+    let floor = peer_manager.config.target_outbound_peers();
+    let mut rng = StdRng::from_seed([7; 32]);
+
+    let trusted = (0..floor)
+        .map(|_| {
+            let bls = *BlsKeypair::generate(&mut rng).public();
+            let net: NetworkPublicKey = NetworkKeypair::generate_ed25519().public().into();
+            let peer_id: PeerId = net.clone().into();
+            peer_manager.peers.add_trusted_peer(bls, net);
+            let connection =
+                ConnectionType::OutgoingConnection { multiaddr: create_multiaddr(None) };
+            assert!(peer_manager.register_peer_connection(&peer_id, connection));
+            peer_id
+        })
+        .collect::<Vec<_>>();
+    assert!(trusted.iter().all(|peer_id| peer_manager.peer_policy(peer_id).protects_retention()));
+    let inbound =
+        (0..target - floor + 1).map(|_| register_peer(&mut peer_manager, None)).collect::<Vec<_>>();
+    let public_out = (0..2).map(|_| register_outbound_peer(&mut peer_manager)).collect::<Vec<_>>();
+    let all = trusted.iter().chain(&inbound).chain(&public_out).copied().collect::<Vec<_>>();
+    age_peers_in_order(&mut peer_manager, &all);
+
+    // target + 3 connected: the two public outbound peers and the youngest inbound peer go
+    peer_manager.heartbeat();
+    let remaining = connected_peer_ids(&peer_manager);
+    assert_eq!(remaining.len(), target, "the prune reaches the target");
+    assert!(trusted.iter().all(|peer_id| remaining.contains(peer_id)), "trusted peers stay");
+    assert!(public_out.iter().all(|peer_id| !remaining.contains(peer_id)));
+    let pruned_in =
+        inbound.iter().filter(|peer_id| !remaining.contains(peer_id)).collect::<Vec<_>>();
+    assert_eq!(pruned_in, inbound.last().into_iter().collect::<Vec<_>>());
+}
+
 /// Regression (#1926): the heartbeat prune queues exactly one `DisconnectPeerX` per pruned peer.
 ///
 /// The swarm task turns each `DisconnectPeerX` into a goodbye, so a duplicate sends the peer a
