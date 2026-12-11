@@ -7,13 +7,14 @@ use reth_metrics::{
     Metrics,
 };
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
 };
-use tn_types::{Epoch, Noticer, Round, TaskSpawner};
+use tn_types::{AuthorityIdentifier, Committee, Epoch, Noticer, Round, TaskSpawner};
 use tokio::sync::watch;
 use tracing::debug;
 
@@ -149,8 +150,8 @@ pub struct PrimaryMetrics {
     /// seen in the newest such epoch: how many rounds the committee had run in an epoch this
     /// node had not executed any of yet.
     ///
-    /// Set where a certificate is checked for falling behind. The activity window
-    /// (`gc_activity_window(gc_depth)`, 40 rounds at a `gc_depth` of 50) demotes the node once a
+    /// Set where a certificate is checked for falling behind. The rebuild window
+    /// (`dag_rebuild_window(gc_depth)`, 78 rounds at a `gc_depth` of 50) demotes the node once a
     /// certificate of that epoch passes it, so a value near the window means the node entered the
     /// epoch with little margin left. Only an active CVV records it: a node that enters the epoch
     /// already demoted reads zero, and recording stops once the demotion fires, at the first
@@ -670,6 +671,52 @@ impl OrderHoldHandles {
         Self {
             headers_held: metrics::counter!("tn_primary.headers_held_total"),
             digests_held: metrics::gauge!("tn_primary.digests_held"),
+        }
+    }
+}
+
+/// The `tn_primary_late_parents_total{origin}` counters (issue #1803), one per committee member,
+/// resolved once when a proposer is built for an epoch.
+///
+/// A late parent is a certificate that reached the proposer after it had moved past the
+/// certificate's round. A certificate is a parent only in the next round, so no header of this
+/// node lists it, and unless another node's header does, it is never committed. `origin` is the
+/// certificate's author, as the `origin=` field of the consensus logs prints it.
+///
+/// The node's own certificates count too. After the proposer jumps ahead (catch-up, a rejoin),
+/// every certificate of the rounds it skipped that reaches it counts, so read the rate over steady
+/// rounds. The count is approximate in two ways. Each start of the primary (a restart, a promotion
+/// mid-epoch) replays the last two stored rounds to the proposer, and a replayed round it has
+/// already passed counts its quorum of certificates again. And a round that never reaches a quorum
+/// before it is garbage-collected is never forwarded to the proposer, so its certificates never
+/// count.
+#[derive(Clone, Debug)]
+pub(crate) struct LateParentsHandles {
+    /// One counter per committee member.
+    by_origin: BTreeMap<AuthorityIdentifier, Counter>,
+}
+
+impl LateParentsHandles {
+    /// Resolve one counter for each member of `committee`.
+    pub(crate) fn new(committee: &Committee) -> Self {
+        let by_origin = committee
+            .authorities()
+            .into_iter()
+            .map(|authority| {
+                let origin = authority.id();
+                let counter =
+                    metrics::counter!("tn_primary.late_parents_total", "origin" => origin.to_string());
+                (origin, counter)
+            })
+            .collect();
+        Self { by_origin }
+    }
+
+    /// Count one late parent from `origin`. A certificate from outside the committee does not
+    /// reach the proposer, so it has no counter.
+    pub(crate) fn record(&self, origin: &AuthorityIdentifier) {
+        if let Some(counter) = self.by_origin.get(origin) {
+            counter.increment(1);
         }
     }
 }

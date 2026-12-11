@@ -1247,9 +1247,10 @@ where
     ///
     /// The worker analogue of [`spawn_primary_network_for_epoch`]: every epoch refreshes
     /// committee membership (via [`init_network_for_epoch`]) and the gossip subscriptions, while
-    /// the listener is already bound during process startup. The worker always dials this epoch's
-    /// committee peers (the peer manager drops dials to peers already connected) before spawning
-    /// the network on the epoch-scoped spawner. Reachability is observed independently.
+    /// the listener is already bound during process startup. Like the primary, the worker dials
+    /// this epoch's committee peers when the node is in the committee or its worker swarm has no
+    /// peer, before spawning the network on the epoch-scoped spawner. Reachability is observed
+    /// independently.
     ///
     /// The batch topic is subscribed only by committee validators, restricted to committee
     /// publishers, so they can prefetch batch bodies into `NodeBatchesCache` ahead of the vote
@@ -1302,20 +1303,29 @@ where
         network_handle.inner_handle().set_epoch_position(position).await?;
 
         let worker_address = consensus_config.worker_address(*worker_id);
-
-        // always attempt to dial peers for the new epoch
-        // the network's peer manager will intercept dial attempts for peers that are already
-        // connected
         debug!(target: "epoch-manager", ?worker_address, "spawning worker network for epoch");
-        for (_, peer) in consensus_config
-            .committee()
-            .others_primaries_by_id(consensus_config.authority().as_ref().map(|a| a.id()).as_ref())
+
+        // Dial the committee's workers on the primary's rule: a committee member always does (the
+        // peer manager drops a dial to a peer already connected), a node outside the committee
+        // only while its worker swarm has no peer. Otherwise every synced observer and public
+        // node would dial every validator at each epoch start, and validators that admit only
+        // their committee drop all of those dials (#1910). Any established connection counts, an
+        // inbound one included, as on the primary. That is intended: a public node with a peer
+        // reaches the committee's workers only through the peers it was configured with, since
+        // discovery leaves out the members it was not given, and its batch fetches go to the
+        // peers it is connected to.
+        if self.consensus_bus.is_cvv()
+            || !probe(network_handle.inner_handle().established_peer_count()).await.is_reachable()
         {
-            self.dial_peer_bls(
-                network_handle.inner_handle().clone(),
-                peer,
-                epoch_task_spawner.clone(),
-            );
+            for (_, peer) in consensus_config.committee().others_primaries_by_id(
+                consensus_config.authority().as_ref().map(|a| a.id()).as_ref(),
+            ) {
+                self.dial_peer_bls(
+                    network_handle.inner_handle().clone(),
+                    peer,
+                    epoch_task_spawner.clone(),
+                );
+            }
         }
 
         // Decide the batch-digest gossip subscription for this epoch (issue #960). Committee
@@ -1678,6 +1688,11 @@ mod tests {
             Unsubscribe(WorkerId, String),
         }
 
+        /// How many of `tasks` dial a committee member.
+        fn dial_task_count(tasks: &TaskManager) -> usize {
+            tasks.to_string().lines().filter(|line| line.contains("DialPeer")).count()
+        }
+
         /// The tasks of `tasks` that keep a worker's `net_peerCount` current, sorted.
         fn peer_count_tasks(tasks: &TaskManager) -> Vec<String> {
             let mut names = tasks
@@ -2016,6 +2031,14 @@ mod tests {
         drop(workers);
         epoch_tasks.update_tasks();
         assert_eq!(peer_count_tasks(&epoch_tasks), Vec::<String>::new());
+        // a committee member dials the other members from each worker; a node outside the
+        // committee whose worker swarms have a peer dials no one (#1910)
+        let others = committee.size() - 1;
+        assert_eq!(
+            dial_task_count(&epoch_tasks),
+            if mode.is_cvv() { 2 * others } else { 0 },
+            "{mode:?}: worker dials at epoch entry",
+        );
         epoch_tasks.abort_all_tasks();
         epoch_tasks.wait_for_task_shutdown().await;
         drop(epoch_tasks);

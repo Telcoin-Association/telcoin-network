@@ -1470,6 +1470,9 @@ struct PeerManagerMetricHandles {
     discovery_peers: Gauge,
     /// Peers currently banned.
     banned_peers: Gauge,
+    /// Peers in the dial back-off after a failed dial or a connection closed at once (#1910):
+    /// discovery leaves them out and a dial the peer manager did not request is refused.
+    dial_backoff_peers: Gauge,
     /// Members of the current committee; zero until a committee is known.
     committee_size: Gauge,
     /// Committee peers this node expects to reach: `committee_size` minus one when this node is a
@@ -1482,7 +1485,8 @@ struct PeerManagerMetricHandles {
     tracked_records: Gauge,
     /// Connections closed (all directions).
     connections_closed_total: Counter,
-    /// Failed dial attempts.
+    /// Failed dial attempts. A dial the dial back-off or the unlisted-validator rule refused
+    /// before sending anything is not counted.
     dial_failures_total: Counter,
     /// 1 once at least one external address is confirmed (NAT traversal possible).
     external_addr_confirmed: Gauge,
@@ -1639,6 +1643,11 @@ impl PeerManagerMetrics {
         self.handles.known_peers.set(known as f64);
         self.handles.discovery_peers.set(discovery as f64);
         self.handles.banned_peers.set(banned as f64);
+    }
+
+    /// Publish the number of peers in the dial back-off (called from the peer manager heartbeat).
+    pub(crate) fn set_dial_backoff_peers(&self, peers: usize) {
+        self.handles.dial_backoff_peers.set(Self::gauge_value(peers));
     }
 
     /// Update the committee connectivity gauges (called from the peer manager heartbeat and
@@ -1996,6 +2005,7 @@ mod tests {
 
             let peers = PeerManagerMetrics::new_for(&NetworkType::Worker(0));
             peers.set_peer_counts(4, 10, 3, 1);
+            peers.set_dial_backoff_peers(2);
             peers.record_connection_established("in");
             peers.record_connection_closed();
             peers.record_dial_failure();
@@ -2062,6 +2072,8 @@ mod tests {
         find("tn_network.px_disconnects_pending");
         find("tn_network.outbound_requests_pending");
         find("tn_network.banned_peers");
+        let (_, _, _, value) = find("tn_network.dial_backoff_peers");
+        assert!(matches!(value, DebugValue::Gauge(g) if g.0 == 2.0));
         find("tn_network.peers_banned_total");
         find("tn_network.external_addr_confirmed");
         find("tn_network.dial_failures_total");
