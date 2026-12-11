@@ -3,8 +3,14 @@
 mod export_staking_args;
 mod generate;
 mod pop;
+mod rewrap;
 mod set_rpc;
-use self::{export_staking_args::ExportStakingArgs, generate::NodeType, set_rpc::SetRpcArgs};
+mod verify;
+use self::{
+    export_staking_args::ExportStakingArgs, generate::NodeType, rewrap::RewrapArgs,
+    set_rpc::SetRpcArgs, verify::VerifyArgs,
+};
+use crate::{cli::PassSource, passphrase::read_new_bls_passphrase};
 use clap::{Args, Subcommand};
 use eyre::{eyre, Context};
 
@@ -40,14 +46,44 @@ pub enum KeySubcommand {
     /// Set or clear the worker JSON-RPC endpoint advertised in node-info.yaml.
     #[command(name = "set-rpc")]
     SetRpc(SetRpcArgs),
+
+    /// Open the BLS key with the supplied passphrase and print its public key. Writes nothing.
+    #[command(name = "verify")]
+    Verify(VerifyArgs),
+
+    /// Re-encrypt the BLS key (bls.kw) under a new passphrase, keeping the previous file as
+    /// bls.kw.bak until the node next starts.
+    ///
+    /// The current passphrase comes from --bls-passphrase-source. The new one is the second line
+    /// of stdin with `stdin`, and is prompted twice on the terminal with `ask`, `env` and
+    /// `credential`. Refused while a node runs on the datadir.
+    #[command(name = "rewrap")]
+    Rewrap(RewrapArgs),
 }
 
 impl KeyArgs {
     /// Execute command
+    ///
+    /// `rewrap` asks for its new passphrase on the terminal, as the `ask` passphrase source
+    /// does; [`Self::execute_with_source`] reads it the way another source does.
     pub fn execute(
         &self,
         datadir: PathBuf,
         passphrase: Option<Zeroizing<String>>,
+    ) -> eyre::Result<()> {
+        self.execute_with_source(datadir, passphrase, PassSource::Ask)
+    }
+
+    /// Execute command, with `passphrase` resolved from `source`.
+    ///
+    /// Only `rewrap` uses `source`, to read its new passphrase (see
+    /// [`read_new_bls_passphrase`]): the line after the current passphrase on stdin for
+    /// `stdin`, a terminal prompt for the other sources.
+    pub fn execute_with_source(
+        &self,
+        datadir: PathBuf,
+        passphrase: Option<Zeroizing<String>>,
+        source: PassSource,
     ) -> eyre::Result<()> {
         match &self.command {
             // generate keys
@@ -69,14 +105,24 @@ impl KeyArgs {
             // set or clear the worker rpc endpoint in node-info.yaml (config-only
             // edit; does not use the BLS passphrase)
             KeySubcommand::SetRpc(args) => args.execute(&datadir)?,
+            // read-only: opens the key and prints its public key
+            KeySubcommand::Verify(args) => {
+                args.execute(&datadir, passphrase, &mut std::io::stdout().lock())?
+            }
+            KeySubcommand::Rewrap(args) => args.execute(
+                &datadir,
+                passphrase,
+                || read_new_bls_passphrase(source, std::io::stdin().lock()),
+                &mut std::io::stdout().lock(),
+            )?,
         }
 
         Ok(())
     }
 
     /// Test-only twin of [`Self::execute`]: `generate validator|observer` wrap the fresh BLS
-    /// key with an intentionally weak PBKDF2 round count; every other subcommand never writes
-    /// keys and behaves exactly like [`Self::execute`]. NEVER call this outside tests.
+    /// key with an intentionally weak PBKDF2 round count; every other subcommand behaves
+    /// exactly like [`Self::execute`]. NEVER call this outside tests.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn execute_insecure(
         &self,
@@ -96,13 +142,19 @@ impl KeyArgs {
 
     /// Whether this keytool invocation needs the BLS key passphrase up front.
     ///
-    /// `generate validator|observer` encrypts a freshly minted BLS key and
-    /// `generate pop` decrypts the existing key to re-sign, so the binary must
+    /// `generate validator|observer` encrypts a freshly minted BLS key, and
+    /// `generate pop`, `verify` and `rewrap` decrypt the existing key, so the binary must
     /// have the passphrase available before dispatching them. `set-rpc` only
     /// edits public config in `node-info.yaml` and never touches the BLS key, so
     /// it must not be gated on a passphrase.
     pub fn needs_passphrase(&self) -> bool {
         !matches!(self.command, KeySubcommand::SetRpc(_))
+    }
+
+    /// Whether the `ask` passphrase source prompts once, for the passphrase of the existing key
+    /// (`verify`, `rewrap`), rather than twice, as for a passphrase that encrypts a new key.
+    pub(crate) fn asks_passphrase_once(&self) -> bool {
+        matches!(self.command, KeySubcommand::Verify(_) | KeySubcommand::Rewrap(_))
     }
 
     /// Ensure the path exists, and if not, create it.
@@ -143,7 +195,7 @@ impl KeyArgs {
 mod tests {
     use super::{
         export_staking_args::ExportStakingArgs, generate::KeygenArgs, pop::PopArgs,
-        set_rpc::SetRpcArgs, KeyArgs,
+        rewrap::RewrapArgs, set_rpc::SetRpcArgs, verify::VerifyArgs, KeyArgs,
     };
     use crate::{cli::Cli, NoArgs};
     use clap::Parser;
@@ -1350,6 +1402,238 @@ mod tests {
             assert!(msg.contains("owner and permissions"), "got: {msg}");
             assert!(!msg.contains("no BLS keys found"), "got: {msg}");
             assert!(!msg.contains("generate keys first"), "got: {msg}");
+        }
+    }
+
+    fn secret(value: &str) -> Zeroizing<String> {
+        Zeroizing::new(value.to_string())
+    }
+
+    /// A validator datadir whose `bls.kw` is wrapped under `passphrase` with the test KDF.
+    fn wrapped_validator(passphrase: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::TempDir::new().expect("tempdir created");
+        let datadir = dir.path().to_path_buf();
+        keygen_args(None)
+            .execute_insecure(&datadir, Some(secret(passphrase)), TEST_KDF_ROUNDS)
+            .expect("generate keys with passphrase");
+        (dir, datadir)
+    }
+
+    /// The BLS public key `node-info.yaml` in `datadir` records.
+    fn recorded_public_key(datadir: &std::path::Path) -> BlsPublicKey {
+        Config::load_from_path::<NodeInfo>(datadir.join("node-info.yaml"), ConfigFmt::YAML)
+            .expect("node info loaded")
+            .bls_public_key
+    }
+
+    /// Every path under `dir`, sorted.
+    fn listing(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut paths = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(&next).expect("read dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                }
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        paths
+    }
+
+    /// `verify` with the right passphrase prints the public key `node-info.yaml` records and
+    /// succeeds (exit status 0); with a wrong passphrase it fails with exit status 1 and prints
+    /// nothing. A cleartext key opens without a passphrase.
+    #[test]
+    fn test_verify_prints_public_key() {
+        let (_dir, datadir) = wrapped_validator("right");
+        let expected = format!("bls_public_key: {}", recorded_public_key(&datadir));
+
+        let mut out = Vec::new();
+        VerifyArgs.execute(&datadir, Some(secret("right")), &mut out).expect("verify");
+        let printed = String::from_utf8(out).expect("utf-8 output");
+        assert!(printed.contains(&expected), "{printed}");
+        assert!(printed.contains(tn_config::BLS_WRAPPED_KEYFILE), "{printed}");
+
+        let mut out = Vec::new();
+        let err = VerifyArgs
+            .execute(&datadir, Some(secret("wrong")), &mut out)
+            .expect_err("a wrong passphrase must fail");
+        assert_eq!(crate::cli::exit_status(&err), 1);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("verify the BLS passphrase is correct"), "{msg}");
+        assert!(out.is_empty(), "nothing is printed for a key that did not open");
+
+        let clear_dir = tempfile::TempDir::new().expect("tempdir created");
+        let clear = clear_dir.path().to_path_buf();
+        keygen_args(None).execute(&clear, None).expect("generate cleartext keys");
+        let mut out = Vec::new();
+        VerifyArgs.execute(&clear, None, &mut out).expect("verify cleartext key");
+        let printed = String::from_utf8(out).expect("utf-8 output");
+        assert!(printed.contains(&format!("bls_public_key: {}", recorded_public_key(&clear))));
+        assert!(printed.contains(tn_config::BLS_KEYFILE), "{printed}");
+    }
+
+    /// `verify` writes nothing: `node-info.yaml` keeps its mtime and bytes, and no file in the
+    /// datadir is added or removed. `generate pop`, the other command that opens an existing
+    /// key, rewrites `node-info.yaml`.
+    #[test]
+    fn test_verify_leaves_node_info_untouched() {
+        let (_dir, datadir) = wrapped_validator("pass");
+        let node_info_path = datadir.join("node-info.yaml");
+        // an mtime an hour back, so a rewrite in the same clock tick would still show
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&node_info_path)
+            .and_then(|file| file.set_modified(an_hour_ago))
+            .expect("set node-info.yaml mtime");
+        let mtime =
+            || std::fs::metadata(&node_info_path).and_then(|m| m.modified()).expect("mtime");
+        let (before_mtime, before_bytes) = (mtime(), std::fs::read(&node_info_path).expect("read"));
+        let before_listing = listing(&datadir);
+
+        VerifyArgs.execute(&datadir, Some(secret("pass")), &mut Vec::new()).expect("verify");
+
+        assert_eq!(mtime(), before_mtime, "verify must not touch node-info.yaml");
+        assert_eq!(std::fs::read(&node_info_path).expect("read"), before_bytes);
+        assert_eq!(listing(&datadir), before_listing, "verify must not add or remove files");
+    }
+
+    /// After `rewrap` the key opens with the new passphrase and not with the old one, its public
+    /// key is unchanged, and the previous file stays as `bls.kw.bak`, owner-only, opening with
+    /// the old passphrase.
+    #[test]
+    fn test_rewrap_new_passphrase_opens_key() {
+        use tn_config::{KeyConfig, TelcoinDirs as _, BLS_WRAPPED_KEYFILE_BACKUP};
+
+        let (_dir, datadir) = wrapped_validator("old");
+        let recorded = recorded_public_key(&datadir);
+        let mut out = Vec::new();
+        // the production work factor: this is the command operators run
+        RewrapArgs
+            .execute(&datadir, Some(secret("old")), || Ok(secret("new")), &mut out)
+            .expect("rewrap");
+        let printed = String::from_utf8(out).expect("utf-8 output");
+        assert!(printed.contains(&format!("bls_public_key: {recorded}")), "{printed}");
+        assert!(printed.contains(BLS_WRAPPED_KEYFILE_BACKUP), "{printed}");
+
+        let reopened =
+            KeyConfig::read_config(&datadir, Some(secret("new"))).expect("new passphrase opens");
+        assert_eq!(reopened.primary_public_key(), recorded);
+        let err = KeyConfig::read_config(&datadir, Some(secret("old")))
+            .expect_err("the old passphrase must no longer open bls.kw");
+        assert!(err.to_string().contains("wrong passphrase"), "{err}");
+
+        let backup = datadir.node_keys_path().join(BLS_WRAPPED_KEYFILE_BACKUP);
+        let staged = tempfile::TempDir::new().expect("tempdir created");
+        let staged_dir = staged.path().to_path_buf();
+        std::fs::create_dir_all(staged_dir.node_keys_path()).expect("keys dir");
+        std::fs::copy(&backup, staged_dir.node_keys_path().join(tn_config::BLS_WRAPPED_KEYFILE))
+            .expect("stage the backup as bls.kw");
+        assert_eq!(
+            KeyConfig::read_config(&staged_dir, Some(secret("old")))
+                .expect("the backup opens with the old passphrase")
+                .primary_public_key(),
+            recorded
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&backup).expect("backup").permissions().mode();
+            assert_eq!(mode & 0o077, 0, "bls.kw.bak mode {:o}", mode & 0o7777);
+        }
+    }
+
+    /// When writing the new `bls.kw` fails, `rewrap` fails and `bls.kw` keeps its bytes and
+    /// still opens with the current passphrase. The failure is injected with a directory at the
+    /// path of the temp file the new contents are written to.
+    #[test]
+    fn test_rewrap_keeps_keyfile_when_write_fails() {
+        use tn_config::{KeyConfig, TelcoinDirs as _, BLS_WRAPPED_KEYFILE};
+
+        let (_dir, datadir) = wrapped_validator("old");
+        let keys_dir = datadir.node_keys_path();
+        let keyfile = keys_dir.join(BLS_WRAPPED_KEYFILE);
+        let before = std::fs::read(&keyfile).expect("read bls.kw");
+        std::fs::create_dir(keys_dir.join("bls.kw.tmp")).expect("block the temp file");
+
+        let err = RewrapArgs
+            .execute_insecure(
+                &datadir,
+                Some(secret("old")),
+                || Ok(secret("new")),
+                &mut Vec::new(),
+                TEST_KDF_ROUNDS,
+            )
+            .expect_err("the write of the new bls.kw must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("is unchanged"), "{msg}");
+        assert_eq!(std::fs::read(&keyfile).expect("read bls.kw"), before);
+        KeyConfig::read_config(&datadir, Some(secret("old")))
+            .expect("bls.kw still opens with the current passphrase");
+    }
+
+    /// `rewrap` is refused while a node holds the datadir lock, and refused without a current
+    /// passphrase or without keys; none of these refusals changes the key.
+    #[test]
+    fn test_rewrap_refusals_leave_the_key_alone() {
+        use tn_config::{
+            PidLock, TelcoinDirs as _, BLS_WRAPPED_KEYFILE, BLS_WRAPPED_KEYFILE_BACKUP,
+        };
+
+        let (_dir, datadir) = wrapped_validator("old");
+        let keys_dir = datadir.node_keys_path();
+        let before = std::fs::read(keys_dir.join(BLS_WRAPPED_KEYFILE)).expect("read bls.kw");
+        let rewrap = |passphrase: Option<Zeroizing<String>>, datadir: &std::path::PathBuf| {
+            RewrapArgs.execute_insecure(
+                datadir,
+                passphrase,
+                || Ok(secret("new")),
+                &mut Vec::new(),
+                TEST_KDF_ROUNDS,
+            )
+        };
+
+        let node = PidLock::acquire(&datadir).expect("node lock");
+        let msg = format!("{:#}", rewrap(Some(secret("old")), &datadir).expect_err("node runs"));
+        assert!(msg.contains("holds the lock"), "{msg}");
+        drop(node);
+
+        let msg = format!("{:#}", rewrap(None, &datadir).expect_err("no current passphrase"));
+        assert!(msg.contains("no-passphrase supplies none"), "{msg}");
+
+        assert_eq!(std::fs::read(keys_dir.join(BLS_WRAPPED_KEYFILE)).expect("read"), before);
+        assert!(!keys_dir.join(BLS_WRAPPED_KEYFILE_BACKUP).exists());
+
+        let empty = tempfile::TempDir::new().expect("tempdir created");
+        let empty_dir = empty.path().to_path_buf();
+        let msg = format!("{:#}", rewrap(Some(secret("old")), &empty_dir).expect_err("no keys"));
+        assert!(msg.contains("generate keys first"), "{msg}");
+        assert!(!empty_dir.node_pid_path().exists(), "no lockfile for a datadir without keys");
+    }
+
+    /// `verify` and `rewrap` parse, need a passphrase, and make the `ask` source prompt once.
+    #[test]
+    fn test_verify_and_rewrap_parse_and_need_a_passphrase() {
+        use crate::cli::Commands;
+
+        for (subcommand, once) in [("verify", true), ("rewrap", true), ("generate", false)] {
+            let args: &[&str] = if subcommand == "generate" {
+                &["telcoin-network", "keytool", "generate", "pop", "--address", "0"]
+            } else {
+                &["telcoin-network", "keytool", subcommand, "--datadir", "/tmp/unused"]
+            };
+            let cli = Cli::<NoArgs>::try_parse_from(args).expect("parses");
+            let Commands::Keytool(keytool) = &cli.command else {
+                panic!("expected a keytool command");
+            };
+            assert!(keytool.needs_passphrase(), "{subcommand}");
+            assert_eq!(keytool.asks_passphrase_once(), once, "{subcommand}");
+            let err = cli.resolve_bls_passphrase(None).expect_err("env source without a value");
+            assert!(err.to_string().contains("passphrase is required"), "{subcommand}: {err}");
         }
     }
 }

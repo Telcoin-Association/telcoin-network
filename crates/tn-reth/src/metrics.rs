@@ -52,7 +52,9 @@
 //! work the forwarder sheds to stay within its own bounds:
 //! `tn_reth.forwarded_batches_shed_total` and `tn_reth.forwarded_txns_abandoned_total`. Two more
 //! count the delivery feedback added for issue #1145:
-//! `tn_reth.forward_endpoints_demoted_total` and `tn_reth.forwarded_txns_requeued_total`. One
+//! `tn_reth.forward_endpoints_demoted_total` and `tn_reth.forwarded_txns_requeued_total`, and
+//! `tn_reth.forwarded_txns_requeue_refused_total` (labeled by `reason`, see [`RequeueRefusal`])
+//! counts the returns the worker's own pool refused. One
 //! further series, `tn_reth.forwarded_rejections_overridden_total`, is an integrity signal
 //! rather than a loss: it counts validator verdicts that contradicted each other on one
 //! forwarded transaction (issue #1167). See [`ForwarderMetrics`] for per-series semantics.
@@ -840,6 +842,7 @@ const FORWARDED_BATCHES_SHED: &str = "tn_reth.forwarded_batches_shed_total";
 const FORWARDED_TXNS_ABANDONED: &str = "tn_reth.forwarded_txns_abandoned_total";
 const FORWARD_ENDPOINTS_DEMOTED: &str = "tn_reth.forward_endpoints_demoted_total";
 const FORWARDED_TXNS_REQUEUED: &str = "tn_reth.forwarded_txns_requeued_total";
+const FORWARDED_TXNS_REQUEUE_REFUSED: &str = "tn_reth.forwarded_txns_requeue_refused_total";
 const FORWARDED_TXNS_QUEUED: &str = "tn_reth.forwarded_txns_queued_total";
 const FORWARDED_TXNS_DROPPED: &str = "tn_reth.forwarded_txns_dropped_total";
 const FORWARDED_REJECTIONS_OVERRIDDEN: &str = "tn_reth.forwarded_rejections_overridden_total";
@@ -852,11 +855,12 @@ const FORWARDED_REJECTIONS_OVERRIDDEN: &str = "tn_reth.forwarded_rejections_over
 /// not delivered, so `queued - dropped - abandoned` is the number a dashboard can trust as
 /// delivered (issue #1133). The accounting is per attempt: the pre-admission reasons
 /// (`EmptyCommittee`, `NoUsableEndpoint`, `BatchShed`) refuse the batch so the caller keeps
-/// its transactions and requeues them on a later build (issue #1132), while `Rejected` and
-/// `Unreached` happen after admission, when the transactions are already evicted as mined.
-/// A `Rejected` transaction is a final loss; an `Unreached` one got no verdict, so the task
-/// also returns it to the worker's own pool (issue #1145) and a later build repackages it
-/// into a fresh attempt.
+/// its transactions and requeues them on a later build (issue #1132), while `Rejected`,
+/// `Unconfirmed` and `Unreached` happen after admission, when the transactions are already
+/// evicted as mined. A `Rejected` transaction is a final loss; an `Unconfirmed` or `Unreached`
+/// one got no verdict, so the task also returns it to the worker's own pool (issue #1145) and a
+/// later build repackages it into a fresh attempt. A return the pool refuses is counted on
+/// `tn_reth.forwarded_txns_requeue_refused_total`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ForwardDropReason {
     /// The batch reached the forwarder with an empty committee or no advertised endpoint, so
@@ -880,6 +884,12 @@ pub(crate) enum ForwardDropReason {
     /// transaction was delivered, and the contradiction is surfaced on
     /// `tn_reth.forwarded_rejections_overridden_total`.
     Rejected,
+    /// One validator rejected the transaction, no second one confirmed or contradicted it, and
+    /// another validator answered that it could not judge it (a full pool, an internal error,
+    /// an inactive worker). The transaction went back to the pool. After eight such walks of one
+    /// transaction the next one counts it as `Rejected` instead. A sustained rate means the
+    /// committee's pools are full while one validator keeps rejecting.
+    Unconfirmed,
     /// The whole fallback chain was tried inside the transaction's budget and no validator
     /// accepted the connection or answered in time. Alertable on a sustained rate: the
     /// committee is unreachable from this node while it keeps accepting transactions.
@@ -893,11 +903,12 @@ impl ForwardDropReason {
     /// a new variant hits, and this list must be extended in the same edit - a variant
     /// missing here skips zero-registration silently, and the register-at-zero test cannot
     /// notice because it iterates this same list.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::EmptyCommittee,
         Self::NoUsableEndpoint,
         Self::BatchShed,
         Self::Rejected,
+        Self::Unconfirmed,
         Self::Unreached,
     ];
 
@@ -908,7 +919,31 @@ impl ForwardDropReason {
             Self::NoUsableEndpoint => "no_usable_endpoint",
             Self::BatchShed => "batch_shed",
             Self::Rejected => "rejected",
+            Self::Unconfirmed => "unconfirmed",
             Self::Unreached => "unreached",
+        }
+    }
+}
+
+/// Why the worker's own pool did not take back a forwarded transaction returned to it.
+///
+/// Labels `tn_reth.forwarded_txns_requeue_refused_total`, one series per reason, all registered
+/// at zero by [`ForwarderMetrics::init`]. A pool refusal is classified with the same
+/// [`HandoffDropReason`] mapping the retired-pool handoff uses, so the two read alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequeueRefusal {
+    /// The retained bytes no longer recover to a signed transaction.
+    Unrecoverable,
+    /// The pool refused the insert.
+    Pool(HandoffDropReason),
+}
+
+impl RequeueRefusal {
+    /// The `reason` label value this refusal records under.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Unrecoverable => "unrecoverable",
+            Self::Pool(reason) => reason.label(),
         }
     }
 }
@@ -934,9 +969,9 @@ impl ForwardDropReason {
 pub(crate) struct ForwarderMetrics;
 
 impl ForwarderMetrics {
-    /// Register every forwarder series (shed, abandoned, demoted, requeued, queued, one
-    /// dropped series per [`ForwardDropReason`], and the rejection-overridden series) with the
-    /// current recorder without recording an event.
+    /// Register every forwarder series (shed, abandoned, demoted, requeued, one requeue-refused
+    /// series per [`RequeueRefusal`], queued, one dropped series per [`ForwardDropReason`], and
+    /// the rejection-overridden series) with the current recorder without recording an event.
     ///
     /// Called from `WorkerRpcForwarder::new`, which runs at epoch start, long after the CLI
     /// installs the global recorder. The reason to register eagerly is the same one [`init`]
@@ -949,6 +984,12 @@ impl ForwarderMetrics {
         metrics::counter!(FORWARDED_TXNS_ABANDONED).increment(0);
         metrics::counter!(FORWARD_ENDPOINTS_DEMOTED).increment(0);
         metrics::counter!(FORWARDED_TXNS_REQUEUED).increment(0);
+        std::iter::once(RequeueRefusal::Unrecoverable)
+            .chain(HandoffDropReason::ALL.map(RequeueRefusal::Pool))
+            .for_each(|reason| {
+                metrics::counter!(FORWARDED_TXNS_REQUEUE_REFUSED, "reason" => reason.label())
+                    .increment(0);
+            });
         metrics::counter!(FORWARDED_TXNS_QUEUED).increment(0);
         ForwardDropReason::ALL.iter().for_each(|reason| {
             metrics::counter!(FORWARDED_TXNS_DROPPED, "reason" => reason.label()).increment(0);
@@ -991,6 +1032,17 @@ impl ForwarderMetrics {
     /// [`Self::record_txns_dropped`], whose transactions are the ones this requeue rescues.
     pub(crate) fn record_txns_requeued(count: u64) {
         metrics::counter!(FORWARDED_TXNS_REQUEUED).increment(count);
+    }
+
+    /// Count one forwarded transaction the worker's own pool refused to take back, labeled by
+    /// [`RequeueRefusal`]: a requeue after the forward got no verdict, or a retry after its
+    /// inclusion window passed.
+    ///
+    /// Each one is a transaction this node accepted and now holds nowhere, so a sustained rate
+    /// on `destination_full` or `spammer_exceeded_capacity` is alertable. `invalid` includes
+    /// transactions another submission already executed, which are not lost.
+    pub(crate) fn record_requeue_refused(reason: RequeueRefusal) {
+        metrics::counter!(FORWARDED_TXNS_REQUEUE_REFUSED, "reason" => reason.label()).increment(1);
     }
 
     /// Count transactions handed to the forwarder, before any admission decision.
@@ -1527,6 +1579,50 @@ mod tests {
                     reason.label()
                 );
             });
+    }
+
+    /// [`ForwarderMetrics::init`] must register one requeue-refused series per
+    /// [`RequeueRefusal`] at zero, and a recorded refusal must move only its own reason's series.
+    #[test]
+    fn test_requeue_refusals_register_at_zero_and_count_separately() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let reasons: Vec<RequeueRefusal> = std::iter::once(RequeueRefusal::Unrecoverable)
+            .chain(HandoffDropReason::ALL.map(RequeueRefusal::Pool))
+            .collect();
+
+        metrics::with_local_recorder(&recorder, ForwarderMetrics::init);
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        reasons.iter().for_each(|reason| {
+            assert!(
+                matches!(
+                    reason_series(&snapshot, FORWARDED_TXNS_REQUEUE_REFUSED, reason.label()),
+                    DebugValue::Counter(0)
+                ),
+                "reason {} must be registered at zero by init",
+                reason.label()
+            );
+        });
+
+        let full = RequeueRefusal::Pool(HandoffDropReason::DestinationFull);
+        metrics::with_local_recorder(&recorder, || {
+            ForwarderMetrics::record_requeue_refused(full);
+            ForwarderMetrics::record_requeue_refused(full);
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        reasons.iter().for_each(|reason| {
+            let expected = if *reason == full { 2 } else { 0 };
+            assert!(
+                matches!(
+                    reason_series(&snapshot, FORWARDED_TXNS_REQUEUE_REFUSED, reason.label()),
+                    DebugValue::Counter(count) if *count == expected
+                ),
+                "the {} series must read {expected}",
+                reason.label()
+            );
+        });
     }
 
     /// [`init`] must register the retired-pool moved series and one dropped series per

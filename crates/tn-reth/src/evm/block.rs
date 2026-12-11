@@ -98,8 +98,8 @@
 //! AND is stored as the block's `extra_data`, which is how the replay path (`context_for_block`)
 //! rebuilds the ctx from the sealed header — identical up to `gas_accumulator`, which is the live
 //! shared accumulator rather than header-derived (see the `evm/config.rs` module docs for the
-//! replay caveat and the `block.body.withdrawals` reconstruction follow-up). The RNG draw order
-//! inside the shuffle is consensus-critical: any refactor that reorders the draws selects a
+//! replay caveat and why the RPC serves no execution witness of a closing block). The RNG draw
+//! order inside the shuffle is consensus-critical: any refactor that reorders the draws selects a
 //! different committee.
 //!
 //! From the PREVRANDAO fork epoch onward the same epoch seed chain value also feeds each block's
@@ -197,14 +197,15 @@ pub struct TNBlockExecutionCtx {
     /// Whether this context re-executes a sealed block (`context_for_block`), as the RPC's
     /// traces and `debug_executionWitness` do, rather than executing the block being produced
     /// (`context_for_next_block`). The RPC's own uses of `context_for_next_block`
-    /// (`eth_simulateV1`, the pending block) never close an epoch.
+    /// (`eth_simulateV1`, the pending block) never close an epoch, and the RPC re-executes no
+    /// epoch-closing block (`crate::rpc_witness`).
     ///
     /// A replay publishes nothing to the node's operators: no epoch-close gas gauges or headroom
     /// warning (`crate::metrics::record_epoch_close_gas`) and no registry event logs
     /// ([`surface_system_call_logs`]). Those describe the node's own execution and were
-    /// published when the block was produced; an RPC client replaying a closing block would
-    /// otherwise overwrite the gauges operators alert on. Execution never reads this field, so
-    /// a replay computes the same block.
+    /// published when the block was produced; a replayed closing block would otherwise
+    /// overwrite the gauges operators alert on. Execution never reads this field, so a replay
+    /// computes the same block.
     pub replay: bool,
     /// Test-only slash injection for the epoch boundary, copied from the payload
     /// (`context_for_next_block`). Feeds the executor's `epoch_boundary_slashes` seam so a test

@@ -10,7 +10,9 @@ use alloy::consensus::{transaction::RlpEcdsaEncodableTx as _, Signed, TxLegacy};
 use jsonrpsee::{types::ErrorObject, Methods, MethodsError};
 use reth_primitives_traits::crypto::secp256k1::sign_message;
 use reth_rpc_eth_types::{EthApiError, RpcInvalidTransactionError};
-use reth_transaction_pool::{EthBlobTransactionSidecar, EthPoolTransaction as _};
+use reth_transaction_pool::{
+    EthBlobTransactionSidecar, EthPoolTransaction as _, TransactionOrigin,
+};
 use std::collections::BTreeSet;
 use tn_types::{EthSignature, SignableTransaction as _, TxKind};
 
@@ -25,7 +27,8 @@ fn forwarding_env(
     task_manager: &TaskManager,
     tmp_dir: &TempDir,
 ) -> eyre::Result<RethEnv> {
-    let tx_forward = TxForwardConfig { targets: Some(parse_forward_targets(targets)?), sanitize };
+    let tx_forward =
+        TxForwardConfig { targets: Some(parse_forward_targets(targets)?), sanitize, mirror: false };
     RethEnv::new_for_temp_chain_with_tx_forward(
         chain,
         tmp_dir.path(),
@@ -34,6 +37,40 @@ fn forwarding_env(
         reth_node_core::args::RpcServerArgs { rpc_tx_fee_cap: cap_wei, ..rpc_args },
         tx_forward,
     )
+}
+
+/// A temp env over `chain` that forwards submissions to `targets` with `--forward-txs-mirror`
+/// on.
+fn mirroring_env(
+    chain: Arc<RethChainSpec>,
+    targets: &str,
+    task_manager: &TaskManager,
+    tmp_dir: &TempDir,
+) -> eyre::Result<RethEnv> {
+    let tx_forward = TxForwardConfig {
+        targets: Some(parse_forward_targets(targets)?),
+        sanitize: false,
+        mirror: true,
+    };
+    RethEnv::new_for_temp_chain_with_tx_forward(
+        chain,
+        tmp_dir.path(),
+        task_manager,
+        None,
+        Default::default(),
+        tx_forward,
+    )
+}
+
+/// Wait up to five seconds for the mirror task to put `hash` into `pool`.
+async fn mirrored(pool: &WorkerTxPool, hash: B256) -> eyre::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while pool.get(&hash).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| eyre::eyre!("{hash} never reached the local pool"))
 }
 
 /// Worker `worker_id`'s production RPC server on `reth_env`, with its own pool.
@@ -205,6 +242,94 @@ async fn test_forwarded_tx_not_inserted_in_local_pool() -> eyre::Result<()> {
     assert_eq!(upstream.calls().len(), 1);
     assert_eq!(pool.pool_size().pending, 0);
     assert!(pool.get(&hash).is_none());
+    Ok(())
+}
+
+/// With `--forward-txs-mirror`, a transaction the upstream accepted lands in this worker's pool
+/// as a private transaction, so `eth_getTransactionByHash` and the `pending` nonce on this node
+/// see it before it executes. Both submission methods mirror; the upstream still receives each
+/// transaction exactly once.
+#[tokio::test]
+async fn test_mirror_inserts_private_after_upstream_accept() -> eyre::Result<()> {
+    let tmp_dir = TempDir::new()?;
+    let task_manager = TaskManager::default();
+    let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+    let mut factory = TransactionFactory::new();
+    let sender = factory.address();
+    let (raw, hash) = transfer(&chain, &mut factory, 21_000);
+    let (sync_raw, sync_hash) = transfer(&chain, &mut factory, 21_000);
+    // one reply for both calls is enough: the mirror recovers the bytes itself
+    let upstream = FakeUpstream::start(Reply::Hash(hash)).await?;
+    let reth_env = mirroring_env(chain, &upstream.url, &task_manager, &tmp_dir)?;
+    let (server, pool) = worker_server(&reth_env, &GasAccumulator::new(1), 0)?;
+    let methods = server.methods_by(|_| true);
+
+    let accepted: B256 = methods.call("eth_sendRawTransaction", rpc_params![raw]).await?;
+    assert_eq!(accepted, hash);
+    mirrored(&pool, hash).await?;
+
+    let pooled = pool.get(&hash).ok_or_else(|| eyre::eyre!("mirrored transaction missing"))?;
+    assert_eq!(pooled.origin, TransactionOrigin::Private);
+    let by_hash: Option<serde_json::Value> =
+        methods.call("eth_getTransactionByHash", rpc_params![hash]).await?;
+    let by_hash = by_hash.ok_or_else(|| eyre::eyre!("eth_getTransactionByHash returned null"))?;
+    assert_eq!(by_hash.get("blockNumber"), Some(&serde_json::Value::Null), "still pending");
+    let pending: U256 =
+        methods.call("eth_getTransactionCount", rpc_params![sender, "pending"]).await?;
+    assert_eq!(pending, U256::from(1));
+
+    // the sync method forwards, then waits for a receipt this idle chain never produces; the
+    // mirror copy starts as soon as the upstream accepts, before that wait
+    let sync_call = tokio::spawn({
+        let methods = methods.clone();
+        async move {
+            methods
+                .call::<_, serde_json::Value>("eth_sendRawTransactionSync", rpc_params![sync_raw])
+                .await
+        }
+    });
+    mirrored(&pool, sync_hash).await?;
+    sync_call.abort();
+    let pending: U256 =
+        methods.call("eth_getTransactionCount", rpc_params![sender, "pending"]).await?;
+    assert_eq!(pending, U256::from(2));
+    assert_eq!(upstream.calls().len(), 2, "each transaction is forwarded once");
+    Ok(())
+}
+
+/// With `--forward-txs-mirror`, a transaction the upstream refused, or that no target answered
+/// for, never reaches this node's pool: only an upstream acceptance starts the mirror copy.
+#[tokio::test]
+async fn test_mirror_skips_upstream_rejected() -> eyre::Result<()> {
+    let task_manager = TaskManager::default();
+    let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+    let mut factory = TransactionFactory::new();
+    let (raw, hash) = transfer(&chain, &mut factory, 21_000);
+    let refusing =
+        FakeUpstream::start(Reply::Error(ErrorObject::owned(-32000, "nonce too low", None::<()>)))
+            .await?;
+    let closed = crate::rpc_tx_forward::tests::closed_endpoint()?;
+
+    for target in [refusing.url.clone(), closed] {
+        let tmp_dir = TempDir::new()?;
+        let reth_env = mirroring_env(chain.clone(), &target, &task_manager, &tmp_dir)?;
+        let (server, pool) = worker_server(&reth_env, &GasAccumulator::new(1), 0)?;
+        let methods = server.methods_by(|_| true);
+
+        methods
+            .call::<_, B256>("eth_sendRawTransaction", rpc_params![raw.clone()])
+            .await
+            .expect_err("the upstream did not accept the transaction");
+        methods
+            .call::<_, serde_json::Value>("eth_sendRawTransactionSync", rpc_params![raw.clone()])
+            .await
+            .expect_err("the upstream did not accept the transaction");
+        // give a wrongly spawned insert time to land before checking it did not
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(pool.get(&hash).is_none(), "a refused transaction reached the pool");
+        assert_eq!(pool.pool_size().total, 0);
+    }
+    assert_eq!(refusing.calls().len(), 2);
     Ok(())
 }
 
