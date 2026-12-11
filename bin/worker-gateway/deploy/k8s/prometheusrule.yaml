@@ -50,13 +50,18 @@ spec:
               go to the next ready upstream.
         # Most worker forwards fail although a worker may be marked ready. This
         # catches the cycle where the healthcheck port answers and the RPC port
-        # does not (the upstream flaps between ready and not-ready faster than
-        # a scrape), and a gateway started with --upstream-failure-threshold 0,
-        # which never marks a worker not-ready from its forwards.
+        # does not: under light traffic the upstream is ready between the few
+        # forwards that fail, so a scrape usually reads the gauge as 1. It also
+        # catches a gateway started with --upstream-failure-threshold 0, which
+        # never marks a worker not-ready from its forwards. `unreachable` is any
+        # failure before the worker answered other than a timeout, including the
+        # gateway's own (its DNS lookup cap, or running out of file
+        # descriptors). `body_failed` is left out of the denominator because it
+        # is counted in addition to `forwarded` for the same request.
         - alert: WorkerGatewayWorkerForwardsFailing
           expr: |
             sum by (namespace, pod) (rate(tn_worker_gateway_routed_requests_total{route="worker", result=~"unreachable|timeout"}[5m]))
-              / sum by (namespace, pod) (rate(tn_worker_gateway_routed_requests_total{route="worker"}[5m]))
+              / sum by (namespace, pod) (rate(tn_worker_gateway_routed_requests_total{route="worker", result!="body_failed"}[5m]))
               > 0.5
           for: 10m
           labels:
@@ -65,7 +70,35 @@ spec:
             summary: "Most worker forwards from {{ $labels.pod }} fail"
             description: >-
               Over half of the requests {{ $labels.pod }} forwarded to workers
-              in the last 5 minutes failed to connect or timed out, for 10
+              in the last 5 minutes failed before the worker answered (a
+              connect error, a timeout or another transport error), for 10
               minutes. A firewall that drops the worker's RPC port but not the
               node's healthcheck port shows this way; see the README's
-              "Passive health on the RPC path".
+              "Passive health on the RPC path". The gateway's own failures
+              count too, so check its logs for DNS or file descriptor
+              exhaustion.
+        # Most worker forwards get an error status without a JSON-RPC body, or a
+        # status that cannot carry one. Any answer counts as a sign of life for
+        # passive health, so a worker behind a proxy or TLS terminator that
+        # answers 502 for it stays ready, and the alert above does not see it.
+        # A worker rate limiting the gateway (429), and client requests the
+        # worker refuses (a non-JSON Content-Type gets its 415), count here too.
+        - alert: WorkerGatewayWorkerErrorAnswers
+          expr: |
+            sum by (namespace, pod) (rate(tn_worker_gateway_routed_requests_total{route="worker", result="upstream_error"}[5m]))
+              / sum by (namespace, pod) (rate(tn_worker_gateway_routed_requests_total{route="worker", result!="body_failed"}[5m]))
+              > 0.5
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Most worker forwards from {{ $labels.pod }} get an error answer"
+            description: >-
+              Over half of the requests {{ $labels.pod }} forwarded to workers
+              in the last 5 minutes got an error status without a JSON-RPC body,
+              for 10 minutes. The worker stays ready, since any answer counts
+              as a sign of life. A proxy or TLS terminator in front of the
+              worker that cannot reach its RPC port shows this way, as do a
+              worker rate limiting the gateway (429) and clients sending
+              requests the worker refuses; the gateway logs the status of
+              these answers at warn, rate limited.

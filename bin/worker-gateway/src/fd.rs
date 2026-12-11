@@ -7,8 +7,6 @@
 //! ([`warn_on_budget`]); it never refuses to start over it. When descriptors do
 //! run out, an upstream connect fails with `EMFILE` or `ENFILE`, which
 //! [`is_exhausted`] recognises so passive health does not blame the worker.
-//! [`is_out_of_ports`] does the same for a connect that finds no free local
-//! port (`EADDRNOTAVAIL`).
 
 use tracing::{debug, warn};
 
@@ -101,21 +99,6 @@ pub(crate) fn is_exhausted(err: &(dyn std::error::Error + 'static)) -> bool {
         err.downcast_ref::<std::io::Error>()
             .and_then(std::io::Error::raw_os_error)
             .is_some_and(|code| code == EMFILE || code == ENFILE)
-    })
-}
-
-/// Whether `err` is, or was caused by, the gateway finding no free local port
-/// for an upstream connect (`EADDRNOTAVAIL`).
-///
-/// Every upstream connection takes an ephemeral port, and connections closed
-/// toward one worker hold theirs in `TIME_WAIT` for a while, so a burst of new
-/// connections can use up the range. The connect then fails like a worker
-/// whose port is closed, but it says nothing about the worker, so passive
-/// health skips it, as it skips [`is_exhausted`] (issue #1900).
-pub(crate) fn is_out_of_ports(err: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(err), |err| err.source()).any(|err| {
-        err.downcast_ref::<std::io::Error>()
-            .is_some_and(|err| err.kind() == std::io::ErrorKind::AddrNotAvailable)
     })
 }
 
@@ -234,21 +217,6 @@ mod tests {
         // so does a connect failure with no io cause
         assert!(!is_exhausted(&chain(None)));
         assert!(!is_exhausted(&chain(Some(io::Error::other("tls handshake failed")))));
-    }
-
-    /// As [`fd_exhaustion_is_not_the_workers_fault`], with the chain built by
-    /// hand; `EADDRNOTAVAIL` differs between Linux (99) and macOS (49), so the
-    /// test takes it from libc.
-    #[test]
-    fn local_port_exhaustion_is_not_the_workers_fault() {
-        let err = chain(Some(io::Error::from_raw_os_error(libc::EADDRNOTAVAIL)));
-        assert!(is_out_of_ports(&err), "EADDRNOTAVAIL is the gateway's own port range");
-        // a refused connect is the worker's port, and counts
-        let refused = chain(Some(io::Error::from_raw_os_error(libc::ECONNREFUSED)));
-        assert!(!is_out_of_ports(&refused));
-        assert!(!is_out_of_ports(&chain(None)));
-        // fd exhaustion is the other check's, not this one's
-        assert!(!is_out_of_ports(&chain(Some(io::Error::from_raw_os_error(EMFILE)))));
     }
 
     /// The raise sets the soft limit to what it reports, and when it fails (a

@@ -132,16 +132,23 @@ Alloy, ...), delete this file and point your scraper at that Service's
 
 `prometheusrule.yaml` uses the same Prometheus Operator CRDs as the ServiceMonitor.
 Prometheus loads it only if its `ruleSelector` matches the rule's labels, so add the label your Prometheus selects on (with kube-prometheus-stack, often `release: <helm release>`).
-It defines three alerts:
+It defines four alerts:
 
 | Alert | Severity | Fires when |
 |-------|----------|------------|
 | `WorkerGatewayNoReadyUpstream` | critical | Every worker of a replica has been not-ready (`tn_worker_gateway_upstream_ready` is `0` for all of them) for 2 minutes, so the replica answers every submission with `503` / `-32000`. |
 | `WorkerGatewayUpstreamNotReady` | warning | One worker has been not-ready for 10 minutes; submissions go to the next ready upstream. |
-| `WorkerGatewayWorkerForwardsFailing` | warning | Over half of a replica's forwards to workers failed to connect or timed out over 5 minutes, for 10 minutes. |
+| `WorkerGatewayWorkerForwardsFailing` | warning | Over half of a replica's forwards to workers failed before the worker answered (a connect error, a timeout or another transport error, the gateway's own included) over 5 minutes, for 10 minutes. |
+| `WorkerGatewayWorkerErrorAnswers` | warning | Over half of a replica's forwards to workers got an error status without a JSON-RPC body over 5 minutes, for 10 minutes. |
 
-The third alert covers what the readiness gauge can miss.
-When a firewall drops the worker's RPC port but not the node's healthcheck port, the upstream flips between ready and not-ready faster than a scrape, and with `--upstream-failure-threshold 0` it never leaves ready at all; in both cases most submissions fail while the gauge reads `1`.
+The last two alerts cover what the readiness gauge can miss.
+When a firewall drops the worker's RPC port but not the node's healthcheck port, the upstream cycles between ready and not-ready.
+Under light traffic it stays ready between the few requests that fail and is not-ready only for about two poll intervals after each run of them, so a scrape usually reads the gauge as `1` while nearly every submission fails.
+Under steady traffic it is not-ready most of the time, and the readiness alerts usually fire as well.
+With `--upstream-failure-threshold 0` it never leaves ready at all.
+A worker behind a proxy or TLS terminator that answers `502` for it also stays ready, because any answer counts as a sign of life; only `WorkerGatewayWorkerErrorAnswers` sees it.
+That alert also fires when the worker rate limits the gateway (`429`) or clients send requests the worker refuses, such as a `Content-Type` that is not JSON.
+`tn_worker_gateway_routed_requests_total` has no `upstream` label, so with several workers a single failing worker that takes only part of a replica's forwards can stay under either threshold.
 If you scrape without the Prometheus Operator, copy the `expr` lines into your own rule files.
 
 ## Autoscaling (HPA + prometheus-adapter)
