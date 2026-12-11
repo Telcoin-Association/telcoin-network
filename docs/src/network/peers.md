@@ -210,10 +210,11 @@ Every series below is exported under the `tn_network` prefix and carries a `netw
 | `discovery_peers` | Dial candidates held in the discovery pool, capped at 60. Persistently low means discovery is starved. |
 | `banned_peers` | Size of the temporary-ban cache, not the reputation-ban table. Rises during excess-peer churn. |
 | `peers_banned_total` | Cumulative reputation bans. This is the flow that matches the ban threshold; `banned_peers` is a different stock. |
+| `dial_backoff_peers` | Peers in the dial back-off ([Discovery](discovery.md)): their last dial failed, or a connection this node opened to them closed at once, within the last two minutes, and they have not connected since. |
 | `peer_penalties_total` | Penalties reported, labelled `severity` (`mild`, `medium`, `severe`, `fatal`), `class` (`load` or `protocol`), and `outcome` (`applied`, or `exempt` when the peer's trust basis suppressed the score change). Applied penalties are the leading indicator for bans. |
 | `connections_established_total` | Connections established, labelled `direction` with `in` or `out`. |
 | `connections_closed_total` | Connections closed, all directions. |
-| `dial_failures_total` | Failed dial attempts. |
+| `dial_failures_total` | Failed dial attempts. A dial refused by the dial back-off or the unlisted-validator rule sends nothing and is not counted. |
 | `inbound_connections_denied_total` | Inbound connections refused, counted once per refusal and labelled `stage` and `reason`. `stage` is `transport_cap` for a connection limit (`reason` `pending_incoming_limit`, `established_per_peer_limit`, `established_total_limit` or `other_limit`), `pre_auth` for `peer_manager_invalid_ip`, `authenticated_policy` for the other `peer_manager_*` reasons and the source admission reasons, and `unknown` for `reason` `unknown`. A sustained `pending_incoming_limit` rate means the pending ceiling is full. |
 | `listen_failures_total` | Failed inbound attempts that the peer manager observes, labelled `reason`: `peer_manager_local_peer`, `peer_manager_banned_peer`, `peer_manager_invalid_ip`, `peer_manager_closed_admission`, `peer_manager_public_share`, `peer_manager_public_peer_connections`, `other_behaviour_denied`, `transport`, `wrong_peer_id`, `local_peer_id` or `aborted`. Every reason is registered at zero. The `peer_manager_*` reasons also count in `inbound_connections_denied_total`. |
 | `closed_admission_denied_total` | Connections refused by Closed admission, labelled `direction` (`in` or `out`). Both directions are registered at zero. |

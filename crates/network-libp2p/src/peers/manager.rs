@@ -3,6 +3,7 @@
 use super::{
     admission::{AdmissionPolicy, AdmissionStatus},
     all_peers::AllPeers,
+    behavior::DiscoveryRefusal,
     cache::BannedPeerCache,
     peer::MAX_MULTIADDRS_PER_PEER,
     public_share::PublicConnectionShare,
@@ -68,6 +69,20 @@ const TRACKED_LOOKUP_INITIAL: Duration = Duration::from_secs(30);
 const TRACKED_LOOKUP_MAX: Duration = Duration::from_secs(30 * 60);
 /// Maximum tracked keys looked up per heartbeat, so a cold start spreads its queries over ticks.
 const TRACKED_LOOKUPS_PER_HEARTBEAT: usize = 16;
+/// How long discovery and the dials the peer manager did not request leave a peer alone after a
+/// dial to it failed, or after a connection this node opened to it closed within
+/// [`FRESH_CONNECTION_WINDOW`] (#1910).
+///
+/// The peer manager's own dials (bootstrap, trusted and committee dials) are not held, and a
+/// connection to the peer in either direction ends the back-off. Expiry runs on the heartbeat, so
+/// the back-off lasts up to one heartbeat longer.
+const DIAL_FAILURE_BACKOFF: Duration = Duration::from_secs(120);
+/// Peers held in the dial back-off at once. On overflow the oldest entry is released early.
+const MAX_DIAL_BACKOFF_PEERS: usize = 1024;
+/// An outbound connection that closes this soon after it was established backs its peer off as a
+/// failed dial would: a peer that admits only listed identities closes it right after the
+/// handshake.
+const FRESH_CONNECTION_WINDOW: Duration = Duration::from_secs(10);
 
 /// One bounded reconnect schedule per configured hub in this swarm.
 #[derive(Debug)]
@@ -394,6 +409,15 @@ pub(crate) struct PeerManager {
     /// These peers are not connected and reserved for dial attempts at heartbeat intervals if
     /// connections drop.
     discovery_peers: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Peers whose last dial failed, or whose last connection opened by this node closed within
+    /// [`FRESH_CONNECTION_WINDOW`], held for [`DIAL_FAILURE_BACKOFF`] or until they connect:
+    /// discovery does not offer them and a dial to them that the peer manager did not request is
+    /// refused before it sends anything, unless [`Self::exempt_from_dial_backoff`] (#1910).
+    dial_backoff: BannedPeerCache<PeerId>,
+    /// When the first open connection this node dialed to each peer was established, for
+    /// [`FRESH_CONNECTION_WINDOW`]. An entry lives while the peer is connected, so the map is
+    /// bounded by the connection limits.
+    outbound_established: HashMap<PeerId, Instant>,
     /// Whether this node's own BLS key sits in the current committee slot.
     ///
     /// Recomputed from the local BLS key on every committee update. A member expects every other
@@ -822,6 +846,8 @@ impl PeerManager {
             dial_requests: Default::default(),
             temporarily_banned,
             discovery_peers: Default::default(),
+            dial_backoff: BannedPeerCache::new(DIAL_FAILURE_BACKOFF, MAX_DIAL_BACKOFF_PEERS),
+            outbound_established: Default::default(),
             local_in_current_committee: false,
             put_record_windows: Default::default(),
             put_record_budget: PutRecordBudget::new(Instant::now()),
@@ -1173,6 +1199,8 @@ impl PeerManager {
 
         // update timestamps
         self.unban_temp_banned_peers();
+        self.dial_backoff.heartbeat();
+        self.metrics.set_dial_backoff_peers(self.dial_backoff.len());
 
         // Release expired rate budgets independently of connection lifetime.
         self.prune_rate_windows();
@@ -2790,6 +2818,104 @@ impl PeerManager {
             && self.has_valid_unbanned_ips(&info.addrs)
             && self.peers.can_dial(&info.peer_id)
             && scope.is_none_or(|authorized| authorized.contains(&info.peer_id))
+            && self.discovery_refusal(&info.peer_id).is_none()
+    }
+
+    /// Why discovery and Kademlia leave `peer_id` alone, or `None` when they may dial it (#1910).
+    ///
+    /// - [`DiscoveryRefusal::DialBackoff`]: its last dial failed, or its last connection this node
+    ///   opened closed at once, less than [`DIAL_FAILURE_BACKOFF`] ago, it has not connected since,
+    ///   and it is not exempt ([`Self::exempt_from_dial_backoff`]).
+    /// - [`DiscoveryRefusal::UnlistedValidator`]: see [`Self::is_unlisted_validator`].
+    ///
+    /// Applies to the discovery feed and heartbeat and to every dial the peer manager did not
+    /// request: Kademlia's query dials, the dial a request-response send or a stream open to a
+    /// peer that is not connected starts (vote requests, batch reports, certificate fetches), and
+    /// gossipsub's dials to explicit peers. It never applies to the peer manager's own dials:
+    /// committee, trusted and bootstrap dials go ahead.
+    pub(super) fn discovery_refusal(&self, peer_id: &PeerId) -> Option<DiscoveryRefusal> {
+        if self.dial_backoff.contains(peer_id) && !self.exempt_from_dial_backoff(peer_id) {
+            Some(DiscoveryRefusal::DialBackoff)
+        } else if self.is_unlisted_validator(peer_id) {
+            Some(DiscoveryRefusal::UnlistedValidator)
+        } else {
+            None
+        }
+    }
+
+    /// Whether this node's BLS key sits in the current or the next committee.
+    fn local_in_active_committee(&self) -> bool {
+        let [_, current, next] = self.peers.committee_slots();
+        self.local_bls_key.is_some_and(|key| current.contains(&key) || next.contains(&key))
+    }
+
+    /// Whether the dial back-off leaves `peer_id` out: the peer is one of this node's trusted,
+    /// bootstrap, explicit or launch peers, or this node is in the current or the next committee
+    /// and the peer is a member of a tracked committee slot.
+    ///
+    /// The back-off is for peers a node was not configured to reach. Its configured peers are the
+    /// ones it depends on most: an observer follows the network through them, and a back-off left
+    /// by one failed reconnect to a restarted hub would refuse its requests and sync streams to the
+    /// hub for minutes. A committee member also sends its vote requests, batch reports and
+    /// certificate fetches to every member whether or not they are connected, and the dials those
+    /// sends start are how it reconnects to a member mid-epoch, so a back-off left by an outage
+    /// would refuse them for minutes after the network recovered.
+    fn exempt_from_dial_backoff(&self, peer_id: &PeerId) -> bool {
+        self.peers.bls_for_peer(peer_id).is_some_and(|bls_key| {
+            self.pinned_peers.contains(&bls_key)
+                || self.admission_operator_peers.contains_key(&bls_key)
+                || (self.local_in_active_committee() && self.peers.is_committee_member(&bls_key))
+        })
+    }
+
+    /// Whether `peer_id` is a committee member this node has no reason to dial: this node is in
+    /// neither the current nor the next committee, and the peer's network identity belongs to a
+    /// member of a tracked committee slot (previous, current or next) that the operator did not
+    /// list as a trusted, bootstrap, explicit or launch peer.
+    ///
+    /// Validators commonly admit only each other and listed nodes, so such a dial from a public
+    /// node is dropped at their firewall, at a cost to both sides (#1910). A member's identity
+    /// is known from its cached record; one this node has never resolved is not recognised. A
+    /// node with no peers still reaches the committee through the dials the node makes at each
+    /// epoch start, which are its own requests and not held.
+    fn is_unlisted_validator(&self, peer_id: &PeerId) -> bool {
+        !self.local_in_active_committee()
+            && self.peers.bls_for_peer(peer_id).is_some_and(|bls_key| {
+                self.peers.is_committee_member(&bls_key)
+                    && !self.pinned_peers.contains(&bls_key)
+                    && !self.admission_operator_peers.contains_key(&bls_key)
+            })
+    }
+
+    /// Hold `peer_id` in the dial back-off, from now (#1910).
+    pub(super) fn back_off_dials(&mut self, peer_id: PeerId) {
+        debug!(target: "peer-manager", ?peer_id, "dial back-off");
+        self.dial_backoff.insert(peer_id);
+    }
+
+    /// A connection to `peer_id` was established, in either direction: the peer is reachable, so
+    /// its dial back-off ends. A connection this node opened that closes at once puts it back
+    /// ([`Self::record_peer_disconnected`]).
+    pub(super) fn record_peer_connected(&mut self, peer_id: &PeerId) {
+        self.dial_backoff.remove(peer_id);
+    }
+
+    /// Note that this node established an outbound connection to `peer_id`, unless one is already
+    /// open, so a close within [`FRESH_CONNECTION_WINDOW`] can back the peer off.
+    pub(super) fn record_outbound_established(&mut self, peer_id: PeerId) {
+        self.outbound_established.entry(peer_id).or_insert_with(Instant::now);
+    }
+
+    /// The last connection to `peer_id` closed: back the peer off when the connection this node
+    /// opened to it lasted less than [`FRESH_CONNECTION_WINDOW`].
+    pub(super) fn record_peer_disconnected(&mut self, peer_id: PeerId) {
+        if self
+            .outbound_established
+            .remove(&peer_id)
+            .is_some_and(|established| established.elapsed() < FRESH_CONNECTION_WINDOW)
+        {
+            self.back_off_dials(peer_id);
+        }
     }
 
     /// Process newly discovered peers for potential dial attempts.
@@ -2874,8 +3000,12 @@ impl PeerManager {
                 remaining = discovery_peers.len(),
                 "pruned excess discovery peers"
             );
-        } else if current_count < max_discovery_peers {
-            // emit discovery event to find closest peers
+        } else if current_count < max_discovery_peers && scope.is_none() {
+            // emit discovery event to find closest peers. Under effective Closed most peers a
+            // random lookup meets are outside the admitted set, so most of its dials would be
+            // refused, each one counted as a denial. The admitted peers are reached without it:
+            // the committee dials at each epoch start, and the dials the members' vote,
+            // certificate and batch traffic starts to a member that is not connected (#1910)
             debug!(target: "peer-manager", "discovery peers low");
             self.events.push_back(PeerEvent::Discovery);
         }
