@@ -890,7 +890,12 @@ impl PeerManager {
                     timestamp: tn_types::now(),
                     rpc: endpoint.rpc,
                 };
-                self.peers.retain_operator_peer(bls, info.pubkey.clone(), info.multiaddrs.clone());
+                let displaced = self.peers.retain_operator_peer(
+                    bls,
+                    info.pubkey.clone(),
+                    info.multiaddrs.clone(),
+                );
+                self.events.extend(displaced.map(PeerEvent::DisconnectPeer));
                 self.pinned_peers.insert(bls);
                 // Configured hubs are operator grants under closed connection admission.
                 self.admission_operator_peers.insert(bls, info.pubkey.clone().into());
@@ -965,7 +970,9 @@ impl PeerManager {
             })
             .collect();
         dials.into_iter().for_each(|(bls, id, info)| {
-            self.peers.retain_operator_peer(bls, info.pubkey, info.multiaddrs.clone());
+            let displaced =
+                self.peers.retain_operator_peer(bls, info.pubkey, info.multiaddrs.clone());
+            self.events.extend(displaced.map(PeerEvent::DisconnectPeer));
             self.dial_peer(id, info.multiaddrs, None);
         });
     }
@@ -2414,7 +2421,8 @@ impl PeerManager {
                     ?source,
                     "confirming self-advertised connected peer identity"
                 );
-                self.peers.upsert_peer(bls_key, info.pubkey, info.multiaddrs);
+                let displaced = self.peers.upsert_peer(bls_key, info.pubkey, info.multiaddrs);
+                self.events.extend(displaced.map(PeerEvent::DisconnectPeer));
                 // the record may carry a ban onto the connection that advertised it
                 let action = self.peers.ban_live_connection(&source);
                 self.apply_peer_action(source, action);
@@ -2528,7 +2536,8 @@ impl PeerManager {
             .get(&bls_key)
             .map(|info| (info.pubkey.clone(), info.multiaddrs.clone()));
         cached.into_iter().for_each(|(pubkey, multiaddrs)| {
-            self.peers.upsert_peer(bls_key, pubkey, multiaddrs);
+            let displaced = self.peers.upsert_peer(bls_key, pubkey, multiaddrs);
+            self.events.extend(displaced.map(PeerEvent::DisconnectPeer));
         });
     }
 
@@ -2638,7 +2647,9 @@ impl PeerManager {
                 .is_ok()
         });
         trace!(target: "peer-manager", ?bls_key, "adding known peer");
-        self.peers.upsert_peer(bls_key, info.pubkey.clone(), info.multiaddrs.clone());
+        let displaced =
+            self.peers.upsert_peer(bls_key, info.pubkey.clone(), info.multiaddrs.clone());
+        self.events.extend(displaced.map(PeerEvent::DisconnectPeer));
         self.known_peers.insert(bls_key, info);
         self.stub_records.remove(&bls_key);
         self.known_timestamps.insert(bls_key, timestamp);

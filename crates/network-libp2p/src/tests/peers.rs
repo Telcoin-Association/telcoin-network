@@ -487,7 +487,7 @@ fn test_upsert_peer_rotation_normalizes_carried_connected_status() {
         },
     );
 
-    all_peers.upsert_peer(bls, net2, vec![addr]);
+    let displaced = all_peers.upsert_peer(bls, net2, vec![addr]);
 
     // the carried record's Connected status described the old key's transport; it is
     // normalized to Disconnected (with the counter incremented) so the new identity is
@@ -497,6 +497,57 @@ fn test_upsert_peer_rotation_normalizes_carried_connected_status() {
     assert!(peer.can_dial());
     assert_eq!(all_peers.disconnected_peers, 1);
     assert_eq!(all_peers.banned_peers.total(), 0);
+
+    // the old key's connection is still open: it is handed back to be closed, and keeps an
+    // unidentified record so its close is tracked (issue #1924)
+    assert_eq!(displaced, Some(peer_id_1));
+    assert!(all_peers.bls_for_peer(&peer_id_1).is_none());
+    let old = all_peers.get_peer(&peer_id_1).expect("the old id keeps a record");
+    assert!(matches!(old.connection_status(), ConnectionStatus::Disconnecting { banned: false }));
+}
+
+#[test]
+fn test_upsert_peer_promotion_displaces_connected_previous_id() {
+    let mut all_peers = create_all_peers(None);
+    let (bls, net1, peer_id_1, net2, peer_id_2) = rotation_keys(36);
+    let addr = create_multiaddr(None);
+    let connected = |all_peers: &mut AllPeers, peer_id: &PeerId| {
+        all_peers.update_connection_status(
+            peer_id,
+            NewConnectionStatus::Connected {
+                multiaddr: create_multiaddr(None),
+                direction: ConnectionDirection::Incoming,
+            },
+        );
+    };
+
+    // both network keys are connected; the second one is still anonymous
+    all_peers.upsert_peer(bls, net1, vec![addr.clone()]);
+    connected(&mut all_peers, &peer_id_1);
+    connected(&mut all_peers, &peer_id_2);
+
+    let displaced = all_peers.upsert_peer(bls, net2, vec![addr]);
+
+    // the second id's own record is promoted and the first id's connection is handed back
+    assert_eq!(displaced, Some(peer_id_1));
+    assert_eq!(all_peers.bls_for_peer(&peer_id_2), Some(bls));
+    assert!(all_peers.is_peer_connected_or_disconnecting(&peer_id_1));
+    assert!(matches!(
+        all_peers.get_peer(&peer_id_2).map(Peer::connection_status),
+        Some(ConnectionStatus::Connected { .. })
+    ));
+}
+
+#[test]
+fn test_upsert_peer_rotation_without_live_connection_displaces_nothing() {
+    let mut all_peers = create_all_peers(None);
+    let (bls, net1, peer_id_1, net2, _) = rotation_keys(37);
+
+    assert_eq!(all_peers.upsert_peer(bls, net1.clone(), vec![]), None);
+    assert_eq!(all_peers.upsert_peer(bls, net1, vec![]), None, "a repeat upsert moves nothing");
+    assert_eq!(all_peers.upsert_peer(bls, net2, vec![]), None, "the first id has no connection");
+    assert!(all_peers.get_peer(&peer_id_1).is_none());
+    assert_eq!(all_peers.peers.len(), 1);
 }
 
 #[test]
@@ -524,7 +575,13 @@ fn test_upsert_peer_rotation_normalizes_carried_pending_ban_status() {
     // iff-invariant: the old peer id no longer resolves, the new one does, one confirmed record
     assert!(all_peers.bls_for_peer(&peer_id_1).is_none());
     assert_eq!(all_peers.bls_for_peer(&peer_id_2), Some(bls));
-    assert_eq!(all_peers.peers.len(), 1);
+    assert_eq!(all_peers.peers.len(), 2);
+    // the old id's connection is still closing: it keeps an unidentified record without the ban,
+    // which moved with the key (issue #1924)
+    assert!(matches!(
+        all_peers.peers.get(&PeerIdentity::Unidentified(peer_id_1)).map(Peer::connection_status),
+        Some(ConnectionStatus::Disconnecting { banned: false })
+    ));
 }
 
 #[test]
