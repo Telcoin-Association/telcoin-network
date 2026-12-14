@@ -4673,3 +4673,204 @@ async fn test_merge_of_banned_record_onto_closing_connection_completes_ban() {
     let peer = peer_manager.peers.get_peer(&p2).expect("promoted record");
     assert_matches!(peer.connection_status(), ConnectionStatus::Banned { .. });
 }
+
+/// How a pinned key's record reaches the node in the issue #1938 tests.
+#[derive(Clone, Copy, Debug)]
+enum PinnedRecordArrival {
+    /// `P2` pushes the record while the key's cached entry is still the operator's stub.
+    PushOverStub,
+    /// `P2` pushes a newer record after `P1` replaced the stub with its own signed record.
+    PushOverLearned,
+    /// A relayed or queried record names `P2`.
+    Relayed,
+}
+
+/// A pinned key outside the committee is reputation-banned under peer id `P1`, then its record
+/// binds it to a second peer id `P2` that is not yet bound to a key (issue #1938).
+///
+/// The key is pinned as a bootstrap peer when `bootstrap` is set, otherwise as an explicit peer.
+/// `P2` is connected when the record arrives, unless `p2_open` is unset: then it has already
+/// closed. A second banned peer shares `P1`'s IP, so the IP counts as banned only while the key's
+/// record counts it too. Returns the manager, `P2` and that IP.
+fn merge_banned_pinned_record(
+    bootstrap: bool,
+    arrival: PinnedRecordArrival,
+    p2_open: bool,
+) -> (PeerManager, PeerId, std::net::IpAddr) {
+    let mut peer_manager = create_test_peer_manager(None);
+    let bls = *BlsKeypair::generate(&mut StdRng::from_seed([38; 32])).public();
+    let banned_ip = std::net::IpAddr::from(Ipv4Addr::new(10, 0, 38, 1));
+
+    // the operator pins the key with `P1`'s network key; `P1` connects from `banned_ip`, and is
+    // banned for a protocol fault
+    let mut first = random_network_info();
+    first.timestamp = now() - 60;
+    let p1: PeerId = first.pubkey.clone().into();
+    if bootstrap {
+        peer_manager.add_bootstrap_peer(bls, first.clone());
+    } else {
+        peer_manager.add_known_peer(bls, first.clone());
+    }
+    assert!(peer_manager.register_peer_connection(
+        &p1,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(Some(banned_ip)) }
+    ));
+    if matches!(arrival, PinnedRecordArrival::PushOverLearned) {
+        peer_manager.add_self_advertised_peer(p1, bls, first);
+    }
+    peer_manager.process_penalty(p1, Penalty::Fatal);
+    peer_manager.register_disconnected(&p1);
+
+    // another banned peer on the same IP: with the key's record it makes the IP banned
+    let neighbor = PeerId::random();
+    assert!(peer_manager.register_peer_connection(
+        &neighbor,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(Some(banned_ip)) }
+    ));
+    peer_manager.process_penalty(neighbor, Penalty::Fatal);
+    peer_manager.register_disconnected(&neighbor);
+    assert!(peer_manager.peers.ip_banned(&banned_ip));
+
+    // `P2` connects anonymously from another address, and closes again unless `p2_open`
+    let second = random_network_info();
+    let p2: PeerId = second.pubkey.clone().into();
+    assert!(peer_manager.register_peer_connection(
+        &p2,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(None) }
+    ));
+    if !p2_open {
+        peer_manager.register_disconnected(&p2);
+    }
+    collect_all_events(&mut peer_manager);
+    match arrival {
+        PinnedRecordArrival::PushOverStub | PinnedRecordArrival::PushOverLearned => {
+            peer_manager.add_self_advertised_peer(p2, bls, second)
+        }
+        PinnedRecordArrival::Relayed => peer_manager.add_discovered_peer(bls, second),
+    }
+    assert_eq!(peer_manager.peer_to_bls(&p2), Some(bls), "P2 holds the key's record");
+    (peer_manager, p2, banned_ip)
+}
+
+/// A pinned key's banned record bound onto an open connection ends it, and the ban completes
+/// when the connection closes, for a bootstrap or explicit pin and a pushed or relayed record
+/// (issue #1938).
+#[tokio::test]
+async fn test_pinned_merge_of_banned_record_disconnects_open_connection() {
+    for bootstrap in [false, true] {
+        for arrival in [
+            PinnedRecordArrival::PushOverStub,
+            PinnedRecordArrival::PushOverLearned,
+            PinnedRecordArrival::Relayed,
+        ] {
+            let case = format!("bootstrap={bootstrap} {arrival:?}");
+            let (mut peer_manager, p2, banned_ip) =
+                merge_banned_pinned_record(bootstrap, arrival, true);
+
+            // the live connection is disconnected and its ban is pending
+            let events = collect_all_events(&mut peer_manager);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, PeerEvent::DisconnectPeer(id) if *id == p2))
+                    .count(),
+                1,
+                "{case}: the merged connection is closed once: {events:?}"
+            );
+            let status =
+                *peer_manager.peers.get_peer(&p2).expect("promoted record").connection_status();
+            assert!(
+                matches!(status, ConnectionStatus::Disconnecting { banned: true }),
+                "{case}: {status:?}"
+            );
+
+            // the close completes the ban, which counts the IP the key was banned from again
+            peer_manager.register_disconnected(&p2);
+            let events = collect_all_events(&mut peer_manager);
+            assert!(
+                events.iter().any(|event| matches!(event, PeerEvent::Banned(id) if *id == p2)),
+                "{case}: the completed ban is announced for P2: {events:?}"
+            );
+            let status =
+                *peer_manager.peers.get_peer(&p2).expect("promoted record").connection_status();
+            assert!(matches!(status, ConnectionStatus::Banned { .. }), "{case}: {status:?}");
+            assert!(peer_manager.peers.ip_banned(&banned_ip), "{case}: P1's IP is banned again");
+        }
+    }
+}
+
+/// A pinned key's banned record relayed onto a peer id whose connection has already closed is
+/// banned at once, and counts the IP the key was banned from again (issue #1938).
+#[tokio::test]
+async fn test_pinned_merge_of_banned_record_onto_closed_connection_bans_it() {
+    for bootstrap in [false, true] {
+        let (mut peer_manager, p2, banned_ip) =
+            merge_banned_pinned_record(bootstrap, PinnedRecordArrival::Relayed, false);
+
+        let events = collect_all_events(&mut peer_manager);
+        assert!(
+            events.iter().any(|event| matches!(event, PeerEvent::Banned(id) if *id == p2)),
+            "bootstrap={bootstrap}: the ban is announced for P2: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(event, PeerEvent::DisconnectPeer(id) if *id == p2)),
+            "bootstrap={bootstrap}: there is no connection to close: {events:?}"
+        );
+        let status =
+            *peer_manager.peers.get_peer(&p2).expect("promoted record").connection_status();
+        assert!(
+            matches!(status, ConnectionStatus::Banned { .. }),
+            "bootstrap={bootstrap}: {status:?}"
+        );
+        assert!(
+            peer_manager.peers.ip_banned(&banned_ip),
+            "bootstrap={bootstrap}: P1's IP is banned again"
+        );
+    }
+}
+
+/// A committee member's record takes the same cache path, but the membership pass forgives the
+/// carried ban before it is checked, so the open connection stays (issue #1938).
+#[tokio::test]
+async fn test_committee_merge_of_banned_record_keeps_open_connection() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let bls = *BlsKeypair::generate(&mut StdRng::from_seed([39; 32])).public();
+    peer_manager.update_committees(HashSet::new(), HashSet::from([bls]), HashSet::new());
+
+    // `P1` holds the member's record, which is banned. A penalty cannot ban a member, whose
+    // protocol scoring is exempt, so the record is banned directly: this pins the order of the
+    // cache path, where the membership pass must forgive the ban before the ban check sees it
+    let mut first = random_network_info();
+    first.timestamp = now() - 60;
+    let p1: PeerId = first.pubkey.clone().into();
+    peer_manager.add_discovered_peer(bls, first);
+    assert!(peer_manager.register_peer_connection(
+        &p1,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(None) }
+    ));
+    let _ = peer_manager.peers.update_connection_status(&p1, NewConnectionStatus::Banned);
+    peer_manager.register_disconnected(&p1);
+    assert!(peer_manager.peer_banned(&p1), "the member's record is banned");
+
+    // `P2` connects anonymously and a newer relayed record binds the member to it
+    let second = random_network_info();
+    let p2: PeerId = second.pubkey.clone().into();
+    assert!(peer_manager.register_peer_connection(
+        &p2,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(None) }
+    ));
+    collect_all_events(&mut peer_manager);
+    peer_manager.add_discovered_peer(bls, second);
+
+    assert_eq!(peer_manager.peer_to_bls(&p2), Some(bls), "P2 holds the member's record");
+    let events = collect_all_events(&mut peer_manager);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            PeerEvent::DisconnectPeer(id) | PeerEvent::Banned(id) if *id == p2
+        )),
+        "the forgiven member keeps its connection: {events:?}"
+    );
+    assert!(peer_manager.is_connected(&p2));
+    assert!(!peer_manager.peer_banned(&p2));
+}

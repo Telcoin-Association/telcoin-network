@@ -2424,7 +2424,7 @@ impl PeerManager {
                 let displaced = self.peers.upsert_peer(bls_key, info.pubkey, info.multiaddrs);
                 self.events.extend(displaced.map(PeerEvent::DisconnectPeer));
                 // the record may carry a ban onto the connection that advertised it
-                let action = self.peers.ban_live_connection(&source);
+                let action = self.peers.ban_carried_reputation(&source);
                 self.apply_peer_action(source, action);
             }
             () => {
@@ -2647,6 +2647,7 @@ impl PeerManager {
                 .is_ok()
         });
         trace!(target: "peer-manager", ?bls_key, "adding known peer");
+        let bound: PeerId = info.pubkey.clone().into();
         let displaced =
             self.peers.upsert_peer(bls_key, info.pubkey.clone(), info.multiaddrs.clone());
         self.events.extend(displaced.map(PeerEvent::DisconnectPeer));
@@ -2659,6 +2660,11 @@ impl PeerManager {
         // resolve its peer id immediately.
         let unban_actions = self.peers.apply_membership_if_committee(bls_key);
         self.apply_unban_actions(unban_actions);
+        // a record `upsert_peer` promoted over a banned one carries the score but not the ban:
+        // start or complete it. this runs after the membership pass, so a committee member it
+        // forgave is left alone (issue #1938)
+        let action = self.peers.ban_carried_reputation(&bound);
+        self.apply_peer_action(bound, action);
     }
 
     /// Find authorities for the epoch manager, upgrading configured dial hints to signed records.
