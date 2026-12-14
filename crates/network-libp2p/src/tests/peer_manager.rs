@@ -5033,3 +5033,188 @@ async fn test_self_advertised_record_onto_closed_source_bans_it() {
     assert!(matches!(status, ConnectionStatus::Banned { .. }), "{status:?}");
     assert!(peer_manager.peers.ip_banned(&banned_ip), "P1's IP is banned again");
 }
+
+/// Connect `peer` from `ip`, ban it for a protocol fault, and let its connection close.
+fn ban_from_ip(peer_manager: &mut PeerManager, peer: PeerId, ip: std::net::IpAddr) {
+    assert!(peer_manager.register_peer_connection(
+        &peer,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(Some(ip)) }
+    ));
+    peer_manager.process_penalty(peer, Penalty::Fatal);
+    peer_manager.register_disconnected(&peer);
+}
+
+/// A dial request queued before its peer was banned is refused when it leaves the queue. The
+/// record stays `Banned` with its IP counts, and the requests queued behind it are still served.
+#[tokio::test]
+async fn test_dial_queued_before_ban_is_refused() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let ip = std::net::IpAddr::from(Ipv4Addr::new(10, 0, 42, 1));
+    ban_from_ip(&mut peer_manager, PeerId::random(), ip);
+
+    // the target has closed, so a dial to it is queued
+    let target = PeerId::random();
+    assert!(peer_manager.register_peer_connection(
+        &target,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(Some(ip)) }
+    ));
+    peer_manager.register_disconnected(&target);
+    let (reply, mut result) = tokio::sync::oneshot::channel();
+    peer_manager.dial_peer(target, vec![create_multiaddr(Some(ip))], Some(reply));
+    let other = PeerId::random();
+    peer_manager.dial_peer(other, vec![create_multiaddr(None)], None);
+
+    // the target is banned while its request waits
+    peer_manager.process_penalty(target, Penalty::Fatal);
+    assert!(peer_manager.peers.ip_banned(&ip), "two banned peers ban the IP");
+
+    let next = peer_manager.next_dial_request().expect("the request behind it");
+    assert_eq!(next.peer_id, other);
+    assert!(peer_manager.next_dial_request().is_none());
+    assert_matches!(result.try_recv(), Ok(Err(NetworkError::DialBannedPeer(_))));
+    let status = *peer_manager.peers.get_peer(&target).expect("record").connection_status();
+    assert!(matches!(status, ConnectionStatus::Banned { .. }), "{status:?}");
+    assert!(peer_manager.peers.ip_banned(&ip), "the ban's IP counts are kept");
+}
+
+/// A banned record merged onto a record whose observed-IP set is already full still carries the
+/// IPs its ban counted, so the completed ban counts them again (issue #1938 review).
+#[tokio::test]
+async fn test_merge_onto_full_ip_set_keeps_banned_ips() {
+    for bootstrap in [false, true] {
+        let mut peer_manager = create_test_peer_manager(None);
+        let bls = *BlsKeypair::generate(&mut StdRng::from_seed([43; 32])).public();
+        let banned_ip = std::net::IpAddr::from(Ipv4Addr::new(10, 0, 43, 1));
+        let mut first = random_network_info();
+        first.timestamp = now() - 60;
+        let p1: PeerId = first.pubkey.clone().into();
+        if bootstrap {
+            peer_manager.add_bootstrap_peer(bls, first);
+        } else {
+            peer_manager.add_known_peer(bls, first);
+        }
+        ban_from_ip(&mut peer_manager, p1, banned_ip);
+        ban_from_ip(&mut peer_manager, PeerId::random(), banned_ip);
+        assert!(peer_manager.peers.ip_banned(&banned_ip));
+
+        // `P2` fills its observed-IP set from fresh addresses before its record arrives
+        let second = random_network_info();
+        let p2: PeerId = second.pubkey.clone().into();
+        let cap = crate::peers::peer::MAX_OBSERVED_IPS_PER_PEER;
+        for i in 0..cap {
+            let ip =
+                std::net::IpAddr::from(Ipv4Addr::new(10, 1, 43, u8::try_from(i).expect("cap")));
+            assert!(peer_manager.register_peer_connection(
+                &p2,
+                ConnectionType::IncomingConnection { multiaddr: create_multiaddr(Some(ip)) }
+            ));
+        }
+        collect_all_events(&mut peer_manager);
+        peer_manager.add_discovered_peer(bls, second);
+        assert_eq!(peer_manager.peer_to_bls(&p2), Some(bls));
+        let ips: Vec<_> =
+            peer_manager.peers.get_peer(&p2).expect("record").known_ip_addresses().collect();
+        assert_eq!(ips.len(), cap, "bootstrap={bootstrap}: the set stays within the cap");
+        assert!(ips.contains(&banned_ip), "bootstrap={bootstrap}: P1's IP is carried");
+
+        peer_manager.register_disconnected(&p2);
+        let events = collect_all_events(&mut peer_manager);
+        assert!(
+            events.iter().any(|event| matches!(event, PeerEvent::Banned(id) if *id == p2)),
+            "bootstrap={bootstrap}: {events:?}"
+        );
+        assert!(
+            peer_manager.peers.ip_banned(&banned_ip),
+            "bootstrap={bootstrap}: P1's IP is banned again"
+        );
+    }
+}
+
+/// A record that would move a committee member's network key under a key outside every
+/// committee is refused, on the cache path and on the self-advertised path, so the member's
+/// connection is not closed or banned for the other key's ban.
+#[tokio::test]
+async fn test_record_cannot_move_a_member_network_key() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let member_key = *BlsKeypair::generate(&mut StdRng::from_seed([44; 32])).public();
+    peer_manager.update_committees(HashSet::new(), HashSet::from([member_key]), HashSet::new());
+    let mut member = random_network_info();
+    member.timestamp = now() - 120;
+    let n: PeerId = member.pubkey.clone().into();
+    peer_manager.add_discovered_peer(member_key, member.clone());
+    assert_eq!(peer_manager.peer_to_bls(&n), Some(member_key));
+    assert!(peer_manager.register_peer_connection(
+        &n,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(None) }
+    ));
+
+    // a pinned key outside the committee, banned under `P1`
+    let pinned = *BlsKeypair::generate(&mut StdRng::from_seed([45; 32])).public();
+    let mut first = random_network_info();
+    first.timestamp = now() - 60;
+    let p1: PeerId = first.pubkey.clone().into();
+    peer_manager.add_bootstrap_peer(pinned, first);
+    ban_from_ip(&mut peer_manager, p1, std::net::IpAddr::from(Ipv4Addr::new(10, 0, 44, 1)));
+    // a key that is neither pinned nor in a committee
+    let unpinned = *BlsKeypair::generate(&mut StdRng::from_seed([46; 32])).public();
+    collect_all_events(&mut peer_manager);
+
+    let onto_member = |timestamp| NetworkInfo {
+        pubkey: member.pubkey.clone(),
+        multiaddrs: member.multiaddrs.clone(),
+        timestamp,
+        rpc: None,
+    };
+    peer_manager.add_discovered_peer(pinned, onto_member(now() - 30));
+    peer_manager.add_self_advertised_peer(n, pinned, onto_member(now() - 20));
+    peer_manager.add_self_advertised_peer(n, unpinned, onto_member(now() - 10));
+
+    assert_eq!(peer_manager.peer_to_bls(&n), Some(member_key), "the member keeps its binding");
+    let events = collect_all_events(&mut peer_manager);
+    assert!(
+        !events.iter().any(|event| matches!(event, PeerEvent::DisconnectPeer(id) if *id == n)),
+        "{events:?}"
+    );
+    assert!(peer_manager.is_connected(&n));
+    assert!(!peer_manager.peer_banned(&n));
+}
+
+/// A key pinned at runtime with `AddTrustedPeerAndDial` takes the same cache path: its banned
+/// record bound onto an open connection ends it, and the ban completes on close (issue #1938).
+#[tokio::test]
+async fn test_trusted_dial_pin_merge_of_banned_record_disconnects_open_connection() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let bls = *BlsKeypair::generate(&mut StdRng::from_seed([47; 32])).public();
+    let banned_ip = std::net::IpAddr::from(Ipv4Addr::new(10, 0, 47, 1));
+    let first = random_network_info();
+    let p1: PeerId = first.pubkey.clone().into();
+    let (reply, _result) = tokio::sync::oneshot::channel();
+    peer_manager.add_trusted_peer_and_dial(bls, first, reply);
+    ban_from_ip(&mut peer_manager, p1, banned_ip);
+    assert!(peer_manager.peer_banned(&p1), "operator trust does not exempt a protocol fault");
+    ban_from_ip(&mut peer_manager, PeerId::random(), banned_ip);
+    assert!(peer_manager.peers.ip_banned(&banned_ip));
+
+    let second = random_network_info();
+    let p2: PeerId = second.pubkey.clone().into();
+    assert!(peer_manager.register_peer_connection(
+        &p2,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(None) }
+    ));
+    collect_all_events(&mut peer_manager);
+    peer_manager.add_self_advertised_peer(p2, bls, second);
+    assert_eq!(peer_manager.peer_to_bls(&p2), Some(bls));
+    let events = collect_all_events(&mut peer_manager);
+    assert!(
+        events.iter().any(|event| matches!(event, PeerEvent::DisconnectPeer(id) if *id == p2)),
+        "{events:?}"
+    );
+
+    peer_manager.register_disconnected(&p2);
+    let events = collect_all_events(&mut peer_manager);
+    assert!(
+        events.iter().any(|event| matches!(event, PeerEvent::Banned(id) if *id == p2)),
+        "{events:?}"
+    );
+    assert!(peer_manager.peers.ip_banned(&banned_ip), "P1's IP is banned again");
+}
