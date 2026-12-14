@@ -4874,3 +4874,162 @@ async fn test_committee_merge_of_banned_record_keeps_open_connection() {
     assert!(peer_manager.is_connected(&p2));
     assert!(!peer_manager.peer_banned(&p2));
 }
+
+/// Answering a peer-exchange request disconnects the peer without a ban. When the peer's ban is
+/// already pending, the ban still completes on close: for a plain protocol fault, and for the ban
+/// a pinned key's record carried onto the connection (issue #1938).
+#[tokio::test]
+async fn test_peer_exchange_disconnect_keeps_pending_ban() {
+    // a protocol fault on an open connection
+    let mut peer_manager = create_test_peer_manager(None);
+    let peer = PeerId::random();
+    let ip = std::net::IpAddr::from(Ipv4Addr::new(10, 0, 38, 2));
+    assert!(peer_manager.register_peer_connection(
+        &peer,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(Some(ip)) }
+    ));
+    peer_manager.process_penalty(peer, Penalty::Fatal);
+    peer_manager.disconnect_peer(peer, false);
+    collect_all_events(&mut peer_manager);
+    peer_manager.register_disconnected(&peer);
+    let events = collect_all_events(&mut peer_manager);
+    assert!(
+        events.iter().any(|event| matches!(event, PeerEvent::Banned(id) if *id == peer)),
+        "{events:?}"
+    );
+    assert!(peer_manager.peer_banned(&peer));
+
+    // the ban a pinned key's record carried onto an open connection
+    let (mut peer_manager, p2, banned_ip) =
+        merge_banned_pinned_record(true, PinnedRecordArrival::Relayed, true);
+    peer_manager.disconnect_peer(p2, false);
+    collect_all_events(&mut peer_manager);
+    peer_manager.register_disconnected(&p2);
+    let events = collect_all_events(&mut peer_manager);
+    assert!(
+        events.iter().any(|event| matches!(event, PeerEvent::Banned(id) if *id == p2)),
+        "{events:?}"
+    );
+    let status = *peer_manager.peers.get_peer(&p2).expect("promoted record").connection_status();
+    assert!(matches!(status, ConnectionStatus::Banned { .. }), "{status:?}");
+    assert!(peer_manager.peers.ip_banned(&banned_ip), "P1's IP is banned again");
+}
+
+/// A record restored from the cache (`rebind_from_cache`) can merge a pinned key's banned record
+/// onto an open connection, like the cache path. Its connection is closed and the ban completes on
+/// close (issue #1938).
+///
+/// The restore merges only when the cached record and the peer store's binding name different
+/// network keys. Node startup pins every bootstrap key before it listens, so this order is built
+/// by hand: a restored record for network key `A`, then the key's own record for `B` while it is
+/// not yet pinned, which rebinds only the peer store, then the pin.
+#[tokio::test]
+async fn test_rebind_from_cache_bans_merged_record() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let bls = *BlsKeypair::generate(&mut StdRng::from_seed([40; 32])).public();
+    let banned_ip = std::net::IpAddr::from(Ipv4Addr::new(10, 0, 40, 1));
+
+    let mut info_a = random_network_info();
+    info_a.timestamp = now() - 120;
+    let p_a: PeerId = info_a.pubkey.clone().into();
+    peer_manager.add_restored_peer(bls, info_a.clone());
+
+    let mut info_b = random_network_info();
+    info_b.timestamp = now() - 60;
+    let p_b: PeerId = info_b.pubkey.clone().into();
+    assert!(peer_manager.register_peer_connection(
+        &p_b,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(Some(banned_ip)) }
+    ));
+    peer_manager.add_self_advertised_peer(p_b, bls, info_b);
+    assert_eq!(peer_manager.peer_to_bls(&p_b), Some(bls));
+    peer_manager.add_bootstrap_peer(bls, random_network_info());
+
+    // the key is banned under `B`; a second banned peer shares its IP
+    peer_manager.process_penalty(p_b, Penalty::Fatal);
+    peer_manager.register_disconnected(&p_b);
+    let neighbor = PeerId::random();
+    assert!(peer_manager.register_peer_connection(
+        &neighbor,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(Some(banned_ip)) }
+    ));
+    peer_manager.process_penalty(neighbor, Penalty::Fatal);
+    peer_manager.register_disconnected(&neighbor);
+    assert!(peer_manager.peers.ip_banned(&banned_ip));
+
+    // `A` connects and pushes the key's older record: it is stale against the cache, so the
+    // cached binding is restored, merging over `B`'s banned record
+    assert!(peer_manager.register_peer_connection(
+        &p_a,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(None) }
+    ));
+    collect_all_events(&mut peer_manager);
+    peer_manager.add_self_advertised_peer(p_a, bls, info_a);
+    assert_eq!(peer_manager.peer_to_bls(&p_a), Some(bls));
+    let events = collect_all_events(&mut peer_manager);
+    assert!(
+        events.iter().any(|event| matches!(event, PeerEvent::DisconnectPeer(id) if *id == p_a)),
+        "{events:?}"
+    );
+
+    peer_manager.register_disconnected(&p_a);
+    let events = collect_all_events(&mut peer_manager);
+    assert!(
+        events.iter().any(|event| matches!(event, PeerEvent::Banned(id) if *id == p_a)),
+        "{events:?}"
+    );
+    assert!(peer_manager.peers.ip_banned(&banned_ip), "B's IP is banned again");
+}
+
+/// A key's own record that binds it to a connection that has already closed, when the key is
+/// banned under another peer id, bans that peer id at once (issue #1938).
+#[tokio::test]
+async fn test_self_advertised_record_onto_closed_source_bans_it() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let bls = *BlsKeypair::generate(&mut StdRng::from_seed([41; 32])).public();
+    let banned_ip = std::net::IpAddr::from(Ipv4Addr::new(10, 0, 41, 1));
+
+    let mut first = random_network_info();
+    first.timestamp = now() - 60;
+    let p1: PeerId = first.pubkey.clone().into();
+    assert!(peer_manager.register_peer_connection(
+        &p1,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(Some(banned_ip)) }
+    ));
+    peer_manager.add_self_advertised_peer(p1, bls, first);
+    peer_manager.process_penalty(p1, Penalty::Fatal);
+    peer_manager.register_disconnected(&p1);
+    let neighbor = PeerId::random();
+    assert!(peer_manager.register_peer_connection(
+        &neighbor,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(Some(banned_ip)) }
+    ));
+    peer_manager.process_penalty(neighbor, Penalty::Fatal);
+    peer_manager.register_disconnected(&neighbor);
+    assert!(peer_manager.peers.ip_banned(&banned_ip));
+
+    // `P2` connects and closes before its record is processed
+    let second = random_network_info();
+    let p2: PeerId = second.pubkey.clone().into();
+    assert!(peer_manager.register_peer_connection(
+        &p2,
+        ConnectionType::IncomingConnection { multiaddr: create_multiaddr(None) }
+    ));
+    peer_manager.register_disconnected(&p2);
+    collect_all_events(&mut peer_manager);
+    peer_manager.add_self_advertised_peer(p2, bls, second);
+    assert_eq!(peer_manager.peer_to_bls(&p2), Some(bls));
+
+    let events = collect_all_events(&mut peer_manager);
+    assert!(
+        events.iter().any(|event| matches!(event, PeerEvent::Banned(id) if *id == p2)),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(event, PeerEvent::DisconnectPeer(id) if *id == p2)),
+        "{events:?}"
+    );
+    let status = *peer_manager.peers.get_peer(&p2).expect("promoted record").connection_status();
+    assert!(matches!(status, ConnectionStatus::Banned { .. }), "{status:?}");
+    assert!(peer_manager.peers.ip_banned(&banned_ip), "P1's IP is banned again");
+}

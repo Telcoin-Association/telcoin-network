@@ -300,8 +300,12 @@ impl AllPeers {
         // bookkeeping. Otherwise a banned peer could shed its ban by reconnecting anonymously under
         // a fresh network key before its kad record arrives (issue #998). the displaced record's
         // observed IPs move with its reputation, so the ban the promoted record completes on close
-        // counts them again after the release below. the caller starts or completes that ban with
-        // [`Self::ban_carried_reputation`] (issues #1925, #1938).
+        // counts them again after the release below. the manager's record paths (a self-advertised
+        // record, the cache path and `rebind_from_cache`) then start or complete that ban with
+        // [`Self::ban_carried_reputation`] (issues #1925, #1938). the other callers do not: a
+        // configured hub's binding cannot move to another network key (the manager's
+        // `trusted_binding_matches`), and the committee pass re-inserts only keys with no
+        // `Confirmed` record, so neither displaces one.
         let mut migrated = self.peers.remove(&current);
         if let (Some(promoted), Some(displaced)) = (migrated.as_mut(), rotated.as_ref()) {
             // a promoted record that is already `Banned` is counted in `banned_peers` with its own
@@ -834,12 +838,25 @@ impl AllPeers {
     }
 
     /// Handle transition to Disconnecting state
+    ///
+    /// A disconnect never lifts a ban: a record that is `Banned` keeps its status and its
+    /// `banned_peers` counts, and a ban pending on a closing connection stays pending. Otherwise
+    /// a peer whose ban is pending could cancel it by sending a peer-exchange request before its
+    /// connection closes, since the request is answered with an ordinary disconnect. Bans are
+    /// lifted only through [`Self::handle_unbanned_transition`].
     fn handle_disconnecting_transition(
         &mut self,
         peer_id: &PeerId,
         current_state: ConnectionStatus,
         banned: bool,
     ) -> PeerAction {
+        if current_state.is_banned() {
+            debug!(target: "peer-manager", ?peer_id, "disconnecting a banned peer leaves it banned");
+            return PeerAction::NoAction;
+        }
+        let banned =
+            banned || matches!(current_state, ConnectionStatus::Disconnecting { banned: true });
+
         // set the peer to disconnecting state
         let id = self.identity_for(peer_id);
         if let Some(peer) = self.peers.get_mut(&id) {
@@ -851,10 +868,6 @@ impl AllPeers {
                 // if the peer was previously disconnected and is now being disconnected,
                 // decrease the disconnected_peers counter
                 self.disconnected_peers = self.disconnected_peers.saturating_sub(1);
-            }
-            ConnectionStatus::Banned { .. } => {
-                // banned peers should already be disconnected
-                bounded_error!(PeerState, target: "peer-manager", ?peer_id, "disconnecting from a banned peer - banned peer should already be disconnected");
             }
             ConnectionStatus::Connected { .. } | ConnectionStatus::Dialing { .. } => {
                 // support discovery with peer exchange if the target number of peers is reached

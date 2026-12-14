@@ -2509,7 +2509,8 @@ impl PeerManager {
     /// cached network key derives `source`. A sender can therefore only restore the binding the
     /// cache already holds, never bind a key to another peer id. The cached record and its
     /// timestamp are not changed, so freshness ordering is unchanged. Committee membership is
-    /// then applied as on the cache path.
+    /// then applied, and a ban the restored record carries is started or completed, as on the
+    /// cache path.
     fn rebind_from_cache(&mut self, bls_key: BlsPublicKey, source: PeerId) {
         let restore = self.peers.bls_for_peer(&source).is_none()
             && !self.stub_records.contains(&bls_key)
@@ -2522,6 +2523,9 @@ impl PeerManager {
             self.upsert_cached(bls_key);
             let unban_actions = self.peers.apply_membership_if_committee(bls_key);
             self.apply_unban_actions(unban_actions);
+            // the restored binding can merge over a banned record, as on the cache path
+            let action = self.peers.ban_carried_reputation(&source);
+            self.apply_peer_action(source, action);
         }
     }
 
