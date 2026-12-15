@@ -14,13 +14,16 @@
 //! ([`KeyConfig::remove_rewrap_backup`]).
 
 use crate::{
-    TelcoinDirs, BLS_KEYFILE, BLS_WRAPPED_KEYFILE, BLS_WRAPPED_KEYFILE_BACKUP,
+    locked::LockedBox, TelcoinDirs, BLS_KEYFILE, BLS_WRAPPED_KEYFILE, BLS_WRAPPED_KEYFILE_BACKUP,
     PRIMARY_NETWORK_SEED_FILE, WORKER_NETWORK_SEED_FILE,
 };
 // A dependency only for its `zeroize` feature, which clears the expanded AES round-key
 // schedule (invertible back to the wrapping key) when the cipher objects below drop.
 use aes as _;
 use aes_gcm_siv::{aead::Aead as _, Aes256GcmSiv, Key, KeyInit, Nonce};
+// A dependency only for its `zeroize` feature, which lets `generate_network_keypair` clear the
+// hasher that held the BLS signature the network secret is hashed from.
+use blake3 as _;
 use pbkdf2::pbkdf2_hmac;
 use rand::{rngs::StdRng, Rng as _, SeedableRng};
 use sha2::Sha256;
@@ -29,7 +32,7 @@ use tn_types::{
     construct_proof_of_possession_message, Address, BlsKeypair, BlsPublicKey, BlsSignature,
     BlsSigner, DefaultHashFunction, NetworkKeypair, NetworkPublicKey, Signer, WorkerId,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// The work factor for PBKDF2 is implemented through an iteration count, which is based on the
 /// internal hashing algorithm used. HMAC-SHA-256 is widely supported and is recommended by NIST.
@@ -289,6 +292,10 @@ fn wrapped_keyfile_digest(contents: &str) -> [u8; 32] {
 }
 
 /// Private key material and derivation inputs shared by a key manager.
+///
+/// Kept in a [`LockedBox`]: on pages of its own, locked into RAM and left out of core dumps, and
+/// cleared when the last [`KeyConfig`] drops (issue #1732). Both keypairs store their secrets
+/// inline (blst's scalar and ed25519-dalek's `SigningKey`), so the secrets are on those pages.
 struct KeyConfigInner {
     /// DO NOT expose the private key to other code. Tests provide their own primary key.
     /// Use the BlsSigner trait for signing for the primary.
@@ -333,7 +340,7 @@ impl std::fmt::Debug for KeyConfigInner {
 /// does NOT need to be stored on disk or otherwise saved.
 #[derive(Debug, Clone)]
 pub struct KeyConfig {
-    inner: Arc<KeyConfigInner>,
+    inner: Arc<LockedBox<KeyConfigInner>>,
 }
 
 impl KeyConfig {
@@ -497,13 +504,13 @@ impl KeyConfig {
         let primary_network_keypair =
             Self::generate_network_keypair(&primary_keypair, &primary_seed);
         Ok(Self {
-            inner: Arc::new(KeyConfigInner {
+            inner: Arc::new(LockedBox::new(KeyConfigInner {
                 primary_keypair,
                 primary_network_keypair,
                 worker_network_seed: worker_seed,
                 bls_key_cleartext,
                 wrapped_keyfile_digest,
-            }),
+            })),
         })
     }
 
@@ -737,13 +744,13 @@ impl KeyConfig {
             worker_seed,
         )?;
         Ok(Self {
-            inner: Arc::new(KeyConfigInner {
+            inner: Arc::new(LockedBox::new(KeyConfigInner {
                 primary_keypair,
                 primary_network_keypair,
                 worker_network_seed: worker_seed.to_string(),
                 bls_key_cleartext,
                 wrapped_keyfile_digest: None,
-            }),
+            })),
         })
     }
 
@@ -752,13 +759,13 @@ impl KeyConfig {
         let primary_network_keypair =
             Self::generate_network_keypair(&primary_keypair, "primary network keypair");
         Self {
-            inner: Arc::new(KeyConfigInner {
+            inner: Arc::new(LockedBox::new(KeyConfigInner {
                 primary_keypair,
                 primary_network_keypair,
                 worker_network_seed: "worker network keypair".to_string(),
                 bls_key_cleartext: false,
                 wrapped_keyfile_digest: None,
-            }),
+            })),
         }
     }
 
@@ -831,11 +838,23 @@ impl KeyConfig {
 
     /// Derive a NetworkKeypair from a BLS signature, seed string and [DefaultHashFunction].
     /// This is deterministic for a given keypair and seed_str.
+    ///
+    /// The signature over the seed determines the network secret, so the copies of it and of the
+    /// secret that this function owns are cleared before it returns (issue #1732).
     fn generate_network_keypair(primary_keypair: &BlsKeypair, seed_str: &str) -> NetworkKeypair {
+        let signature = Zeroizing::new(primary_keypair.sign(seed_str.as_bytes()).to_bytes());
         let mut hasher = DefaultHashFunction::new();
-        hasher.update(&primary_keypair.sign(seed_str.as_bytes()).to_bytes());
-        let hash = hasher.finalize();
-        NetworkKeypair::ed25519_from_bytes(hash.as_bytes()[0..32].to_vec())
+        hasher.update(signature.as_slice());
+        // The first 32 bytes of the extended output are the hash `finalize` returns. Reading them
+        // straight into a cleared buffer leaves no uncleared copy of the secret.
+        let mut secret = Zeroizing::new([0_u8; 32]);
+        let mut output = hasher.finalize_xof();
+        output.fill(secret.as_mut_slice());
+        // the hasher's buffer and the output's last block still hold the end of the signature
+        output.zeroize();
+        hasher.zeroize();
+        // `ed25519_from_bytes` clears the buffer it is given, and `secret` is cleared on drop
+        NetworkKeypair::ed25519_from_bytes(secret.as_mut_slice())
             .expect("invalid network key bytes")
     }
 }
@@ -1387,6 +1406,67 @@ mod tests {
             rendered.contains(&ed25519_public_rendered(config.primary_network_keypair())),
             "primary network public key should still be shown: {rendered}"
         );
+    }
+
+    /// Pin the network key derivation to known answers, recorded from the derivation before it
+    /// cleared its intermediate copies (issue #1732). Network public keys are advertised peer
+    /// identities, so a change in the derivation would change every node's PeerIds.
+    #[test]
+    fn network_keypair_derivation_known_answers() {
+        let keypair = BlsKeypair::from_bytes(&[0x2a_u8; 32]).expect("valid scalar");
+        for (seed, expected) in [
+            (
+                "primary network keypair",
+                "c05d3bf6a02e31d1d6b13fb45e31dbfe91b3aa3826e2b4ef04407b7ab2a08bbd",
+            ),
+            (
+                "worker network keypair",
+                "1014dad17897bfb7de0d4f0f08fde72277ab2caa302dbf83cebc33415cc74553",
+            ),
+            (
+                "worker network keypair 1",
+                "d81d165f3c95c5c37a825f45ff3b01643dc6f11bd7c1007e128d052f5521adc5",
+            ),
+        ] {
+            let network: libp2p::identity::ed25519::Keypair =
+                KeyConfig::generate_network_keypair(&keypair, seed)
+                    .try_into()
+                    .expect("network keypairs are ed25519");
+            assert_eq!(hex::encode(network.public().to_bytes()), expected, "seed {seed:?}");
+        }
+    }
+
+    /// The key holder lives on pages of its own and is cleared when the last [`KeyConfig`]
+    /// drops (issue #1732): both keypairs sit inside those pages while the holder is live, the
+    /// holder outlives a dropped clone, and every byte of the pages is zero once it drops.
+    #[cfg(unix)]
+    #[test]
+    fn key_holder_is_cleared_on_drop() {
+        let config = KeyConfig::new_with_testing_key(random_keypair());
+        drop(config.clone());
+        let holder = Arc::try_unwrap(config.inner).expect("the last KeyConfig owns the holder");
+
+        let pages = holder.pages().expect("the key holder is on pages of its own");
+        let within_pages =
+            |start: usize, size: usize| pages.start <= start && start + size <= pages.end;
+        assert!(
+            within_pages(
+                std::ptr::from_ref(&holder.primary_keypair) as usize,
+                std::mem::size_of::<BlsKeypair>()
+            ),
+            "the BLS keypair is on the holder's pages"
+        );
+        assert!(
+            within_pages(
+                std::ptr::from_ref(&holder.primary_network_keypair) as usize,
+                std::mem::size_of::<NetworkKeypair>()
+            ),
+            "the network keypair is on the holder's pages"
+        );
+
+        let bytes = holder.into_cleared_bytes();
+        assert_eq!(bytes.len(), pages.len());
+        assert!(bytes.iter().all(|byte| *byte == 0), "every byte of the pages is cleared");
     }
 
     /// Worker 0 must keep the legacy bare-seed derivation (its PeerId is advertised on-chain),

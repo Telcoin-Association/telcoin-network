@@ -74,6 +74,8 @@ Networks where one operator runs every validator, such as a single-host test net
 
 The current CLI stores the BLS12-381 key in `node-keys/bls.kw` when a passphrase is used. The file uses AES-256-GCM-SIV with PBKDF2-HMAC-SHA256. The node decrypts the key into process memory to sign consensus messages.
 
+The node keeps the decrypted key, and the network keys derived from it, on memory pages of their own. The pages are locked into RAM so they are not written to swap, on Linux they are left out of core dumps, and they are cleared before they are released. At startup the node also turns off core dumps for the whole process, and on Linux it marks itself non-dumpable: processes running as the same user can no longer attach a debugger or read its memory or its private `/proc/<pid>` files (`environ`, `maps`, `fd` and others); root still can. So the node leaves no core file when it crashes, and tools such as `gdb -p`, `strace -p`, `perf`, `lsof -p` and `pmap` need root. Locking the key takes one page of the locked-memory limit. If the limit leaves no room, the node writes `WARNING: could not lock the node's keys into memory` to stderr at startup, before logging starts (under systemd it is in the journal), and runs with the key unlocked. If you see it, raise `RLIMIT_MEMLOCK` (`LimitMEMLOCK=` in a systemd unit, `--ulimit memlock` for a container). Other copies of key material are not on the locked pages and can still be written to swap: the networking library's copies of the network keys, and short-lived copies made while the key is read. The process-wide settings keep them out of core dumps.
+
 For production today:
 
 - use `credential` (systemd `LoadCredentialEncrypted=`), `env`, `stdin`, or `ask` passphrase mode and never use `no-passphrase`;

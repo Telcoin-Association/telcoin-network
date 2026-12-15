@@ -1323,6 +1323,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 dependencies = [
  "serde",
+ "zeroize",
 ]
 
 [[package]]
@@ -1771,6 +1772,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -9779,6 +9781,7 @@ dependencies = [
  "aes",
  "aes-gcm-siv",
  "backoff",
+ "blake3",
  "bs58",
  "eyre",
  "hex",
@@ -10314,6 +10317,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber 0.3.23",
  "url",
+ "zeroize",
 ]
 
 [[package]]

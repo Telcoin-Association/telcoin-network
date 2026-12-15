@@ -37,6 +37,8 @@ secp256k1 = { workspace = true }
 libp2p = { workspace = true, features = ["serde"] }
 bs58 = { workspace = true }
 blake3 = { workspace = true }
+# Clears key generation input on drop.
+zeroize = { workspace = true }
 blst = { workspace = true, features = ["serde"] }
 alloy = { workspace = true, features = ["genesis"] }
 hex = { workspace = true }
