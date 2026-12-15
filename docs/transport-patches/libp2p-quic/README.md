@@ -217,6 +217,34 @@ uploaded as CI artifacts. The Linux positive control recorded handshake and
 application traffic-secret labels and confirmed deletion of the file. This PR
 does not enable production key logging.
 
+## Key exchange enforcement
+
+The node reads the key exchange group of every completed QUIC handshake, inbound
+and outbound, from the rustls handshake data that the carried `quinn-proto`
+patch exposes as `negotiated_key_exchange_group`. The transport reports the
+group on the `tn_network.key_exchange_negotiated_total{network, group}` counter
+and in its `QUIC handshake complete` log line. The expected value is
+`X25519MLKEM768`. `X25519`, `secp256r1`, `secp384r1` or `none` mean that the
+peer negotiated a classical group, which a harvest-now, decrypt-later attacker
+can break later.
+
+The `require_post_quantum_key_exchange` key of the node's QUIC config refuses
+every connection whose handshake negotiated another group. The transport sends
+`CONNECTION_CLOSE` with the application error code `0x4b58` and the reason
+`post-quantum key exchange required`, and the handshake fails with
+`KeyExchangeDowngrade`. The key defaults to `false`. Rollout: deploy with the
+default, watch the counter until every peer reports `X25519MLKEM768`, then set
+the key to `true` on every node. A peer on an older release still offers the
+hybrid group first, so it keeps connecting under the strict policy. Only a peer
+whose TLS stack has no ML-KEM is refused.
+
+The check runs after the TLS handshake. A classical-only peer spends one
+handshake before the node refuses it, and it cannot read or write application
+data. rustls resumes sessions in `psk_dhe_ke` mode only, so a resumed
+connection reports the group of its own fresh key share. The libp2p TLS client
+config still offers the classical groups after the hybrid group. Removing them
+from the offer is the follow-up of issue #1941 (option a).
+
 ## Required gate and evidence
 
 The reusable [transport workflow](../../../.github/workflows/transport-patches.yaml)

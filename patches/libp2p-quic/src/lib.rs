@@ -69,7 +69,7 @@ mod transport;
 
 use std::net::SocketAddr;
 
-pub use config::Config;
+pub use config::{Config, KeyExchangeObserver};
 pub use connection::{Connecting, Connection, Stream};
 pub use incoming::{IncomingOutcome, IncomingStats};
 pub use provider::Provider;
@@ -103,6 +103,13 @@ pub enum Error {
     /// Error when holepunching for a remote is already in progress
     #[error("Already punching hole for {0}).")]
     HolePunchInProgress(SocketAddr),
+
+    /// The TLS handshake negotiated a key exchange group other than the
+    /// X25519MLKEM768 hybrid while [`Config::require_post_quantum_key_exchange`]
+    /// is set. The connection was closed. `None`: quinn exposed no rustls
+    /// handshake data for it.
+    #[error("Key exchange downgrade: the handshake negotiated {0:?} instead of X25519MLKEM768.")]
+    KeyExchangeDowngrade(Option<quinn::rustls::NamedGroup>),
 }
 
 /// Dialing a remote peer failed.

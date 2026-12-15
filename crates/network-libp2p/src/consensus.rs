@@ -426,6 +426,30 @@ fn established_connection_bounds(budget: Option<SwarmNetworkBudget>) -> (u32, u3
     })
 }
 
+/// Count a completed QUIC handshake under the TLS key exchange group it negotiated.
+///
+/// The transport reports every handshake, inbound and outbound, before its post-quantum
+/// policy decides whether the connection stays open. A classical group that strict mode then
+/// refuses still counts, so the metric shows what peers offer, not only what the node keeps.
+/// `None` means quinn exposed no handshake data for the connection.
+fn observe_key_exchange(metrics: &SwarmMetrics, peer: &PeerId, group: Option<rustls::NamedGroup>) {
+    let label = key_exchange_label(group);
+    trace_key_exchange(peer, &label);
+    metrics.record_key_exchange_group(&label);
+}
+
+/// The metric label of a negotiated key exchange group: the rustls `NamedGroup` debug name,
+/// or `none` when quinn exposed no handshake data.
+fn key_exchange_label(group: Option<rustls::NamedGroup>) -> String {
+    group.map_or_else(|| "none".to_owned(), |group| format!("{group:?}"))
+}
+
+/// Trace one recorded key exchange. Kept out of [`observe_key_exchange`] so that the tracing
+/// expansion stays in one small function.
+fn trace_key_exchange(peer: &PeerId, label: &str) {
+    trace!(peer = %peer, group = %label, "QUIC key exchange recorded");
+}
+
 /// Custom network libp2p behaviour type for Telcoin Network.
 ///
 /// The behavior composes multiple sub-behaviors:
@@ -948,6 +972,10 @@ where
             MAX_ESTABLISHED_CONNECTIONS_PER_PEER,
         );
         let quic_stats = std::sync::Arc::clone(&quic_incoming);
+        // Built before the swarm so the QUIC transport can count the key exchange group of every
+        // handshake. The transport holds a clone, so the QUIC gauges live until the swarm drops.
+        let metrics = SwarmMetrics::new_for(&network_type).with_capacity(&quic_config, budget);
+        let key_exchange_metrics = metrics.clone();
 
         // create swarm
         let mut swarm = SwarmBuilder::with_existing_identity(keypair)
@@ -960,6 +988,11 @@ where
                     network_config.quic_config().retry_unvalidated_incoming,
                     quic_stats,
                 );
+                config.key_exchange_observer = Some(std::sync::Arc::new(
+                    move |peer: &PeerId, group: Option<rustls::NamedGroup>| {
+                        observe_key_exchange(&key_exchange_metrics, peer, group)
+                    },
+                ));
                 config
             })
             .with_behaviour(|_| behavior)
@@ -1032,7 +1065,7 @@ where
                 record_retry_interval,
             ),
             record_retry_interval,
-            metrics: SwarmMetrics::new_for(&network_type).with_capacity(&quic_config, budget),
+            metrics,
             serve_permits: ServePermits::new(&network_type, network_config.serve_budget()),
             inbound_denial_warning: InboundDenialWarning::default(),
             listener_error_log: ListenerErrorLog::default(),

@@ -319,6 +319,19 @@ backoff = { version = "0.4.0", features = [
 ] }
 
 libp2p = { version = "0.57.0" }
+# TLS floor of the QUIC transport: the AWS-LC provider with the X25519MLKEM768 hybrid key
+# exchange first. `libp2p-tls` 0.7.0 selects the same features; the direct pin keeps them if
+# that changes, and `tn-config` tests the group order.
+rustls = { version = "0.23.46", default-features = false, features = [
+    "aws-lc-rs",
+    "prefer-post-quantum",
+    "std",
+] }
+libp2p-tls = { version = "0.7.0" }
+quinn = { version = "0.11.9", default-features = false, features = [
+    "rustls-aws-lc-rs",
+    "runtime-tokio",
+] }
 url = { version = "2.5", features = ["serde"] }
 bs58 = { version = "0.5.1" }
 blake3 = { version = "1.8.2" }

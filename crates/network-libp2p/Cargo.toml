@@ -40,6 +40,9 @@ lru = { workspace = true }
 metrics = { workspace = true }
 reth-metrics = { workspace = true }
 
+# The negotiated TLS key exchange group of a QUIC handshake (`rustls::NamedGroup`).
+rustls = { workspace = true }
+
 [dev-dependencies]
 serde_yaml = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
@@ -53,6 +56,10 @@ tn-storage = { workspace = true, features = ["test-utils"] }
 tn-test-utils = { workspace = true }
 tn-types = { workspace = true, features = ["test-utils"] }
 tn-config = { workspace = true, features = ["test-utils"] }
+# A classical-only QUIC peer for the key exchange tests: a raw quinn endpoint with a libp2p
+# certificate and a rustls provider that offers X25519 alone.
+quinn = { workspace = true }
+libp2p-tls = { workspace = true }
 
 [features]
 default = []

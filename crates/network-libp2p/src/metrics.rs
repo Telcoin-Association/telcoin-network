@@ -1204,6 +1204,18 @@ impl SwarmMetrics {
         self.labeled.limit_rejections.get(reason).increment(1);
     }
 
+    /// Count one completed QUIC handshake, inbound or outbound, by the TLS key exchange group
+    /// it negotiated: the rustls `NamedGroup` name, or `none` when quinn exposed no handshake
+    /// data. No peer or address labels.
+    pub(crate) fn record_key_exchange_group(&self, group: &str) {
+        metrics::counter!(
+            "tn_network.key_exchange_negotiated_total",
+            "network" => self.network.clone(),
+            "group" => group.to_owned(),
+        )
+        .increment(1);
+    }
+
     /// Create the swarm metric handles for `network_type`.
     pub(crate) fn new_for(network_type: &NetworkType) -> Self {
         let network = network_label(network_type);
@@ -1952,6 +1964,39 @@ mod tests {
             })
             .count();
         assert_eq!(shed_series, ServiceClass::ALL.len() * ShedReason::ALL.len());
+    }
+
+    /// Every completed QUIC handshake counts under the key exchange group it negotiated, with
+    /// only the swarm and group labels.
+    #[test]
+    fn key_exchange_groups_count_per_negotiated_group() {
+        let recorder = DebuggingRecorder::new();
+        metrics::with_local_recorder(&recorder, || {
+            let swarm = SwarmMetrics::new_for(&NetworkType::Worker(2));
+            swarm.record_key_exchange_group("X25519MLKEM768");
+            swarm.record_key_exchange_group("X25519MLKEM768");
+            swarm.record_key_exchange_group("none");
+        });
+        let counters = counters(&recorder);
+        assert_eq!(
+            count(
+                &counters,
+                "tn_network.key_exchange_negotiated_total",
+                &[("network", "worker-2"), ("group", "X25519MLKEM768")],
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            count(
+                &counters,
+                "tn_network.key_exchange_negotiated_total",
+                &[("network", "worker-2"), ("group", "none")],
+            ),
+            Some(1)
+        );
+        assert!(counters.iter().all(|(key, _)| key.name()
+            != "tn_network.key_exchange_negotiated_total"
+            || key.labels().count() == 2));
     }
 
     /// Forward outcomes count under their shed reasons, and the admission handle adds to the

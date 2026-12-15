@@ -118,6 +118,10 @@ QUIC Retry, enabled by default, validates the source address before a handshake 
 If `retry_unvalidated_incoming` is disabled as an operator rollback, a forged QUIC Initial datagram can hold a slot for the QUIC handshake timeout (10 seconds by default), so a small cap would let a cheap flood refuse honest peers.
 Refusals show in `inbound_connections_denied_total` with `stage="transport_cap"` and `reason="pending_incoming_limit"`.
 
+The `require_post_quantum_key_exchange` key of the QUIC config, default `false`, refuses every connection whose TLS handshake did not negotiate the `X25519MLKEM768` hybrid key exchange group.
+Each completed handshake counts in `tn_network.key_exchange_negotiated_total` under its `group` label, so watch that counter until every peer reports `X25519MLKEM768` before you enable the key.
+A refused handshake fails with `KeyExchangeDowngrade`, and the peer sees a `CONNECTION_CLOSE` with the application error code `0x4b58`.
+
 Signed endpoints are dialed in record order, one at a time.
 Each endpoint gets its own QUIC handshake window, which defaults to 10 seconds.
 The outer transport timeout covers `MAX_ADVERTISED_MULTIADDRS` handshake windows plus 5 seconds of slack, or 45 seconds with the current four-address cap and defaults.

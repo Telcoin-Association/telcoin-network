@@ -5,6 +5,11 @@
   bound to the unspecified address, as it does when no listener exists.
   See `PATCH.md`, which also lists the incoming-attempt changes of the carried patch.
 
+- Read the negotiated TLS key exchange group of every handshake, report it through
+  `Config::key_exchange_observer`, and refuse a handshake that did not negotiate
+  `X25519MLKEM768` under `Config::require_post_quantum_key_exchange`, with the application
+  close code `0x4b58` and `Error::KeyExchangeDowngrade` (telcoin-network #1941).
+
 ## 0.14.0
 
 - Prefer and advertise the X25519MLKEM768 key exchange group for QUIC.

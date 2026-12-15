@@ -32,10 +32,25 @@ use futures::{
 };
 use futures_timer::Delay;
 use libp2p_identity::PeerId;
-use quinn::rustls::pki_types::CertificateDer;
+use quinn::{
+    VarInt,
+    rustls::{NamedGroup, pki_types::CertificateDer},
+};
 use quinn_proto::TransportError;
 
-use crate::{Connection, ConnectionError, Error};
+use crate::{Connection, ConnectionError, Error, config::KeyExchangePolicy};
+
+/// The key exchange group every handshake must negotiate under
+/// [`Config::require_post_quantum_key_exchange`](crate::Config::require_post_quantum_key_exchange):
+/// the X25519 + ML-KEM-768 hybrid.
+pub(crate) const REQUIRED_KEY_EXCHANGE_GROUP: NamedGroup = NamedGroup::X25519MLKEM768;
+
+/// Application error code of the CONNECTION_CLOSE frame sent when a handshake
+/// negotiated another key exchange group under the strict policy ("KX").
+const KEY_EXCHANGE_DOWNGRADE_CODE: u32 = 0x4b58;
+
+/// Reason bytes of the CONNECTION_CLOSE frame sent on a key exchange downgrade.
+const KEY_EXCHANGE_DOWNGRADE_REASON: &[u8] = b"post-quantum key exchange required";
 
 /// A QUIC connection currently being negotiated.
 #[derive(Debug)]
@@ -44,14 +59,21 @@ pub struct Connecting {
     incoming: Option<crate::incoming::HandshakeGuard>,
     /// The handshake raced against its configured deadline.
     connecting: Select<quinn::Connecting, Delay>,
+    /// How to treat the key exchange group the handshake negotiates.
+    key_exchange: KeyExchangePolicy,
 }
 
 impl Connecting {
     /// Race a QUIC handshake against the configured transport deadline.
-    pub(crate) fn new(connection: quinn::Connecting, timeout: Duration) -> Self {
+    pub(crate) fn new(
+        connection: quinn::Connecting,
+        timeout: Duration,
+        key_exchange: KeyExchangePolicy,
+    ) -> Self {
         Connecting {
             incoming: None,
             connecting: select(connection, Delay::new(timeout)),
+            key_exchange,
         }
     }
 
@@ -87,6 +109,45 @@ impl Connecting {
             .map_err(|_| transport_err("Could not parse certificate"))?;
         Ok(p2p_cert.peer_id())
     }
+
+    /// Log the completed handshake with the peer and the key exchange group
+    /// it negotiated. Kept out of `poll` so that the tracing expansion stays
+    /// in one small function.
+    fn report_key_exchange(peer_id: &PeerId, group: Option<NamedGroup>) {
+        tracing::info!(
+            peer = %peer_id,
+            key_exchange_group = ?group,
+            "QUIC handshake complete"
+        );
+    }
+
+    /// The key exchange group the TLS handshake negotiated, read from quinn's
+    /// rustls handshake data. `None` when quinn exposes no handshake data or
+    /// the data does not come from rustls.
+    fn negotiated_key_exchange_group(connection: &quinn::Connection) -> Option<NamedGroup> {
+        connection
+            .handshake_data()
+            .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|data| data.negotiated_key_exchange_group)
+    }
+
+    /// Refuse the connection unless the handshake negotiated
+    /// [`REQUIRED_KEY_EXCHANGE_GROUP`]: close it with an application error so
+    /// that the remote learns the reason, and fail the upgrade.
+    fn enforce_post_quantum_key_exchange(
+        connection: &quinn::Connection,
+        group: Option<NamedGroup>,
+    ) -> Result<(), Error> {
+        if group == Some(REQUIRED_KEY_EXCHANGE_GROUP) {
+            Ok(())
+        } else {
+            connection.close(
+                VarInt::from_u32(KEY_EXCHANGE_DOWNGRADE_CODE),
+                KEY_EXCHANGE_DOWNGRADE_REASON,
+            );
+            Err(Error::KeyExchangeDowngrade(group))
+        }
+    }
 }
 
 impl Future for Connecting {
@@ -101,6 +162,12 @@ impl Future for Connecting {
         };
 
         let peer_id = Self::remote_peer_id(&connection)?;
+        let group = Self::negotiated_key_exchange_group(&connection);
+        self.key_exchange.observe(&peer_id, group);
+        if self.key_exchange.require_post_quantum {
+            Self::enforce_post_quantum_key_exchange(&connection, group)?;
+        }
+        Self::report_key_exchange(&peer_id, group);
         let muxer = Connection::new(connection);
         Poll::Ready(Ok((peer_id, muxer)))
     }
