@@ -2562,6 +2562,9 @@ where
                     ReqResInboundFailure::Io(_) => "inbound_io",
                 };
                 self.metrics.record_exchange(kind);
+                // libp2p-request-response 0.30 drops an inbound request that fails to decode
+                // without reporting it (issue #250), so this fires only once a later version
+                // reports one
                 if matches!(&error, ReqResInboundFailure::Io(error) if error.kind() == ErrorKind::InvalidData)
                 {
                     self.swarm.behaviour_mut().peer_manager.process_penalty(peer, Penalty::Medium);
@@ -2703,9 +2706,11 @@ where
                 debug!(target: "network", ?peer, ?request_id, ?error, "Inbound failure for peer exchange");
                 // A frame the codec rejects (bad prefix, bad snappy, bad BCS, or a map over
                 // the entry or address caps) is a protocol violation, charged like the same
-                // violation on the consensus req-res protocol. Everything else is a transport
-                // flap or honest version skew: the exchange is best-effort and both sides
-                // disconnect afterwards regardless.
+                // violation on the consensus req-res protocol. libp2p-request-response 0.30
+                // drops an inbound request that fails to decode without reporting it (issue
+                // #250), so this arm fires only once a later version reports one. Everything
+                // else is a transport flap or honest version skew: the exchange is best-effort
+                // and both sides disconnect afterwards regardless.
                 if matches!(&error, ReqResInboundFailure::Io(e) if e.kind() == ErrorKind::InvalidData)
                 {
                     bounded_warn!(Request,
