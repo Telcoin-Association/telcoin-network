@@ -44,9 +44,10 @@ fn observing_config(keypair: &Keypair, strict: bool, observed: &Observed) -> Qui
     let mut config = QuicTransportConfig::new(keypair);
     config.require_post_quantum_key_exchange = strict;
     let sink = Arc::clone(observed);
-    config.key_exchange_observer = Some(Arc::new(
-        move |peer: &PeerId, group: Option<NamedGroup>| sink.lock().push((*peer, group)),
-    ));
+    config.key_exchange_observer =
+        Some(Arc::new(move |peer: &PeerId, group: Option<NamedGroup>| {
+            sink.lock().push((*peer, group))
+        }));
     config
 }
 
@@ -174,7 +175,8 @@ async fn dial_classical_only(
     addr: &Multiaddr,
 ) -> eyre::Result<(quinn::Endpoint, Result<quinn::Connection, quinn::ConnectionError>)> {
     let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
-    let connecting = endpoint.connect_with(classical_only_client(keypair)?, socket_addr(addr)?, "l")?;
+    let connecting =
+        endpoint.connect_with(classical_only_client(keypair)?, socket_addr(addr)?, "l")?;
     tokio::time::timeout(WAIT, connecting)
         .await
         .map(|dialed| (endpoint, dialed))

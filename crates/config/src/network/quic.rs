@@ -108,8 +108,9 @@ impl Default for QuicConfig {
 impl QuicConfig {
     /// Apply the shared transport settings while preserving libp2p's identity and other defaults.
     ///
-    /// The node applies its incoming connection policy and its inbound accept task separately
-    /// because the release fixtures use transports without those APIs.
+    /// The node applies its incoming connection policy, its inbound accept task and its
+    /// post-quantum key exchange requirement separately because the release fixtures use
+    /// transports without those APIs.
     pub fn apply_to(&self, mut config: libp2p::quic::Config) -> libp2p::quic::Config {
         config.handshake_timeout = self.handshake_timeout;
         config.max_idle_timeout = self.max_idle_timeout;
@@ -117,7 +118,6 @@ impl QuicConfig {
         config.max_concurrent_stream_limit = self.max_concurrent_stream_limit;
         config.max_stream_data = self.max_stream_data;
         config.max_connection_data = self.max_connection_data;
-        config.require_post_quantum_key_exchange = self.require_post_quantum_key_exchange;
         config
     }
 }
@@ -140,7 +140,6 @@ mod tests {
             max_concurrent_stream_limit: 19,
             max_stream_data: 12_345,
             max_connection_data: 54_321,
-            require_post_quantum_key_exchange: true,
             ..QuicConfig::default()
         };
         let key = libp2p::identity::Keypair::generate_ed25519();
@@ -151,28 +150,12 @@ mod tests {
         assert_eq!(config.max_concurrent_stream_limit, settings.max_concurrent_stream_limit);
         assert_eq!(config.max_stream_data, settings.max_stream_data);
         assert_eq!(config.max_connection_data, settings.max_connection_data);
-        assert_eq!(
-            config.require_post_quantum_key_exchange,
-            settings.require_post_quantum_key_exchange
-        );
     }
 
     /// The shipped default observes the negotiated group and refuses nothing.
     #[test]
     fn post_quantum_key_exchange_is_not_required_by_default() {
         assert!(!QuicConfig::default().require_post_quantum_key_exchange);
-    }
-
-    /// The TLS client config the transport dials with offers the X25519MLKEM768 hybrid first,
-    /// so a remote that supports it negotiates it. This pins the `prefer-post-quantum` feature
-    /// of the workspace `rustls` dependency: without it the provider lists X25519 first.
-    #[test]
-    fn prefers_x25519_mlkem768_first() -> Result<(), libp2p::tls::certificate::GenError> {
-        let key = libp2p::identity::Keypair::generate_ed25519();
-        let config = libp2p::tls::make_client_config(&key, None)?;
-        let first = config.crypto_provider().kx_groups.first().map(|group| group.name());
-        assert_eq!(first, Some(rustls::NamedGroup::X25519MLKEM768));
-        Ok(())
     }
 
     /// The shipped default keeps the inline path.

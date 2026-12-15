@@ -1994,9 +1994,10 @@ mod tests {
             ),
             Some(1)
         );
-        assert!(counters.iter().all(|(key, _)| key.name()
-            != "tn_network.key_exchange_negotiated_total"
-            || key.labels().count() == 2));
+        assert!(counters
+            .iter()
+            .all(|(key, _)| key.name() != "tn_network.key_exchange_negotiated_total"
+                || key.labels().count() == 2));
     }
 
     /// Forward outcomes count under their shed reasons, and the admission handle adds to the

@@ -983,6 +983,8 @@ where
             .with_quic_config(|config| {
                 let mut config = quic_config.apply_to(config);
                 config.inbound_accept_task = quic_config.inbound_accept_task.spawned_capacity();
+                config.require_post_quantum_key_exchange =
+                    quic_config.require_post_quantum_key_exchange;
                 quic_limits.apply(
                     &mut config,
                     network_config.quic_config().retry_unvalidated_incoming,

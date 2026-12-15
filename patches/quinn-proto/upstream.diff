@@ -55,6 +55,46 @@ index 0a299d03a71d31a28cc8b9899a76a8cbfc46ff4d..609dff633662a2378116c1a4335ea1b8
      pub(crate) migration: bool,
  
      pub(crate) preferred_address_v4: Option<SocketAddrV4>,
+diff --git upstream/src/crypto/rustls.rs patched/src/crypto/rustls.rs
+index b45ad3e8466341beeb58b38c3e4b635ad90931af..0f0e253f7dcaddc3b8039a0405b787abcc2535b5 100644
+--- upstream/src/crypto/rustls.rs
++++ patched/src/crypto/rustls.rs
+@@ -6,8 +6,6 @@ use bytes::BytesMut;
+ #[cfg(feature = "ring")]
+ use ring::aead;
+ pub use rustls::Error;
+-#[cfg(feature = "__rustls-post-quantum-test")]
+-use rustls::NamedGroup;
+ use rustls::{
+     self, CipherSuite,
+     client::danger::ServerCertVerifier,
+@@ -67,12 +65,10 @@ impl crypto::Session for TlsSession {
+                 Connection::Client(_) => None,
+                 Connection::Server(ref session) => session.server_name().map(|x| x.into()),
+             },
+-            #[cfg(feature = "__rustls-post-quantum-test")]
+             negotiated_key_exchange_group: self
+                 .inner
+                 .negotiated_key_exchange_group()
+-                .expect("key exchange group is negotiated")
+-                .name(),
++                .map(|group| group.name()),
+         }))
+     }
+ 
+@@ -265,9 +261,9 @@ pub struct HandshakeData {
+     ///
+     /// Always `None` for outgoing connections
+     pub server_name: Option<String>,
+-    /// The key exchange group negotiated with the peer
+-    #[cfg(feature = "__rustls-post-quantum-test")]
+-    pub negotiated_key_exchange_group: NamedGroup,
++    /// The key exchange group negotiated with the peer, once rustls has agreed
++    /// on one. `None` while the handshake has not reached that point.
++    pub negotiated_key_exchange_group: Option<rustls::NamedGroup>,
+ }
+ 
+ /// A QUIC-compatible TLS client configuration
 diff --git upstream/src/endpoint.rs patched/src/endpoint.rs
 index 63ccbd8e3a551803f792fb4873e3ee24a0ed479f..a144c36b7c05a038c16a50782989372e09646f9f 100644
 --- upstream/src/endpoint.rs
