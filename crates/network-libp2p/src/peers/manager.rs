@@ -1537,11 +1537,12 @@ impl PeerManager {
     /// them, so peers that dial in cannot push out the peers this node dialed (issue #1939). The
     /// node stays above its target if only those peers are left to prune.
     ///
-    /// The floor protects by direction alone. Under Open admission (the default), a dial Kademlia
-    /// opens for its own queries counts, and a query's targets come from other peers' answers,
-    /// so a remote peer can place peers of its choosing in the floor's free slots. A peer inside
-    /// the floor is also kept over a higher-scoring peer that dialed in, as long as its score
-    /// stays above the disconnect threshold. Exempt peers are never affected.
+    /// The floor looks at direction and score, not at who the peer is. Under Open admission (the
+    /// default), a dial Kademlia opens for its own queries counts, and a query's targets come from
+    /// other peers' answers, so a remote peer can place peers of its choosing in the floor's free
+    /// slots. A peer inside the floor is also kept over a higher-scoring peer that dialed in, as
+    /// long as its score stays above the disconnect threshold; a peer at or below it has no place
+    /// in the floor. Exempt peers are never affected.
     fn prune_connected_peers(&mut self) {
         // connected peers sorted from lowest to highest aggregate score
         // peers that do not participate in the kad routing table are prioritized for disconnect
@@ -1553,17 +1554,18 @@ impl PeerManager {
             return;
         }
 
-        // every outbound peer counts toward the floor, including exempt ones, which always stay
+        // every outbound peer above the disconnect threshold counts toward the floor, including
+        // exempt ones, which always stay
         let outbound_floor = self.config.target_outbound_peers();
         let mut outbound_count =
-            connected_peers.iter().filter(|(_, peer)| peer.is_outbound()).count();
+            connected_peers.iter().filter(|(_, peer)| peer.holds_outbound_floor()).count();
 
         // Retention protection does not exempt any peer from protocol bans or resource budgets.
         let ready_to_prune = connected_peers
             .iter()
             .filter(|(peer_id, _)| !self.admission_is_privileged(peer_id))
             .filter(|(peer_id, _)| !self.peer_policy(peer_id).protects_retention())
-            .map(|(peer_id, peer)| (*peer_id, peer.is_outbound()))
+            .map(|(peer_id, peer)| (*peer_id, peer.holds_outbound_floor()))
             .collect::<Vec<_>>();
 
         // disconnect peers until excess_peer_count is 0 or no more peers

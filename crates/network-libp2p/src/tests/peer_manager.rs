@@ -1681,6 +1681,10 @@ async fn test_prune_connected_peers_prunes_outbound_above_floor() {
 /// Exempt peers this node dialed count toward the floor and are never pruned themselves. With
 /// `target_outbound_peers` trusted outbound peers the floor is already met, so the public outbound
 /// peers are pruned youngest first like any other.
+///
+/// With the floor met, the right prune is the one `main` made before the floor existed, so this
+/// test passes there too. It guards against a floor that leaves exempt peers out of its count,
+/// which would keep the public outbound peers and prune three inbound peers instead.
 #[tokio::test]
 async fn test_prune_connected_peers_counts_exempt_outbound_toward_floor() {
     let mut peer_manager = create_test_peer_manager(None);
@@ -1716,6 +1720,42 @@ async fn test_prune_connected_peers_counts_exempt_outbound_toward_floor() {
     let pruned_in =
         inbound.iter().filter(|peer_id| !remaining.contains(peer_id)).collect::<Vec<_>>();
     assert_eq!(pruned_in, inbound.last().into_iter().collect::<Vec<_>>());
+}
+
+/// An outbound peer at or below the disconnect threshold gets no place in the floor. It was
+/// penalized while not connected, which disconnects nothing, and then dialed again; the prune is
+/// the only thing that closes it, so it goes first even though the floor is not exceeded.
+#[tokio::test]
+async fn test_prune_connected_peers_floor_skips_peer_below_disconnect_threshold() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let target = peer_manager.config.target_num_peers;
+    let floor = peer_manager.config.target_outbound_peers();
+
+    // penalized below the disconnect threshold, but not to a ban, while not connected
+    let low = register_outbound_peer(&mut peer_manager);
+    peer_manager.register_disconnected(&low);
+    (0..3).for_each(|_| peer_manager.process_penalty(low, Penalty::Severe));
+    assert!(!peer_manager.peer_banned(&low));
+
+    let inbound = (0..target).map(|_| register_peer(&mut peer_manager, None)).collect::<Vec<_>>();
+    let outbound =
+        (0..floor - 1).map(|_| register_outbound_peer(&mut peer_manager)).collect::<Vec<_>>();
+    let connection = ConnectionType::OutgoingConnection { multiaddr: create_multiaddr(None) };
+    assert!(peer_manager.register_peer_connection(&low, connection), "dialed again");
+    let all = inbound.iter().chain(&outbound).chain([&low]).copied().collect::<Vec<_>>();
+    age_peers_in_order(&mut peer_manager, &all);
+
+    peer_manager.heartbeat();
+    let remaining = connected_peer_ids(&peer_manager);
+    assert_eq!(remaining.len(), target, "the prune reaches the target");
+    assert!(!remaining.contains(&low), "the low-scoring outbound peer is pruned");
+    assert!(
+        outbound.iter().all(|peer_id| remaining.contains(peer_id)),
+        "the other outbound peers stay"
+    );
+    let pruned_in =
+        inbound.iter().filter(|peer_id| !remaining.contains(peer_id)).collect::<Vec<_>>();
+    assert_eq!(pruned_in, inbound[target - (floor - 1)..].iter().collect::<Vec<_>>());
 }
 
 /// Regression (#1926): the heartbeat prune queues exactly one `DisconnectPeerX` per pruned peer.

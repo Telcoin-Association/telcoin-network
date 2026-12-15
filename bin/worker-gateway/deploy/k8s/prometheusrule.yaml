@@ -81,8 +81,11 @@ spec:
         # or a status that cannot carry a body. Any answer counts as a sign of life for
         # passive health, so a worker behind a proxy or TLS terminator that
         # answers 502 for it stays ready, and the alert above does not see it.
-        # A worker rate limiting the gateway (429), and client requests the
-        # worker refuses (a non-JSON Content-Type gets its 415), count here too.
+        # The node's RPC server sends its 429 (at its connection limit) and its
+        # 415 (a request whose Content-Type is not JSON) as text, so those count
+        # here too. An error status with a JSON-RPC error body, such as one from
+        # a proxy that answers in JSON, is relayed and counted as `forwarded`,
+        # so this rule does not see it.
         - alert: WorkerGatewayWorkerErrorAnswers
           expr: |
             sum by (namespace, pod) (rate(tn_worker_gateway_routed_requests_total{route="worker", result="upstream_error"}[5m]))
@@ -99,6 +102,8 @@ spec:
               JSON, for 10 minutes. The worker stays ready, since any answer counts
               as a sign of life. A proxy or TLS terminator in front of the
               worker that cannot reach its RPC port shows this way, as do a
-              worker rate limiting the gateway (429) and clients sending
-              requests the worker refuses; the gateway logs the status of
-              these answers at warn, rate limited.
+              worker at its connection limit (429) and clients sending
+              requests the worker refuses (415), when those answers carry a
+              text body; an error answer with a JSON-RPC body is relayed and
+              not counted here. The gateway logs the status of these answers
+              at warn, rate limited.

@@ -138,10 +138,13 @@ Exact ties are broken at random.
 Important peers are filtered out of the candidate list entirely.
 Peers this node dialed are kept while there are 9 (`target_outbound_peers`) or fewer of them, counting important peers it dialed, so inbound connections cannot push out the peers this node dialed.
 A peer counts as dialed when this node opened the first connection of its current connection span.
+When both sides dial at once and the remote's connection completes first, the span counts as inbound, so the floor can count a peer short but never extra.
 If only such peers are left to prune, the node stays above 30.
-The floor protects by direction alone, and it never dials to fill itself: discovery dials only while the node has fewer than 30 peers connected or dialing.
+The floor looks at direction and score, not at who the peer is, and it never dials to fill itself: discovery dials only while the node has fewer than 30 peers connected or dialing.
 Under Open admission (the default), a dial Kademlia opens for its own queries counts, and a query's targets come from other peers' answers, so a remote peer can place peers of its choosing in the floor's free slots, at most 9.
 A peer inside the floor is also kept over a higher-scoring inbound peer, as long as its score stays above the disconnect threshold.
+A dialed peer at or below that threshold has no place in the floor and does not count toward it, an important one included.
+A peer can be connected at that score, for example after a penalty while it was not connected, which disconnects nothing, and a later dial; short of a ban, only the prune then closes it.
 Pruned peers are disconnected with a peer-exchange payload so they can find other nodes, and are temporarily banned so they do not immediately reconnect.
 
 ## Two ban tables

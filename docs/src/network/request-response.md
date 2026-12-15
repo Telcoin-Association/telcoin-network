@@ -119,7 +119,7 @@ with several requests in flight at disconnect time, one penalty each would compo
 | Connection closed | None | None |
 | Timeout | Mild | None |
 | I/O error of a transport-flap kind | None | None |
-| I/O error of any other kind | Medium | Medium, only while the response is written |
+| I/O error of any other kind | Medium | Medium, only while the response is written or the stream is closed |
 | Request that fails to decode | Not applicable | None: not reported |
 | Unsupported protocols | None | None |
 | Response omission | Not applicable | None |
@@ -128,7 +128,7 @@ with several requests in flight at disconnect time, one penalty each would compo
 A transport-flap I/O error is a connection reset, connection abort, timed-out read, unexpected end of file, broken pipe, or interrupted call.
 Anything else is very likely a codec violation, which is why it is the one failure kind that carries a Medium penalty.
 
-On the inbound side that penalty reaches only failures after the request was read, while the response is written.
+On the inbound side that penalty reaches only failures after the request was read, while the response is written or the stream is closed.
 A request that fails to decode is never reported: `libp2p-request-response` drops a failed read without an event, so the node does not learn which peer sent it and charges no one ([#250](https://github.com/Telcoin-Association/telcoin-network/issues/250)).
 The read is bounded by the message size limit and the request timeout, so a malformed request costs at most that read.
 
