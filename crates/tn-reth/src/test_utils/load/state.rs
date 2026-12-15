@@ -474,10 +474,11 @@ mod tests {
     use reth_revm::context::result::ExecutionResult;
     use serde_json::Value;
     use std::sync::Arc;
-    use tn_types::{TaskManager, U256};
+    use tn_types::{TaskManager, MIN_PROTOCOL_BASE_FEE, U256};
 
-    /// The fee cap of every test transaction (the tip is zero, so it pays the base fee).
-    const GAS_PRICE: u128 = 1_000_000_000;
+    /// The fee cap of every test transaction, twice [`MIN_PROTOCOL_BASE_FEE`] (the tip is zero, so
+    /// it pays the base fee).
+    const GAS_PRICE: u128 = 2 * MIN_PROTOCOL_BASE_FEE as u128;
 
     /// A small prefill: 10k accounts, a few senders and pools.
     fn spec() -> PrefillSpec {

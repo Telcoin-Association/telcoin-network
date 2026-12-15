@@ -1,6 +1,6 @@
 //! Types for testing only.
 
-use crate::{build_batch, BatchBuilderOutput};
+use crate::{build_batch, BatchBuilderOutput, PrivateTxPolicy};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -21,7 +21,8 @@ pub fn execute_test_batch(test_batch: &mut Batch) {
 
     let args =
         BatchBuilderArgs { pool, beneficiary: test_batch.beneficiary, epoch: test_batch.epoch };
-    let BatchBuilderOutput { batch, .. } = build_batch(args, 0, test_batch.base_fee_per_gas);
+    let BatchBuilderOutput { batch, .. } =
+        build_batch(args, 0, test_batch.base_fee_per_gas, PrivateTxPolicy::Pack);
     test_batch.beneficiary = batch.beneficiary;
     // Don't reset base_fee_per_gas, some tests need that value to remain.
 }
@@ -126,6 +127,29 @@ impl TestPool {
     pub(crate) fn prune_mined(&mut self, txs: Vec<TxHash>) {
         self.transactions.retain(|tx| !txs.contains(tx.hash()));
         self.by_id.retain(|_, tx| !txs.contains(tx.hash()));
+    }
+
+    /// Mark the transactions in `hashes` as [`tn_reth::TransactionOrigin::Private`], the origin
+    /// of a `--forward-txs-mirror` copy; [`new_pool_txn`] admits everything as external.
+    #[cfg(test)]
+    pub(crate) fn with_private(mut self, hashes: &[TxHash]) -> Self {
+        let private = |tx: &Arc<PoolTxn>| {
+            if hashes.contains(tx.hash()) {
+                Arc::new(PoolTxn {
+                    transaction: tx.transaction.clone(),
+                    transaction_id: tx.transaction_id,
+                    propagate: tx.propagate,
+                    timestamp: tx.timestamp,
+                    origin: tn_reth::TransactionOrigin::Private,
+                    authority_ids: tx.authority_ids.clone(),
+                })
+            } else {
+                tx.clone()
+            }
+        };
+        self.transactions = self.transactions.iter().map(private).collect();
+        self.by_id = self.by_id.iter().map(|(id, tx)| (*id, private(tx))).collect();
+        self
     }
 
     /// Override the balance [`TxPool::get_account_balances`] reports for `address`.

@@ -78,15 +78,60 @@ impl std::fmt::Display for PeerAdmissionDenied {
 
 impl std::error::Error for PeerAdmissionDenied {}
 
-/// Whether the Closed admission policy refused this dial.
-fn is_closed_admission_denial(error: &DialError) -> bool {
+/// Why discovery leaves a peer alone (#1910): the peer manager neither offers it from the
+/// discovery pool nor lets a dial it did not request start, and refuses such a dial before it
+/// sends anything. Such dials are Kademlia's query dials, the dial a request-response send or a
+/// stream open to a peer that is not connected starts, and gossipsub's dials to explicit peers.
+/// See `PeerManager::discovery_refusal` for the peers a committee member never refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiscoveryRefusal {
+    /// A committee member this node, outside the committee, was not configured to reach.
+    UnlistedValidator,
+    /// The peer's last dial failed, or the last connection this node opened to it closed at once,
+    /// inside the dial back-off.
+    DialBackoff,
+}
+
+impl std::fmt::Display for DiscoveryRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UnlistedValidator => {
+                "committee member this node, outside the committee, does not dial"
+            }
+            Self::DialBackoff => "peer is in the dial back-off after a failed dial",
+        })
+    }
+}
+
+impl std::error::Error for DiscoveryRefusal {}
+
+/// Whether the peer manager refused this dial before it sent anything, for the Closed admission
+/// policy or because discovery leaves the peer alone (an unlisted validator, the dial back-off).
+fn is_untracked_dial_denial(error: &DialError) -> bool {
+    is_discovery_refusal(error)
+        || matches!(
+            error,
+            DialError::Denied { cause }
+                if cause
+                    .downcast_ref::<PeerAdmissionDenied>()
+                    .is_some_and(|denied| matches!(denied, PeerAdmissionDenied::ClosedAdmission))
+        )
+}
+
+/// Whether the peer manager refused this dial because discovery leaves the peer alone (#1910).
+fn is_discovery_refusal(error: &DialError) -> bool {
     matches!(
         error,
-        DialError::Denied { cause }
-            if cause
-                .downcast_ref::<PeerAdmissionDenied>()
-                .is_some_and(|denied| matches!(denied, PeerAdmissionDenied::ClosedAdmission))
+        DialError::Denied { cause } if cause.downcast_ref::<DiscoveryRefusal>().is_some()
     )
+}
+
+/// Whether this dial reached the network and failed there: a transport error (unreachable, a
+/// handshake that timed out, a refused connection) or a remote that answered with another identity.
+/// A refusal before sending, a dial condition that skipped it, and a local abort are not failures
+/// of the peer.
+fn is_failed_dial_attempt(error: &DialError) -> bool {
+    matches!(error, DialError::Transport(_) | DialError::WrongPeerId { .. })
 }
 
 impl NetworkBehaviour for PeerManager {
@@ -126,6 +171,13 @@ impl NetworkBehaviour for PeerManager {
                 }
                 // peer manager has already approved this dial attempt
                 return Ok(vec![]);
+            }
+
+            // a dial the peer manager did not request (kad, or a stream open to a peer that is
+            // not connected): discovery's exclusions apply (#1910)
+            if let Some(denied) = self.discovery_refusal(&peer_id) {
+                debug!(target: "peer-manager", ?peer_id, %denied, "denying unrequested dial attempt");
+                return Err(ConnectionDenied::new(denied));
             }
 
             debug!(target: "peer-manager", ?peer_id, ?addresses, "kad initiated dial attempt for peer");
@@ -345,6 +397,7 @@ impl PeerManager {
         // even if the peer is to be immediately disconnected with peer-exchange (PX)
         let multiaddr = match endpoint {
             ConnectedPoint::Listener { send_back_addr, .. } => {
+                self.record_peer_connected(&peer_id);
                 self.register_peer_connection(
                     &peer_id,
                     ConnectionType::IncomingConnection { multiaddr: send_back_addr.clone() },
@@ -353,10 +406,12 @@ impl PeerManager {
                 send_back_addr.clone()
             }
             ConnectedPoint::Dialer { address, .. } => {
+                self.record_peer_connected(&peer_id);
                 self.register_peer_connection(
                     &peer_id,
                     ConnectionType::OutgoingConnection { multiaddr: address.clone() },
                 );
+                self.record_outbound_established(peer_id);
                 self.metrics.record_connection_established("out");
                 address.clone()
             }
@@ -393,6 +448,8 @@ impl PeerManager {
     ) {
         self.release_public_connection(connection_id);
         if remaining_established == 0 {
+            // a connection this node opened that closed at once backs the peer off (#1910)
+            self.record_peer_disconnected(peer_id);
             // there are no more connections
             if self.is_peer_connected_or_disconnecting(&peer_id) {
                 // if the peer's connection status is either `Connected` or `Disconnecting`,
@@ -414,13 +471,23 @@ impl PeerManager {
     /// NOTE: `AllPeers` is only updated if the peer is _not_ already connected. It's possible that
     /// an outgoing dial attempt fails because the peer connected during the dial.
     pub(super) fn on_dial_failure(&mut self, peer_id: Option<PeerId>, error: &DialError) {
-        self.metrics.record_dial_failure();
+        // a dial the back-off or the unlisted-validator rule refused sent nothing, so it is not
+        // a failure of the network: counting it would skew the dial success fraction
+        if !is_discovery_refusal(error) {
+            self.metrics.record_dial_failure();
+        }
         if let Some(peer_id) = peer_id {
-            // A Closed admission denial of an untracked peer adds no table entry, so refused
-            // discovery candidates do not churn the table. A peer that `dial_peer` registered
-            // as Dialing still moves to Disconnected.
+            // A policy denial of an untracked peer adds no table entry, so refused discovery
+            // candidates do not churn the table. A peer that `dial_peer` registered as Dialing
+            // still moves to Disconnected.
             let untracked_denial =
-                is_closed_admission_denial(error) && !self.is_tracked_peer(&peer_id);
+                is_untracked_dial_denial(error) && !self.is_tracked_peer(&peer_id);
+            // discovery and kad leave a peer whose dial failed alone for a while (#1910). A
+            // second connection that fails to a peer already connected says nothing about
+            // reaching it
+            if is_failed_dial_attempt(error) && !self.is_connected(&peer_id) {
+                self.back_off_dials(peer_id);
+            }
             if !self.is_connected(&peer_id) && !untracked_denial {
                 self.register_disconnected(&peer_id);
             }

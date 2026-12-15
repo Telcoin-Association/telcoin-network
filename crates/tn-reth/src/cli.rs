@@ -28,7 +28,8 @@
 //! - Reth's process-global defaults are seeded with TN's values via [`init_reth_defaults`], which
 //!   must run before any [`TxPoolArgs`] or reth `RpcServerArgs` is parsed or default-constructed:
 //!   the per-sender transaction-pool slot default is raised to
-//!   [`TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER`] (256, vs reth's 16), and the default IPC endpoint
+//!   [`TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER`] (256, vs reth's 16), the pool's minimal protocol
+//!   fee default becomes [`MIN_PROTOCOL_BASE_FEE`] (vs reth's 7 wei), and the default IPC endpoint
 //!   becomes TN's [`DEFAULT_IPC_ENDPOINT`] (`tn.ipc`) rather than reth's `reth.ipc`.
 
 use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
@@ -51,7 +52,7 @@ use reth_node_core::{
 };
 use reth_rpc_builder::{RethRpcModule, RpcModuleSelection};
 use tn_lmdb_reth::GapFill;
-use tn_types::ETHEREUM_BLOCK_GAS_LIMIT_30M;
+use tn_types::{ETHEREUM_BLOCK_GAS_LIMIT_30M, MIN_PROTOCOL_BASE_FEE};
 use tracing::{info, warn};
 
 use crate::{
@@ -117,7 +118,8 @@ pub struct RethCommand {
     /// TN applies the per-transaction byte and gas limits at admission. The byte limit
     /// must fit within the batch protocol's byte limit. Queued and basefee transactions
     /// expire according to `--txpool.lifetime`, with reth's local-origin exemptions unless
-    /// `--txpool.nolocals` is set. A zero lifetime expires at the next timer sweep.
+    /// `--txpool.nolocals` is set. Private transactions (`--forward-txs-mirror` copies) expire
+    /// after the same lifetime from any subpool. A zero lifetime expires at the next timer sweep.
     /// `--txpool.minimum-priority-fee` is unsupported and rejected at pool startup, since
     /// TN's fee policy permits zero-tip transactions.
     #[clap(flatten)]
@@ -253,6 +255,13 @@ pub const TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER: usize = 256;
 /// absent becomes 256, so an operator-supplied 16 is no longer indistinguishable from an unset
 /// flag and needs no sentinel to detect.
 ///
+/// The pool's minimal protocol fee default becomes [`MIN_PROTOCOL_BASE_FEE`] instead of reth's
+/// 7 wei, so by default the pool rejects a transaction whose fee cap is below the protocol's
+/// minimum base fee. An explicit `--txpool.minimal-protocol-fee` is honoured exactly as given, with
+/// no clamp to [`MIN_PROTOCOL_BASE_FEE`] in either direction. A value below it admits transactions
+/// that a worker on the EIP-1559 fee strategy never includes, because its base fee never falls
+/// that low; they wait in the pool until `--txpool.lifetime` expires them.
+///
 /// RPC server: the default `ipcpath` becomes TN's [`DEFAULT_IPC_ENDPOINT`] (`tn.ipc`, vs reth's
 /// `reth.ipc`). TN's own [`RpcServerArgs`] already carries that default through CLI parsing; the
 /// seed covers the construction paths that never parse. Without it, `NodeConfig::default()` fills
@@ -266,17 +275,22 @@ pub const TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER: usize = 256;
 pub fn init_reth_defaults() {
     if DefaultTxPoolValues::default()
         .with_max_account_slots(TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER)
+        .with_minimal_protocol_basefee(MIN_PROTOCOL_BASE_FEE)
         .try_init()
         .is_err()
     {
         // The lock is already taken, so reading it back cannot change the outcome.
-        let effective = TxPoolArgs::default().max_account_slots;
-        if effective != TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER {
+        let TxPoolArgs { max_account_slots, minimal_protocol_basefee, .. } = TxPoolArgs::default();
+        if max_account_slots != TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER
+            || minimal_protocol_basefee != MIN_PROTOCOL_BASE_FEE
+        {
             warn!(
                 target: "tn::reth",
-                effective,
-                expected = TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER,
-                "reth transaction pool defaults already initialized; TN per-sender slot default not applied"
+                max_account_slots,
+                expected_max_account_slots = TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER,
+                minimal_protocol_basefee,
+                expected_minimal_protocol_basefee = MIN_PROTOCOL_BASE_FEE,
+                "reth transaction pool defaults already initialized; TN pool defaults not applied"
             );
         }
     }
@@ -380,9 +394,9 @@ impl RethConfig {
     ) -> Self {
         // create a reth DatadirArgs from tn datadir
         let datadir = path_to_datadir(datadir.as_ref());
-        // TN's per-sender slot default is seeded into reth's global pool defaults by
-        // `init_reth_defaults` before parsing, so `txpool` already carries either that default
-        // or the operator's explicit value. Nothing to override here.
+        // TN's per-sender slot and minimal protocol fee defaults are seeded into reth's global
+        // pool defaults by `init_reth_defaults` before parsing, so `txpool` already carries
+        // either those defaults or the operator's explicit values. Nothing to override here.
         let RethCommand { mut rpc, txpool, db, db_gap_fill } = reth_config;
         crate::env::database::warn_max_size_is_a_reservation(&db);
 
@@ -512,8 +526,11 @@ impl RethConfig {
 
         // The forwarding args are TN-only: take them out before `rpc` converts into reth's args,
         // which have no field for them.
-        let tx_forward =
-            TxForwardConfig { targets: rpc.forward_txs.take(), sanitize: rpc.sanitize_txs };
+        let tx_forward = TxForwardConfig {
+            targets: rpc.forward_txs.take(),
+            sanitize: rpc.sanitize_txs,
+            mirror: rpc.forward_txs_mirror,
+        };
 
         let mut this = NodeConfig {
             config: None,
@@ -1041,13 +1058,14 @@ mod tests {
             "--forward-txs",
             "10.0.0.1,10.0.0.2:8566",
             "--sanitize-txs",
+            "--forward-txs-mirror",
         ])?;
         let expected = crate::rpc_tx_forward::parse_forward_targets("10.0.0.1,10.0.0.2:8566")?;
 
         let config = RethConfig::new(reth_command, None, tmp_dir.path(), true, chain.clone());
         assert_eq!(
             config.tx_forward(),
-            &TxForwardConfig { targets: Some(expected), sanitize: true }
+            &TxForwardConfig { targets: Some(expected), sanitize: true, mirror: true }
         );
 
         let reth_command = RethCommand::try_parse_from(["tn-reth"])?;

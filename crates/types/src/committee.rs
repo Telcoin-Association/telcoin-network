@@ -1065,6 +1065,11 @@ impl Committee {
         self.inner.bootstrap_servers.clone()
     }
 
+    /// Borrow the map of bootstrap servers, without the copy [`Self::bootstrap_servers`] makes.
+    pub fn bootstrap_servers_ref(&self) -> &BTreeMap<BlsPublicKey, BootstrapServer> {
+        &self.inner.bootstrap_servers
+    }
+
     /// Used for testing - not recommended to use for any other case.
     /// It creates a new instance with updated epoch
     pub fn advance_epoch_for_test(&self, new_epoch: Epoch) -> Committee {

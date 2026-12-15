@@ -10,7 +10,9 @@ use alloy::consensus::{transaction::RlpEcdsaEncodableTx as _, Signed, TxLegacy};
 use jsonrpsee::{types::ErrorObject, Methods, MethodsError};
 use reth_primitives_traits::crypto::secp256k1::sign_message;
 use reth_rpc_eth_types::{EthApiError, RpcInvalidTransactionError};
-use reth_transaction_pool::{EthBlobTransactionSidecar, EthPoolTransaction as _};
+use reth_transaction_pool::{
+    EthBlobTransactionSidecar, EthPoolTransaction as _, TransactionOrigin,
+};
 use std::collections::BTreeSet;
 use tn_types::{EthSignature, SignableTransaction as _, TxKind};
 
@@ -25,7 +27,8 @@ fn forwarding_env(
     task_manager: &TaskManager,
     tmp_dir: &TempDir,
 ) -> eyre::Result<RethEnv> {
-    let tx_forward = TxForwardConfig { targets: Some(parse_forward_targets(targets)?), sanitize };
+    let tx_forward =
+        TxForwardConfig { targets: Some(parse_forward_targets(targets)?), sanitize, mirror: false };
     RethEnv::new_for_temp_chain_with_tx_forward(
         chain,
         tmp_dir.path(),
@@ -34,6 +37,40 @@ fn forwarding_env(
         reth_node_core::args::RpcServerArgs { rpc_tx_fee_cap: cap_wei, ..rpc_args },
         tx_forward,
     )
+}
+
+/// A temp env over `chain` that forwards submissions to `targets` with `--forward-txs-mirror`
+/// on.
+fn mirroring_env(
+    chain: Arc<RethChainSpec>,
+    targets: &str,
+    task_manager: &TaskManager,
+    tmp_dir: &TempDir,
+) -> eyre::Result<RethEnv> {
+    let tx_forward = TxForwardConfig {
+        targets: Some(parse_forward_targets(targets)?),
+        sanitize: false,
+        mirror: true,
+    };
+    RethEnv::new_for_temp_chain_with_tx_forward(
+        chain,
+        tmp_dir.path(),
+        task_manager,
+        None,
+        Default::default(),
+        tx_forward,
+    )
+}
+
+/// Wait up to five seconds for the mirror task to put `hash` into `pool`.
+async fn mirrored(pool: &WorkerTxPool, hash: B256) -> eyre::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while pool.get(&hash).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| eyre::eyre!("{hash} never reached the local pool"))
 }
 
 /// Worker `worker_id`'s production RPC server on `reth_env`, with its own pool.
@@ -54,7 +91,8 @@ fn worker_server(
     Ok((server, pool))
 }
 
-/// A signed transfer at 7 wei/gas from the factory's funded account: raw bytes and hash.
+/// A signed transfer at [`MIN_PROTOCOL_BASE_FEE`] per gas from the factory's funded account:
+/// raw bytes and hash. The local pool would admit it, so only forwarding keeps it out.
 fn transfer(
     chain: &Arc<RethChainSpec>,
     factory: &mut TransactionFactory,
@@ -63,7 +101,7 @@ fn transfer(
     let tx = factory.create_eip1559(
         chain.clone(),
         Some(gas_limit),
-        7,
+        MIN_PROTOCOL_BASE_FEE.into(),
         Some(Address::ZERO),
         U256::from(100),
         Bytes::new(),
@@ -207,6 +245,94 @@ async fn test_forwarded_tx_not_inserted_in_local_pool() -> eyre::Result<()> {
     Ok(())
 }
 
+/// With `--forward-txs-mirror`, a transaction the upstream accepted lands in this worker's pool
+/// as a private transaction, so `eth_getTransactionByHash` and the `pending` nonce on this node
+/// see it before it executes. Both submission methods mirror; the upstream still receives each
+/// transaction exactly once.
+#[tokio::test]
+async fn test_mirror_inserts_private_after_upstream_accept() -> eyre::Result<()> {
+    let tmp_dir = TempDir::new()?;
+    let task_manager = TaskManager::default();
+    let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+    let mut factory = TransactionFactory::new();
+    let sender = factory.address();
+    let (raw, hash) = transfer(&chain, &mut factory, 21_000);
+    let (sync_raw, sync_hash) = transfer(&chain, &mut factory, 21_000);
+    // one reply for both calls is enough: the mirror recovers the bytes itself
+    let upstream = FakeUpstream::start(Reply::Hash(hash)).await?;
+    let reth_env = mirroring_env(chain, &upstream.url, &task_manager, &tmp_dir)?;
+    let (server, pool) = worker_server(&reth_env, &GasAccumulator::new(1), 0)?;
+    let methods = server.methods_by(|_| true);
+
+    let accepted: B256 = methods.call("eth_sendRawTransaction", rpc_params![raw]).await?;
+    assert_eq!(accepted, hash);
+    mirrored(&pool, hash).await?;
+
+    let pooled = pool.get(&hash).ok_or_else(|| eyre::eyre!("mirrored transaction missing"))?;
+    assert_eq!(pooled.origin, TransactionOrigin::Private);
+    let by_hash: Option<serde_json::Value> =
+        methods.call("eth_getTransactionByHash", rpc_params![hash]).await?;
+    let by_hash = by_hash.ok_or_else(|| eyre::eyre!("eth_getTransactionByHash returned null"))?;
+    assert_eq!(by_hash.get("blockNumber"), Some(&serde_json::Value::Null), "still pending");
+    let pending: U256 =
+        methods.call("eth_getTransactionCount", rpc_params![sender, "pending"]).await?;
+    assert_eq!(pending, U256::from(1));
+
+    // the sync method forwards, then waits for a receipt this idle chain never produces; the
+    // mirror copy starts as soon as the upstream accepts, before that wait
+    let sync_call = tokio::spawn({
+        let methods = methods.clone();
+        async move {
+            methods
+                .call::<_, serde_json::Value>("eth_sendRawTransactionSync", rpc_params![sync_raw])
+                .await
+        }
+    });
+    mirrored(&pool, sync_hash).await?;
+    sync_call.abort();
+    let pending: U256 =
+        methods.call("eth_getTransactionCount", rpc_params![sender, "pending"]).await?;
+    assert_eq!(pending, U256::from(2));
+    assert_eq!(upstream.calls().len(), 2, "each transaction is forwarded once");
+    Ok(())
+}
+
+/// With `--forward-txs-mirror`, a transaction the upstream refused, or that no target answered
+/// for, never reaches this node's pool: only an upstream acceptance starts the mirror copy.
+#[tokio::test]
+async fn test_mirror_skips_upstream_rejected() -> eyre::Result<()> {
+    let task_manager = TaskManager::default();
+    let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+    let mut factory = TransactionFactory::new();
+    let (raw, hash) = transfer(&chain, &mut factory, 21_000);
+    let refusing =
+        FakeUpstream::start(Reply::Error(ErrorObject::owned(-32000, "nonce too low", None::<()>)))
+            .await?;
+    let closed = crate::rpc_tx_forward::tests::closed_endpoint()?;
+
+    for target in [refusing.url.clone(), closed] {
+        let tmp_dir = TempDir::new()?;
+        let reth_env = mirroring_env(chain.clone(), &target, &task_manager, &tmp_dir)?;
+        let (server, pool) = worker_server(&reth_env, &GasAccumulator::new(1), 0)?;
+        let methods = server.methods_by(|_| true);
+
+        methods
+            .call::<_, B256>("eth_sendRawTransaction", rpc_params![raw.clone()])
+            .await
+            .expect_err("the upstream did not accept the transaction");
+        methods
+            .call::<_, serde_json::Value>("eth_sendRawTransactionSync", rpc_params![raw.clone()])
+            .await
+            .expect_err("the upstream did not accept the transaction");
+        // give a wrongly spawned insert time to land before checking it did not
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(pool.get(&hash).is_none(), "a refused transaction reached the pool");
+        assert_eq!(pool.pool_size().total, 0);
+    }
+    assert_eq!(refusing.calls().len(), 2);
+    Ok(())
+}
+
 /// The sync method forwards a plain `eth_sendRawTransaction` and passes the upstream's error
 /// through unchanged.
 #[tokio::test]
@@ -345,14 +471,14 @@ async fn test_fee_cap_applies_before_forward_without_sanitize() -> eyre::Result<
     let task_manager = TaskManager::default();
     let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
     let mut factory = TransactionFactory::new();
-    // cap 200,000 wei: 21,000 gas at 7 wei/gas is under it, 1,000,000 gas is over
+    // cap `TX_FEE_CAP`: 21,000 gas at the minimum fee is under it, 1,000,000 gas is over
     let (under_raw, under_hash) = transfer(&chain, &mut factory, 21_000);
     let (over_raw, _) = transfer(&chain, &mut factory, 1_000_000);
     let upstream = FakeUpstream::start(Reply::Hash(under_hash)).await?;
     let reth_env = forwarding_env(
         chain,
         &upstream.url,
-        200_000,
+        TX_FEE_CAP,
         false,
         Default::default(),
         &task_manager,
@@ -364,8 +490,11 @@ async fn test_fee_cap_applies_before_forward_without_sanitize() -> eyre::Result<
         .call::<_, B256>("eth_sendRawTransaction", rpc_params![over_raw.clone()])
         .await
         .expect_err("over the cap");
+    let over_cap_fee = 1_000_000 * u128::from(MIN_PROTOCOL_BASE_FEE);
     assert!(
-        err.to_string().contains("tx fee (7000000 wei) exceeds the configured cap (200000 wei)"),
+        err.to_string().contains(&format!(
+            "tx fee ({over_cap_fee} wei) exceeds the configured cap ({TX_FEE_CAP} wei)"
+        )),
         "unexpected error: {err}"
     );
     let err = methods
@@ -442,7 +571,7 @@ fn high_s_transfer(
     let signed = factory.create_eip1559(
         chain.clone(),
         Some(gas_limit),
-        7,
+        MIN_PROTOCOL_BASE_FEE.into(),
         Some(Address::ZERO),
         U256::from(100),
         Bytes::new(),
@@ -457,12 +586,15 @@ fn high_s_transfer(
 
 /// A signed EIP-7702 transaction from the factory's account.
 fn eip7702(chain: &Arc<RethChainSpec>, factory: &mut TransactionFactory) -> Bytes {
-    Bytes::from(factory.create_eip7702(chain.chain.id(), None, 7).encoded_2718())
+    Bytes::from(
+        factory.create_eip7702(chain.chain.id(), None, MIN_PROTOCOL_BASE_FEE.into()).encoded_2718(),
+    )
 }
 
 /// A signed EIP-4844 transaction in its network form, sidecar attached.
 fn eip4844(chain: &Arc<RethChainSpec>, factory: &mut TransactionFactory) -> Bytes {
-    let mut pooled = factory.create_eip4844_pooled(chain.clone(), None, 7);
+    let mut pooled =
+        factory.create_eip4844_pooled(chain.clone(), None, MIN_PROTOCOL_BASE_FEE.into());
     let EthBlobTransactionSidecar::Present(sidecar) = pooled.take_blob() else {
         panic!("the factory attaches a sidecar");
     };
@@ -476,7 +608,7 @@ fn wrong_chain_transfer(factory: &mut TransactionFactory) -> Bytes {
         Some(1),
         None,
         None,
-        Some(7),
+        Some(MIN_PROTOCOL_BASE_FEE.into()),
         Some(21_000),
         Some(Address::ZERO),
         Some(U256::from(100)),
@@ -491,7 +623,7 @@ fn legacy_without_chain_id() -> Bytes {
     let tx = TxLegacy {
         chain_id: None,
         nonce: 0,
-        gas_price: 7,
+        gas_price: MIN_PROTOCOL_BASE_FEE.into(),
         gas_limit: 21_000,
         to: TxKind::Call(Address::ZERO),
         value: U256::from(100),
@@ -627,12 +759,13 @@ async fn test_fee_cap_applies_before_forward_with_sanitize() -> eyre::Result<()>
     let task_manager = TaskManager::default();
     let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
     let mut factory = TransactionFactory::new();
-    // cap 200,000 wei: 21,000 gas at 7 wei/gas is under it, 1,000,000 gas is over
+    // cap `TX_FEE_CAP`: 21,000 gas at the minimum fee is under it, 1,000,000 gas is over
     let (under_raw, under_hash) = transfer(&chain, &mut factory, 21_000);
     let (over_raw, _) = transfer(&chain, &mut factory, 1_000_000);
     let high_s_over = high_s_transfer(&chain, &mut factory, 1_000_000);
     let upstream = FakeUpstream::start(Reply::Hash(under_hash)).await?;
-    let methods = sanitizing_methods(chain, &upstream, 200_000, &task_manager, &tmp_dir)?;
+    let methods = sanitizing_methods(chain, &upstream, TX_FEE_CAP, &task_manager, &tmp_dir)?;
+    let over_cap_fee = 1_000_000 * u128::from(MIN_PROTOCOL_BASE_FEE);
 
     for method in ["eth_sendRawTransaction", "eth_sendRawTransactionSync"] {
         let err = methods
@@ -640,8 +773,9 @@ async fn test_fee_cap_applies_before_forward_with_sanitize() -> eyre::Result<()>
             .await
             .expect_err("over the cap");
         assert!(
-            err.to_string()
-                .contains("tx fee (7000000 wei) exceeds the configured cap (200000 wei)"),
+            err.to_string().contains(&format!(
+                "tx fee ({over_cap_fee} wei) exceeds the configured cap ({TX_FEE_CAP} wei)"
+            )),
             "{method}: unexpected error: {err}"
         );
     }

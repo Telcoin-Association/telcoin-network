@@ -124,6 +124,7 @@ pub struct OptionalTestBatchParams {
     pub mix_hash_opt: Option<B256>,
     /// Optional base_fee_per_gas.
     ///
-    /// Default is [MIN_PROTOCOL_BASE_FEE], which is 7 wei.
+    /// Default is [`MIN_PROTOCOL_BASE_FEE`](tn_types::MIN_PROTOCOL_BASE_FEE): 10 gwei, or 7 wei in
+    /// an `adiri` build.
     pub base_fee_per_gas_opt: Option<u64>,
 }

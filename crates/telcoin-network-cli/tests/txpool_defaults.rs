@@ -1,10 +1,10 @@
-//! Pins how `--txpool.max-account-slots` resolves.
+//! Pins how `--txpool.max-account-slots` and `--txpool.minimal-protocol-fee` resolve.
 //!
-//! Reth reads the clap default for that flag out of a process-wide `OnceLock` whose first read
-//! fixes it for the life of the process, so these assertions only mean something in a process
+//! Reth reads the clap defaults for those flags out of a process-wide `OnceLock` whose first read
+//! fixes them for the life of the process, so these assertions only mean something in a process
 //! where nothing built a clap command before the seeding call. That is why they live in their own
 //! integration test binary rather than beside the other CLI tests: every test here seeds the same
-//! value before it parses, so any interleaving of these tests yields the same lock contents, while
+//! values before it parses, so any interleaving of these tests yields the same lock contents, while
 //! a sibling in the library test binary (`Cli::command()` in `test_parse_help_all_subcommands`,
 //! for one) could take the lock first and make the default-value assertion vacuous.
 
@@ -15,6 +15,7 @@ use telcoin_network_cli::{
     NoArgs,
 };
 use tn_reth::TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER;
+use tn_types::MIN_PROTOCOL_BASE_FEE;
 
 /// Reth's own per-sender slot default, which TN's default replaces.
 ///
@@ -31,6 +32,17 @@ fn resolved_max_account_slots(args: &[&str]) -> Option<usize> {
     let cli = Cli::<NoArgs>::try_parse_args_from(args).ok()?;
     match cli.command {
         Commands::Node(node) => Some(node.reth.txpool.max_account_slots),
+        Commands::Db(_) | Commands::Genesis(_) | Commands::Keytool(_) => None,
+    }
+}
+
+/// Parse a node command and report the pool's minimal protocol fee it resolved to.
+///
+/// Uses the same parse entry point as [`resolved_max_account_slots`], for the same reason.
+fn resolved_minimal_protocol_fee(args: &[&str]) -> Option<u64> {
+    let cli = Cli::<NoArgs>::try_parse_args_from(args).ok()?;
+    match cli.command {
+        Commands::Node(node) => Some(node.reth.txpool.minimal_protocol_basefee),
         Commands::Db(_) | Commands::Genesis(_) | Commands::Keytool(_) => None,
     }
 }
@@ -79,6 +91,26 @@ fn explicit_other_value_is_honored() {
 #[test]
 fn tn_default_differs_from_reth_default() {
     assert_ne!(TN_TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER, RETH_MAX_ACCOUNT_SLOTS_PER_SENDER);
+}
+
+/// With the flag absent, the pool refuses fee caps below the protocol's minimum base fee.
+#[test]
+fn absent_minimal_protocol_fee_resolves_to_min_protocol_base_fee() {
+    assert_eq!(resolved_minimal_protocol_fee(&["tn", "node"]), Some(MIN_PROTOCOL_BASE_FEE));
+}
+
+/// An explicit `--txpool.minimal-protocol-fee` is used as given, with no clamp to
+/// [`MIN_PROTOCOL_BASE_FEE`] in either direction.
+#[test]
+fn explicit_minimal_protocol_fee_is_used_as_given() {
+    for fee in [MIN_PROTOCOL_BASE_FEE - 1, MIN_PROTOCOL_BASE_FEE + 1] {
+        let flag = fee.to_string();
+        assert_eq!(
+            resolved_minimal_protocol_fee(&["tn", "node", "--txpool.minimal-protocol-fee", &flag]),
+            Some(fee),
+            "explicit minimal protocol fee {fee}"
+        );
+    }
 }
 
 /// Preserve operator policy through the node command's flattened arguments (#1340).

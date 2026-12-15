@@ -6,6 +6,7 @@
 //! 3. Execute mint → stake → activate on a local ConsensusRegistry
 //! 4. Query the registry directly to verify the validator is correctly staked
 
+use crate::common::TEST_GAS_PRICE;
 use alloy::{primitives::utils::parse_ether, sol_types::SolCall};
 use clap::Parser as _;
 use e2e_tests::create_validator_info;
@@ -171,7 +172,7 @@ async fn test_cli_keygen_to_stake() -> eyre::Result<()> {
     let mint_tx = governance_eoa.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(CONSENSUS_REGISTRY_ADDRESS),
         U256::ZERO,
         ConsensusRegistry::mintCall { validatorAddress: new_validator_addr }.abi_encode().into(),
@@ -192,7 +193,7 @@ async fn test_cli_keygen_to_stake() -> eyre::Result<()> {
     let stake_tx = new_validator_eoa.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(CONSENSUS_REGISTRY_ADDRESS),
         stake_amount,
         stake_calldata.into(),
@@ -202,7 +203,7 @@ async fn test_cli_keygen_to_stake() -> eyre::Result<()> {
     let activate_tx = new_validator_eoa.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(CONSENSUS_REGISTRY_ADDRESS),
         U256::ZERO,
         ConsensusRegistry::activateCall {}.abi_encode().into(),

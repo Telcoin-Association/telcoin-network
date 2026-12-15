@@ -23,7 +23,7 @@ use super::{
     common::{
         acquire_test_permit, address_from_word, get_block_number, get_key, log_field,
         network_advancing, node_log_lines, scrape_metric_value, scrape_metrics, send_tel,
-        WEI_PER_TEL,
+        TEST_GAS_PRICE, WEI_PER_TEL,
     },
     fleet::{
         all_validators, node_epoch, wait_for_epoch_on_all, Fleet, Load, EXECUTION_DELAY_ENV,
@@ -93,9 +93,6 @@ const WINDOW: u64 = 48;
 /// once. Staggered, the bursts land in different batches and headers, so senders whose batch is
 /// not in the held header send during the held stretch and their batches are held.
 const STAGGER: Duration = Duration::from_millis(300);
-
-/// Gas price of every transfer, in wei.
-const GAS_PRICE: u128 = 1_000;
 
 /// Gas of a plain transfer.
 const TRANSFER_GAS: u128 = 21_000;
@@ -345,7 +342,7 @@ fn fund_senders(
             &key,
             address_from_word(&sender.word),
             SENDER_FUNDING_TEL * WEI_PER_TEL,
-            GAS_PRICE,
+            TEST_GAS_PRICE,
             TRANSFER_GAS,
             u128::try_from(nonce)?,
         )?;
@@ -675,7 +672,7 @@ fn sign_transfer(key: &[u8], to: Address, nonce: u64) -> eyre::Result<(Vec<u8>, 
         nonce: u128::from(nonce),
         to: Some(to_bytes),
         value: 1,
-        gas_price: GAS_PRICE,
+        gas_price: TEST_GAS_PRICE,
         gas: TRANSFER_GAS,
         data: Vec::new(),
     };

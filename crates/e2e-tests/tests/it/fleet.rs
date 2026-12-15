@@ -8,7 +8,7 @@
 
 use super::common::{
     address_from_word, call_rpc, get_block, get_block_number, get_key, node_log_lines, send_tel,
-    start_validator_with_overrides, ProcessGuard,
+    start_validator_with_overrides, ProcessGuard, TEST_GAS_PRICE,
 };
 use alloy::{primitives::utils::parse_ether, providers::ProviderBuilder};
 use e2e_tests::{
@@ -320,7 +320,7 @@ impl Load {
                 let mut nonce = 0u128;
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(gap);
-                    if send_tel(&url, &key, sink, 1, 250, 21000, nonce).is_ok() {
+                    if send_tel(&url, &key, sink, 1, TEST_GAS_PRICE, 21000, nonce).is_ok() {
                         count.fetch_add(1, Ordering::Relaxed);
                         nonce += 1;
                     } else {

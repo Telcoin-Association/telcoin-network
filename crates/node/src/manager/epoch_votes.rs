@@ -730,7 +730,9 @@ pub(crate) fn spawn_epoch_vote_collector(
             .await;
             let epoch_hash = epoch_rec.digest();
             // If we already have a cert (for instance we are catching up) then don't vote.
-            if consensus_chain.epochs().cert_by_digest(epoch_hash).await.is_none() {
+            if let Some(cert) = consensus_chain.epochs().cert_by_digest(epoch_hash).await {
+                record_vote_skipped_on_certified(&epoch_rec, &cert, &me);
+            } else {
                 // If we are in the committee and this epoch is un-certified, sign and publish our vote
                 if epoch_rec.committee.contains(&me) && !withhold_own_epoch_vote(epoch_rec.epoch) {
                     let epoch_vote = epoch_rec.sign_vote(&key_config);
@@ -1156,6 +1158,42 @@ fn missing_signers(
 /// `tn_node.epoch_record_recertify_rounds_total`.
 fn record_epoch_record_signers(signers: u64) {
     metrics::gauge!("tn_node.epoch_record_signers").set(signers as f64);
+}
+
+/// When this node, a member of `record`'s committee, does not vote `record` because `cert` already
+/// certified it without this member's signature, count it in
+/// `tn_node.epoch_record_vote_skipped_total{reason="certified_before_close"}` and log it.
+///
+/// This is how a member late to a close under load misses the record: the collectors stop about a
+/// second after a quorum, and the member downloads the certified record before its own close
+/// completes. The member's side of `tn_node.epoch_record_missing_signers_total`. A member whose
+/// signature `cert` holds (its vote counted before a restart) and a node outside the committee
+/// count nothing. A restart that hands this task a certified record the member did not sign
+/// (`revote_uncertified_epoch_record_on_startup`) counts it again. Runs once per record this task
+/// receives, so the unresolved macro handle is fine here.
+fn record_vote_skipped_on_certified(
+    record: &EpochRecord,
+    cert: &EpochCertificate,
+    me: &BlsPublicKey,
+) {
+    let Some(index) = record.committee.iter().position(|member| member == me) else {
+        return;
+    };
+    // the bitmap indexes the committee in its stored order (`EpochRecord::verify_with_cert`)
+    if u32::try_from(index).is_ok_and(|index| cert.signed_authorities.contains(index)) {
+        return;
+    }
+    metrics::counter!(
+        "tn_node.epoch_record_vote_skipped_total",
+        "reason" => "certified_before_close",
+    )
+    .increment(1);
+    info!(
+        target: "epoch-manager",
+        epoch = record.epoch,
+        signers = cert.signed_authorities.len(),
+        "epoch record certified before this node's close; not voting it",
+    );
 }
 
 /// Record a vote round that reached quorum: the signer count, and one missed vote per committee
@@ -2827,6 +2865,63 @@ mod epoch_vote_collector_tests {
             SignerList(&[one, two]).to_string(),
             "[4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi,8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR]"
         );
+    }
+
+    /// A member that receives a record already certified without its signature counts one skipped
+    /// vote (#1806); a member the certificate holds and a node outside the committee count none.
+    #[test]
+    fn test_vote_skipped_on_certified_counts_only_an_unsigned_member() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let committee = committee_of_four();
+        let record = EpochRecord {
+            epoch: 7,
+            committee: committee.clone(),
+            next_committee: committee.clone(),
+            ..Default::default()
+        };
+        // members 0, 1 and 2 signed; member 3 was late
+        let mut signed_authorities = roaring::RoaringBitmap::new();
+        signed_authorities.extend([0u32, 1, 2]);
+        let cert = EpochCertificate {
+            epoch_hash: record.digest(),
+            signature: BlsSignature::default(),
+            signed_authorities,
+        };
+        let outsider = {
+            let mut rng = StdRng::seed_from_u64(8);
+            *BlsKeypair::generate(&mut rng).public()
+        };
+        assert!(!committee.contains(&outsider));
+
+        let skipped = |me: &BlsPublicKey| {
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            metrics::with_local_recorder(&recorder, || {
+                record_vote_skipped_on_certified(&record, &cert, me)
+            });
+            snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find_map(|(key, _, _, value)| match value {
+                    DebugValue::Counter(count)
+                        if key.key().name() == "tn_node.epoch_record_vote_skipped_total" =>
+                    {
+                        assert!(key
+                            .key()
+                            .labels()
+                            .any(|l| l.key() == "reason" && l.value() == "certified_before_close"));
+                        Some(count)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(skipped(&committee[3]), 1, "the late member skipped its vote");
+        assert_eq!(skipped(&committee[0]), 0, "a signer's vote counted");
+        assert_eq!(skipped(&committee[2]), 0, "a signer's vote counted");
+        assert_eq!(skipped(&outsider), 0, "a node outside the committee has no vote");
     }
 
     /// A quorum round sets the signer gauge and counts one miss for each member that did not sign;

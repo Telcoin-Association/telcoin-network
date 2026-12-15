@@ -47,7 +47,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng as _};
 use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
 use reth_provider::StateProvider as _;
 use std::{fmt, sync::Arc};
-use tn_types::{keccak256, max_batch_gas, Address, Bytes, U256};
+use tn_types::{keccak256, max_batch_gas, Address, Bytes, MIN_PROTOCOL_BASE_FEE, U256};
 
 /// The gas every transaction pays before its calldata.
 const TX_GAS: u64 = 21_000;
@@ -183,7 +183,8 @@ pub struct WorkloadConfig {
 
 impl Default for WorkloadConfig {
     /// Seed 0, the default [`Mix`], 20% fresh recipients, Zipf exponent 1.0, 1 KiB creations, a
-    /// 1 gwei fee cap and the production `max_batch_gas`.
+    /// fee cap of twice [`MIN_PROTOCOL_BASE_FEE`] (epoch 0's base fee) and the production
+    /// `max_batch_gas`.
     fn default() -> Self {
         Self {
             seed: 0,
@@ -191,7 +192,7 @@ impl Default for WorkloadConfig {
             fresh_percent: 20,
             zipf_exponent: 1.0,
             create_size: 1024,
-            max_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
             block_gas_limit: max_batch_gas(0),
         }
     }

@@ -14,6 +14,8 @@
 
 `Array` - Array of log objects, or an empty array if nothing has changed since last poll.
 
+Logs come only from transactions. The events the `ConsensusRegistry` emits while it closes an epoch, `NewEpoch` among them, are emitted by system calls, which build no receipt, so `eth_getLogs` never returns them, even for the registry's address over the closing block. [Registry events from epoch-closing calls](../../epoch-boundaries.md#registry-events-from-epoch-closing-calls) lists the reads that find epoch closes instead.
+
 For filters created with `eth_newBlockFilter` the return are block hashes (`DATA`, 32 Bytes), e.g. `["0x3454645634534..."]`.
 
 For filters created with `eth_newPendingTransactionFilter` the return are transaction hashes (`DATA`, 32 Bytes), e.g. `["0x6345343454645..."]`.

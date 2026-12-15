@@ -23,8 +23,8 @@ use std::collections::BTreeSet;
 use tn_types::forks::{SEED_SIGNATURE_FORK_EPOCH, SUBSECOND_TIMESTAMP_FORK_EPOCH};
 use tn_types::{
     encode, forks::subsecond_timestamp_active, try_decode, AuthorityIdentifier, BlockHash,
-    BlockNumHash, BlsSignature, Epoch, Header, HeaderBuilder, HeaderDigest, Round, TimestampMs,
-    TimestampSec, WorkerId,
+    BlockNumHash, BlsSignature, Epoch, Header, HeaderBuilder, HeaderDigest, HeaderParams, Round,
+    TimestampMs, TimestampSec, WorkerId,
 };
 
 /// Largest whole-second value at which `TimestampMs::from_parts(secs, 999)` still fits in a
@@ -92,16 +92,16 @@ fn build(
     fields: &OtherFields,
 ) -> Header {
     match construction {
-        Construction::New => Header::new(
-            fields.author.clone(),
-            fields.round,
+        Construction::New => Header::new(HeaderParams {
+            author: fields.author.clone(),
+            round: fields.round,
             epoch,
-            fields.payload.clone(),
-            fields.parents.clone(),
-            fields.latest_execution_block,
-            BlsSignature::default(),
+            payload: fields.payload.clone(),
+            parents: fields.parents.clone(),
+            latest_execution_block: fields.latest_execution_block,
+            seed_signature: BlsSignature::default(),
             created_at,
-        ),
+        }),
         Construction::BuilderEpochFirst => {
             builder_with(fields).epoch(epoch).created_at_ms(created_at).build()
         }

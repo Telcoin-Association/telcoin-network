@@ -148,12 +148,12 @@ Every flag has an environment-variable fallback.
 | `--upstream-client-key` | `WORKER_GATEWAY_UPSTREAM_CLIENT_KEY` | (none) | Unencrypted PEM private key for `--upstream-client-cert`; requires `--upstream-client-cert`. |
 | `--dns-cache-ttl` | `WORKER_GATEWAY_DNS_CACHE_TTL` | `30s` | How long an upstream host's resolved addresses are reused (`0` disables the cache); see [DNS and the DDoS front](#dns-and-the-ddos-front). |
 | `--max-concurrent-dns-lookups` | `WORKER_GATEWAY_MAX_CONCURRENT_DNS_LOOKUPS` | `8` | Upstream DNS lookups that may run at once, for the proxy and the readiness poller each (at least `1`); a lookup over the cap fails at once and does not count toward `--upstream-failure-threshold`. |
-| `--header-read-timeout` | `WORKER_GATEWAY_HEADER_READ_TIMEOUT` | `10s` | Inbound header read deadline (slow-loris guard); a `--proxy-protocol` connection from a listed front gets one more for its PROXY header. |
+| `--header-read-timeout` | `WORKER_GATEWAY_HEADER_READ_TIMEOUT` | `10s` | Inbound header read deadline (slow-loris guard), for every request on a connection, so a kept-alive connection idle that long is closed (see [Connection handling](#connection-handling)); a `--proxy-protocol` connection from a listed front first has up to 2s for its PROXY header (this long, if that is shorter). |
 | `--max-connections` | `WORKER_GATEWAY_MAX_CONNECTIONS` | `500` | Concurrent inbound connection cap. Each connection needs a file descriptor: the gateway raises its soft `RLIMIT_NOFILE` to the hard limit at startup and warns when this cap plus the upstream caps exceed it. |
-| `--max-connections-per-ip` | `WORKER_GATEWAY_MAX_CONNECTIONS_PER_IP` | `32` | Concurrent inbound connections per client prefix, keyed on the resolved client (the PROXY header's source, else the peer); connections from `--trusted-proxies` are not counted (`0` disables; see [Connection handling](#connection-handling)); keep it at or below `--rate-limit-per-ip-burst`, so that with `--rate-limit-submissions` the first requests of every connection a client opens at once are charged against its bucket. |
+| `--max-connections-per-ip` | `WORKER_GATEWAY_MAX_CONNECTIONS_PER_IP` | `32` | Concurrent inbound connections per client prefix, keyed on the resolved client (the PROXY header's source, else the peer); connections from `--trusted-proxies` are not counted (`0` disables; see [Connection handling](#connection-handling)); keep it at or below `--rate-limit-per-ip-burst`, so that with the submission budget on (`--rate-limit-submissions`) the first requests of every connection a client opens at once are charged against its bucket. |
 | `--max-inflight-submissions` | `WORKER_GATEWAY_MAX_INFLIGHT_SUBMISSIONS` | `256` | In-flight cap for requests made only of submissions; over it the gateway answers `503` at once (`0` = unlimited). |
 | `--max-inflight-queries` | `WORKER_GATEWAY_MAX_INFLIGHT_QUERIES` | `256` | In-flight cap for every other request; over it the gateway answers `503` at once (`0` = unlimited). Without `--redirect-queries` it is lowered to at most `--max-upstream-inflight` less a fifth (80 by default), so submissions keep the rest of the worker slots (see [Per-route capacity](#per-route-capacity)). |
-| `--max-upstream-inflight` | `WORKER_GATEWAY_MAX_UPSTREAM_INFLIGHT` | `100` | Cap on concurrent requests to the worker; over it the gateway answers `503` at once (`0` = unlimited; see [Sizing for N gateways](#sizing-for-n-gateways)). With `--redirect-queries`, the reads kept on the worker may hold at most a fifth of it (20 by default; see [Per-route capacity](#per-route-capacity)). |
+| `--max-upstream-inflight` | `WORKER_GATEWAY_MAX_UPSTREAM_INFLIGHT` | `100` | Cap on concurrent requests to the worker; over it the gateway answers `503` at once (`0` = unlimited; see [Sizing for N gateways](#sizing-for-n-gateways)). With `--redirect-queries`, the reads kept on the worker may hold at most a fifth of it (20 by default; see [Per-route capacity](#per-route-capacity)). Startup warns at `0`: no worker slot is then kept free for submissions, and reads reach the worker uncapped, every read without `--redirect-queries` and the reads kept on the worker with it. |
 | `--tcp-user-timeout` | `WORKER_GATEWAY_TCP_USER_TIMEOUT` | `30s` | Transport-stall deadline (`TCP_USER_TIMEOUT`, Linux; `0` disables). |
 | `--max-connection-duration` | `WORKER_GATEWAY_MAX_CONNECTION_DURATION` | `10m` | Cap on one connection's lifetime; an exchange in flight at the cap gets the whole-request deadline to finish (`0` disables, with a startup warning: nothing then bounds an answer that keeps arriving, or a client that keeps reading one slowly). |
 | `--max-request-bytes` | `WORKER_GATEWAY_MAX_REQUEST_BYTES` | `1048576` | Max request body size, in bytes (1 MiB; see [Request size](#request-size)). Must be greater than `0`; startup warns below 263168 (one hex-encoded 128 KiB transaction plus its envelope). |
@@ -167,12 +167,12 @@ Every flag has an environment-variable fallback.
 | `--rate-limit-per-ip-max-entries` | `WORKER_GATEWAY_RATE_LIMIT_PER_IP_MAX_ENTRIES` | `100000` | Most client prefixes tracked by the per-IP limiter (at least 1; ignored with the per-IP limit off). A new client that finds the table full first frees idle entries (checked at most once a second) and shares one overflow bucket only while every entry is busy (see [Rate limiting](#rate-limiting)). Memory (about 100 bytes an entry) and the once-a-second idle sweep, which walks the whole table under the lock every per-IP admission takes (about 1 ms per 100,000 entries), grow with it; startup warns above 1,000,000. |
 | `--rate-limit-global` | `WORKER_GATEWAY_RATE_LIMIT_GLOBAL` | `3000` | Gateway-wide requests/second (`0` disables). |
 | `--rate-limit-global-burst` | `WORKER_GATEWAY_RATE_LIMIT_GLOBAL_BURST` | `0` | Global burst (`0` derives 2×rate). |
-| `--rate-limit-submissions` | `WORKER_GATEWAY_RATE_LIMIT_SUBMISSIONS` | `0` | Gateway-wide requests/second reserved for submission requests, burst 2×rate: it meters a submission request's first call, and a submission batch's further calls count against the per-IP and global limits like any batch's, so it bounds submission requests, not submitted transactions (`0` disables; see [Rate limiting](#rate-limiting)). |
+| `--rate-limit-submissions` | `WORKER_GATEWAY_RATE_LIMIT_SUBMISSIONS` | the global limit with `--redirect-queries`, else off | Gateway-wide requests/second reserved for submission requests, burst 2×rate: it meters a submission request's first call, and a submission batch's further calls count against the per-IP and global limits like any batch's, so it bounds submission requests, not submitted transactions (`0` disables). Unset, it is on when `--redirect-queries` is set and the per-IP and global limits are both on, with the global limit's rate and burst (3000/s, burst 6000, at the defaults); see [Rate limiting](#rate-limiting). |
 | `--trusted-proxies` | `WORKER_GATEWAY_TRUSTED_PROXIES` | (none) | Comma-separated CIDR ranges (a bare address is one host) of the fronts whose `X-Forwarded-For` and `X-Forwarded-Proto` the gateway believes, and, unless `--proxy-protocol-from` is set, that send a PROXY header under `--proxy-protocol`; unset trusts none. See [Client identity behind a front](#client-identity-behind-a-front). |
 | `--proxy-protocol` | `WORKER_GATEWAY_PROXY_PROTOCOL` | `false` | Expect a PROXY protocol v2 header on every connection from a `--proxy-protocol-from` peer (the env value is `true` or `false`); requires a non-empty `--proxy-protocol-from` or `--trusted-proxies`. |
 | `--proxy-protocol-from` | `WORKER_GATEWAY_PROXY_PROTOCOL_FROM` | `--trusted-proxies` | Comma-separated CIDR ranges of the peers that must open every connection with a PROXY protocol v2 header; unset or blank, the `--trusted-proxies` ranges. Listing a peer here does not make its `X-Forwarded-For` believed or exempt it from `--max-connections-per-ip`; requires `--proxy-protocol`. |
 | `--shutdown-delay` | `WORKER_GATEWAY_SHUTDOWN_DELAY` | `0s` | How long to keep serving after SIGTERM, with `/ready` and `/ready/any` reporting draining, before the listeners close (`0` disables; at most `60s`); see [Graceful shutdown](#graceful-shutdown). |
-| `--graceful-shutdown-timeout` | `WORKER_GATEWAY_GRACEFUL_SHUTDOWN_TIMEOUT` | the request deadline (`45s` at the defaults) | Drain deadline on SIGTERM. Defaults to the request deadline, `--upstream-request-timeout` + `--header-read-timeout`, so a request whose head has arrived when the drain starts can run to its deadline; a connection still sending its head can be cut up to `--header-read-timeout` (twice that with `--proxy-protocol`) before its own deadline; an explicit value is kept as given, and one below the deadline logs a startup warning. |
+| `--graceful-shutdown-timeout` | `WORKER_GATEWAY_GRACEFUL_SHUTDOWN_TIMEOUT` | the request deadline (`45s` at the defaults) | Drain deadline on SIGTERM. Defaults to the request deadline, `--upstream-request-timeout` + `--header-read-timeout`, so a request whose head has arrived when the drain starts can run to its deadline; a connection still sending its head can be cut up to `--header-read-timeout` (2s more with `--proxy-protocol`) before its own deadline; an explicit value is kept as given, and one below the deadline logs a startup warning. |
 | `--metrics` | `WORKER_GATEWAY_METRICS_ADDR` | (none) | Prometheus scrape endpoint address (`GET /metrics`); unset disables metrics. |
 | `--cors-allowed-origins` | `WORKER_GATEWAY_CORS_ALLOWED_ORIGINS` | (none) | Comma-separated browser origins (`scheme://host[:port]`) allowed to call the gateway cross-origin, or `*` for any; unset disables CORS; see [CORS](#cors). |
 | `--access-log-sample` | `WORKER_GATEWAY_ACCESS_LOG_SAMPLE` | `0` | Fraction of proxied requests written to the access log, from `0` to `1` (`0` disables); see [Access log](#access-log). |
@@ -238,11 +238,14 @@ Preflights are answered ahead of the [rate limiter](#rate-limiting) and spend no
 Every inbound connection is served with a header read deadline
 (`--header-read-timeout`), `TCP_NODELAY`, and a global concurrency cap
 (`--max-connections`; further connections wait in the OS accept backlog).
-With `--proxy-protocol`, a connection from a listed front first has up to
-`--header-read-timeout` for its PROXY header and then the full deadline again
-for its request headers, so a slow client behind a front that sends the PROXY
-header only with the client's first bytes can hold a connection slot for twice
-`--header-read-timeout` before its headers complete.
+With `--proxy-protocol`, a connection from a listed front first has up to 2 s
+for its PROXY header (`--header-read-timeout`, if that is shorter) and then the
+full header read deadline for its request headers, so a slow client behind a
+front that sends the PROXY header only with the client's first bytes can hold a
+connection slot for 2 s plus `--header-read-timeout` before its headers complete.
+Until its PROXY header names the client, a connection counts against no client, so the connections waiting for their PROXY headers are counted together, across every listed front and every address a front connects from: at most half of `--max-connections` (rounded up) may wait at once, and a connection past that is closed at accept without a response, counted under `tn_worker_gateway_connections_refused_total{reason="proxy_header_cap"}`, and logged as a warning naming the front's address (throttled to one line per 10 s).
+So silent connections through the fronts hold at most half the slots, however many addresses the fronts connect from, each for at most 2 s, and the other half stays for connections whose client is known, direct clients' included.
+A front that sends the PROXY header as it connects keeps about one connection waiting at a time; behind a front that sends it only with the client's first bytes, every new client waits there until it speaks, so a flood of silent clients through any front can still have new connections through every front refused while it lasts.
 Each request additionally has a whole-request deadline of
 `--upstream-request-timeout` + `--header-read-timeout` covering the body read
 and the upstream response headers, so a request body trickled in below the
@@ -285,10 +288,23 @@ gets the whole-request deadline above to finish before the connection is
 closed, so a response still streaming then is cut off; size the cap well above
 the longest legitimate transfer.
 It must be at least the gateway's single-request bound
-(`--header-read-timeout` + the whole-request deadline above, plus one more
-`--header-read-timeout` for the PROXY header with `--proxy-protocol`) so the
-first request on a connection can never be cut off.
-With the default timeouts that bound is 55 s (10 s + 35 s + 10 s), or 65 s with `--proxy-protocol`, and an explicit `--max-connection-duration` below it fails startup.
+(`--header-read-timeout` + the whole-request deadline above, plus the PROXY
+header's 2 s with `--proxy-protocol`) so the first request on a connection can
+never be cut off.
+With the default timeouts that bound is 55 s (10 s + 35 s + 10 s), or 57 s with `--proxy-protocol`, and an explicit `--max-connection-duration` below it fails startup.
+
+An answer the gateway gives before it has read the request body to its end, such as the rate limiter's `429`, the `413` for a declared `Content-Length` over `--max-request-bytes` or a `405`, carries `Connection: close`, and the connection ends after it, so a client that pools connections opens a new one for its next request instead of sending it on a connection that is closing.
+A request without a body, one whose body was read, and one whose short body arrived with its head (hyper, the HTTP library underneath, has read it already) keep their connection.
+After such an answer the gateway sends its FIN and then reads and discards what the client still sends, until the client closes its side, for at most 2 s (`--header-read-timeout` if that is shorter) and at most `--max-request-bytes`, so a client still sending the body reads the answer rather than a reset.
+Between requests, a kept-alive connection has `--header-read-timeout` (10 s by default) for its next request head, as a new connection has for its first, so one left idle that long after its last answer is closed without a response; `--max-connection-duration` closes an idle one at once (see above).
+What a front that pools its connections to the gateway has to set for these closes is in [Behind a reverse proxy](#behind-a-reverse-proxy).
+
+The gateway is itself a pooling client of the worker and of the `--redirect-queries` URL.
+It sets only connect and read timeouts on those clients, so they keep reqwest's defaults: an idle connection stays in the pool for up to 90 s, TCP keepalive probes start after 15 s idle and repeat every 15 s, and on Linux `TCP_USER_TIMEOUT` is 30 s.
+A firewall, NAT or conntrack table on the gateway-to-worker path that counts the probes as traffic and keeps an idle connection for more than 15 s therefore never forgets a pooled one.
+On a path that drops the probes, the socket fails about 30 s into the idle period on Linux, where the user timeout takes over from the probe count (after three unanswered probes, about 60 s in, on other systems), and the pool then discards the connection.
+Before that, or on a path that forgets a connection in under 15 s or ignores the probes, the gateway can send its next request on a connection the path no longer carries, and that request can wait until `TCP_USER_TIMEOUT` (Linux) or `--upstream-request-timeout` (35 s by default) ends it; passive health does not count that failure (see [Passive health on the RPC path](#passive-health-on-the-rpc-path)).
+Idle timeouts above 90 s on that path rule this out whatever a middlebox does with the probes, since the pool reuses no connection idle that long.
 
 Every request forwarded to a worker carries the `X-TN-Gateway` hop marker (calls
 sent to the `--redirect-queries` URL carry `X-TN-Gateway-Redirect` instead, see
@@ -314,7 +330,7 @@ Two token-bucket limiters shed load before a request is buffered or forwarded:
   caps aggregate throughput to roughly what the upstream workers can absorb.
 
 The per-client bucket is checked first, and only a request it admits takes a global token, so a source over its own limit cannot drain the shared budget the other clients depend on (WG-08 in the [production-readiness review](docs/production-readiness.md)).
-Without `--rate-limit-submissions`, if the global bucket then refuses the request, its per-client token is refunded, so a global refusal costs the client nothing either.
+Without the submission budget (below), if the global bucket then refuses the request, its per-client token is refunded, so a global refusal costs the client nothing either.
 With it, the per-client token pays for reading the request: it stays spent when the request's class bucket refuses it, and when the global bucket refuses a request answered before its class was charged (a `405`, an unreadable or over-length body, a denied method, a loop).
 
 Either limiter is disabled by setting its rate to `0`; a `0` burst derives twice
@@ -322,21 +338,27 @@ the sustained rate. An over-limit request receives a JSON-RPC `429` (see below),
 never a bare reset.
 
 A batch costs one token per call, the first before its body is read and the rest once its calls are counted, in the same order and with the same refund; see [Batches](#batches).
-A third, optional bucket reserves rate for submissions.
-With `--rate-limit-submissions` set (requests per second, burst twice the rate), `--rate-limit-global` governs queries and `--rate-limit-submissions` governs submission requests, using the classes of [Per-route capacity](#per-route-capacity), so a read flood that empties the global bucket no longer refuses single submissions, and a submission *request* over its own budget no longer spends the read budget.
-The calls of a submission batch beyond its first still come from the global bucket (see below), so the flag bounds submission requests, not submitted transactions.
+A third bucket, the submission budget (`--rate-limit-submissions`, requests per second, burst twice the rate), reserves rate for submissions: without it, about 30 clients within the per-IP limit can empty the global bucket with reads, and every `eth_sendRawTransaction` then gets `429`.
+Unset, it is on when `--redirect-queries` is set and the per-IP and global limits are both on, with the global limit's rate and burst (3000/s, burst 6000, at the defaults), so submissions keep the rate the shared bucket gave them and reads keep the whole global bucket.
+A refusal costs a client more than it did, though: the class charge below keeps the per-IP token spent, where the global refusal at the edge gave it back, so a client that keeps retrying refused requests while reads have emptied the global bucket can meet its per-IP limit at the edge, submissions included.
+A client within its per-IP rate, refusals included, sees no change.
+The worker then receives up to the budget in submission requests plus the reads kept on the worker, which the global bucket charges and which hold at most a fifth of the worker slots, and the global limit refuses a request only after its body is read (see below).
+It stays off by default without the redirect, where every read reaches the worker too and a second bucket would let the worker receive twice `--rate-limit-global`, and with either limit off: with the global limit off a budget would add a cap where there was none, and with the per-IP limit off nothing would refuse a request before its body is read.
+`0` turns it off, and a rate given is kept whatever the other flags.
+With the budget on, `--rate-limit-global` governs queries and the budget governs submission requests, using the classes of [Per-route capacity](#per-route-capacity), so a read flood that empties the global bucket no longer refuses single submissions, and a submission *request* over its own budget no longer spends the read budget.
+The calls of a submission batch beyond its first still come from the global bucket (see below), so the budget bounds submission requests, not submitted transactions.
 The edge cannot tell the classes apart before the body is read, so there it runs only the per-IP limit, which still covers both classes and still refuses an over-limit client before its body is read.
 Once the request is read and classified, its first call is charged to the global bucket for a query or to the submission bucket for a submission.
 A refusal there is a `429` that spends no other shared bucket, so a refused submission spends no global token and a refused query no submission token, but the per-IP token stays spent: the body has been read and screened by then, and that token pays for the work.
 A first-seen client gets its per-IP entry at that charge, whether its class bucket admits or refuses the request, or, for a request answered before it is classified (a `405`, an unreadable or over-length body, a denied method, a loop), at its settlement, whatever the global bucket says; so an entry costs the per-IP token that paid for reading the request, and a flood the shared buckets refuse can add entries up to `--rate-limit-per-ip-max-entries`, each of which then holds its client to the per-IP limit at the edge.
 While the table is full, the requests of further first-seen clients are metered on the overflow bucket, and every charge metered there (a request's first call, a batch's calls beyond the first) is counted by `tn_worker_gateway_rate_limit_overflow_total`.
-Such a `429` comes after the body has been read (up to `--max-request-bytes`) and parsed, where without the flag the global `429` leaves before the body is read; that work is bounded by `--max-connections`, the per-client connection cap (`--max-connections-per-ip`) and the per-IP limit, which refuses a client at the edge, before its body is read, once its refused requests have spent its burst.
+Such a `429` comes after the body has been read (up to `--max-request-bytes`) and parsed, where without the budget the global `429` leaves before the body is read; that work is bounded by `--max-connections`, the per-client connection cap (`--max-connections-per-ip`, which does not count a front listed in `--trusted-proxies`; see [Behind a reverse proxy](#behind-a-reverse-proxy)) and the per-IP limit, which refuses a client at the edge, before its body is read, once its refused requests have spent its burst.
 A first-seen client's concurrent first requests all pass the edge before its entry exists, and their tokens are recorded against the entry as debt (down to minus one burst), so its sustained rate stays the per-IP rate but its first burst can reach the number of requests it has in flight; keep `--max-connections-per-ip` at or below `--rate-limit-per-ip-burst` (32 and 200 at the defaults), and note that a client named by a trusted `X-Forwarded-For` front is not under the per-client connection cap.
 A submission over its own budget is refused even while the global bucket has tokens, since letting it spend them would hand the read budget back to a submission flood.
 A batch then pays for its calls beyond the first from the per-IP and global buckets whatever its class, so while reads have emptied the global bucket a submission batch gets the `429` that a single submission does not; that refusal gives the first call's class token back; its per-IP token stays spent.
-With `--redirect-queries` set, the worker receives up to N × `--rate-limit-submissions` submission requests per second from N gateways, plus the [reads kept on the worker](#reads-kept-on-the-worker), which are queries here (see [Sizing for N gateways](#sizing-for-n-gateways)).
-Without it the worker also receives every admitted query, mixed batches with their submissions included, so it sees up to N × (`--rate-limit-global` + `--rate-limit-submissions`) requests per second.
-Without the flag the edge check is unchanged.
+With `--redirect-queries` set, the worker receives up to N × the budget in submission requests per second from N gateways, plus the [reads kept on the worker](#reads-kept-on-the-worker), which are queries here (see [Sizing for N gateways](#sizing-for-n-gateways)).
+Without it the worker also receives every admitted query, mixed batches with their submissions included, so it sees up to N × (`--rate-limit-global` + the budget) requests per second.
+Without the budget the edge check is unchanged.
 
 #### Prefix keying
 
@@ -399,8 +421,8 @@ A client keeps its own bucket only while it is busy: a sweep drops every bucket 
 
 > **Residual limitation.** A source holding more prefixes than the table tracks (more than 100,000 at the default: two `/48`s, or one `/47`) can keep the overflow bucket empty only while it also keeps every tracked entry busy.
 > That costs it at least one request per tracked prefix every second.
-> Without `--rate-limit-submissions` each of those is charged to the global limit too, so it is out of reach while `--rate-limit-global` is well below the table size.
-> With the flag, a request its class bucket refuses keeps its entry busy without a shared token, so once the source has emptied the submission or global bucket the global limit no longer bounds it.
+> Without the submission budget each of those is charged to the global limit too, so it is out of reach while `--rate-limit-global` is well below the table size.
+> With the budget, a request its class bucket refuses keeps its entry busy without a shared token, so once the source has emptied the submission or global bucket the global limit no longer bounds it.
 > With the global limit raised that far or disabled, or with the flag as above, clients without an entry get `429` for as long as the source keeps that up.
 > If that matters for your deployment, limit new source prefixes at the ingress.
 
@@ -435,11 +457,21 @@ host):
   `X-Forwarded-Proto` on that connection are ignored: a `LOCAL` connection
   carries no forwarded client, so a balancer that sends `LOCAL` for relayed
   traffic puts those clients under its own address. A missing or malformed
-  header, a header for another protocol, or one not complete within
-  `--header-read-timeout` closes the connection without a response, counts
-  under `tn_worker_gateway_connections_refused_total{reason="proxy_header"}`
-  and logs a warning naming the peer (throttled to one line per 10 s); a peer
-  that is not in `--proxy-protocol-from` is served as plain HTTP. The
+  header, a header for another protocol, or one not complete within 2 s
+  (`--header-read-timeout`, if that is shorter) closes the connection without
+  a response, counts under
+  `tn_worker_gateway_connections_refused_total{reason="proxy_header"}` and logs
+  a warning naming the peer (throttled to one line per 10 s). The 2 s cannot
+  be raised, and behind a front that sends the header only with the client's
+  first bytes it applies to the client too: one that connects and sends
+  nothing for 2 s, such as a browser's preconnect, is closed and counted the
+  same way, while a direct client has the full `--header-read-timeout`, so a
+  few such warnings are expected behind that kind of front.
+  At most half of `--max-connections` connections, counted across every listed
+  peer, may wait for their headers at once, and one past that is closed at
+  accept (`reason="proxy_header_cap"`; see
+  [Connection handling](#connection-handling)). A peer that is not in
+  `--proxy-protocol-from` is served as plain HTTP. The
   `X-Forwarded-For` rule then runs against the address from the header, so it
   applies only when that address is itself in `--trusted-proxies` (an HTTP
   proxy behind the balancer). Set `--proxy-protocol-from` apart from
@@ -518,7 +550,7 @@ A request made only of `eth_sendRawTransaction` and `eth_sendRawTransactionSync`
 
 A class slot is held from classification until the response body has been sent to the client, or until the request fails, so a query upstream that sends its head and then stalls still holds only query slots.
 A client that reads its response slowly holds its query slot for the whole transfer too: with the defaults, 80 slow readers (256 with `--redirect-queries`) put every other read on `503`, while submissions keep their own slots.
-On Linux `TCP_USER_TIMEOUT` (`--tcp-user-timeout`, 30 s) ends a read whose client stops acknowledging, and `--max-connection-duration` (10 m) ends one that trickles; on other hosts only `--max-connection-duration` does (see [Connection handling](#connection-handling)), and the per-IP limit and `--max-connections-per-ip` bound how many such reads one client starts.
+On Linux `TCP_USER_TIMEOUT` (`--tcp-user-timeout`, 30 s) ends a read whose client stops acknowledging, and `--max-connection-duration` (10 m) ends one that trickles; on other hosts only `--max-connection-duration` does (see [Connection handling](#connection-handling)), and the per-IP limit and `--max-connections-per-ip` bound how many such reads one client starts (behind a front listed in `--trusted-proxies`, the per-IP limit alone; see [Behind a reverse proxy](#behind-a-reverse-proxy)).
 An upstream that keeps sending, however slowly, holds its slot the same way, so the query URL can hold every query slot for up to `--max-connection-duration` plus the request deadline.
 With `--max-connection-duration 0`, neither a trickling read nor a trickling upstream has a time bound, and startup warns.
 A worker slot is released when the worker's response head arrives: by then the worker has built the whole response and freed its own connection permit.
@@ -566,7 +598,7 @@ Size it from both ends:
   Each extra connection adds at most `--http1-max-buf-size`.
   Raising `--max-request-bytes` does not raise the memory bound, but it makes the budget cheaper to exhaust: a request reserves its declared length (or the whole cap when chunked) from its head and holds it until the request deadline (`--upstream-request-timeout` + `--header-read-timeout`, 45 s by default) even if no body byte arrives.
   About `--max-inflight-request-bytes` / `--max-request-bytes` such idle requests (512 at the defaults, 35 at a 15 MiB cap) make every other body-carrying request fail with `-32010`.
-  On an internet-facing gateway keep that quotient at or above `--max-connections` (the gateway warns at startup otherwise); the per-client connection cap (`--max-connections-per-ip`) bounds how many of them one client can hold.
+  On an internet-facing gateway keep that quotient at or above `--max-connections` (the gateway warns at startup otherwise); the per-client connection cap (`--max-connections-per-ip`) bounds how many of them one client can hold, except behind a front listed in `--trusted-proxies`, whose connections it does not count, so there the front has to bound how long a request may take to arrive (see [Behind a reverse proxy](#behind-a-reverse-proxy)).
   The budget is shared by every client and no client prefix's share of it is capped, so below that point a few clients together, or one client when the quotient is at or below `--max-connections-per-ip`, can hold all of it with idle requests; startup warns in that case too.
   If the limit has to stay lower, lower the budget, for example `--max-inflight-request-bytes 268435456` (256 MiB) for about 352 MiB.
   A 256 MiB budget is exhausted by 256 idle requests, so on an internet-facing gateway lower `--max-connections` to 256 with it, which brings the figure to about 336 MiB.
@@ -580,9 +612,9 @@ A JSON-RPC batch (a JSON array of calls) is held to the same budget as the calls
   A longer batch is refused whole with `413` / `-32003`, the message "batch too long" and a `null` id, before its screen verdict is applied or it is forwarded, whichever upstream it would go to.
   The gateway stops counting one element past the cap, so an oversized batch costs no more than the cap to read.
 - **One token per call.** A batch of K calls costs K rate-limit tokens, from the per-IP and the global bucket alike.
-  The first token is taken before the body is read (with `--rate-limit-submissions`, only its per-IP part, see [Rate limiting](#rate-limiting)); the other K - 1 are charged once the body is read and its calls counted, and a refusal is a `429` / `-32006` with a `null` id.
+  The first token is taken before the body is read (with the submission budget on, only its per-IP part, see [Rate limiting](#rate-limiting)); the other K - 1 are charged once the body is read and its calls counted, and a refusal is a `429` / `-32006` with a `null` id.
   The K - 1 come from the per-IP bucket first, the same client's bucket the first token came from (behind a front listed in `--trusted-proxies`, the forwarded client's, see [Client identity behind a front](#client-identity-behind-a-front)), or the shared overflow bucket when the per-client table is full, so a client over its own limit spends none of the global budget on them; a global refusal refunds them, and each bucket is charged all or nothing.
-  They come from the global bucket whatever the batch's class, with `--rate-limit-submissions` set too (see [Rate limiting](#rate-limiting)).
+  They come from the global bucket whatever the batch's class, with the submission budget on too (see [Rate limiting](#rate-limiting)).
   A batch needs K tokens at once and a bucket never holds more than its burst, which is why the length cap stops at the smallest burst: a longer batch gets the final `413` rather than a `429` that no retry could satisfy.
   The defaults (200 per IP, 6000 global, against 50) leave the cap at 50.
 - **Every submission is screened.** In a batch made only of `eth_sendRawTransaction` and `eth_sendRawTransactionSync` calls, each element is screened like a single call (see [Transaction screening](#transaction-screening)).
@@ -645,6 +677,8 @@ The URL may be `http` or `https`, as worker URLs may.
 An `https` URL needs the system CA certificates, which the image installs; `--upstream-ca-cert` and the client certificate apply to it as well (see [TLS to workers](#tls-to-workers)).
 The URL must not point at the gateway itself or at a worker's RPC or readiness host and port; an IPv4-mapped IPv6 literal such as `[::ffff:10.0.0.7]` counts as the IPv4 address it names, `localhost` as both `127.0.0.1` and `[::1]`, and an unspecified host (`0.0.0.0`, `[::]`) as any loopback or unspecified address, since a node bound to one answers on the loopback addresses.
 A URL elsewhere on a worker's machine, at another port or on another loopback address at its port (such as `[::1]` or `127.0.0.2` beside a worker on `127.0.0.1`, which a separate node can bind), logs a warning at startup, and so does plain `http` to a host that is not a loopback, private, carrier-grade NAT (`100.64.0.0/10`) or link-local (`169.254.0.0/16`, `fe80::/10`) address.
+A host name other than `localhost` counts as public for the second warning, because the gateway does not resolve it.
+Neither warning stops the gateway, and each repeats at every start for as long as the configuration stands: use `https` or a private address literal to clear the second, and accept the first when the URL serves a separate node.
 A value that is not a valid URL stops startup with an error that says what is wrong without repeating the value, which can carry an API key.
 
 A batch goes to the worker only when every element is a submission.
@@ -759,7 +793,7 @@ The three probes answer on `--listen-addr`, exempt from rate limiting but inside
 With `--probe-addr <addr>` set, they also answer on a listener of their own that serves nothing else (a request for any other path gets `404`), with no connection cap, no rate limit and no body limit.
 Each connection to it serves one request, whose head must arrive within the header read deadline and be at most 8 KiB; a larger head gets `431`.
 A flood that holds every client connection then cannot make the probes time out, as it can on the client port, where a timed-out liveness probe gets a healthy pod restarted.
-Point orchestrator probes at it, and keep it reachable from the orchestrator only, since it has no connection cap.
+Point orchestrator probes at it, and keep it reachable from the orchestrator only, since it has no connection cap; a front on the same host may relay probe requests to it (see [Behind a reverse proxy](#behind-a-reverse-proxy)).
 It keeps answering through the shutdown delay, so probes aimed at it see the draining `503`, and stops accepting when the client listener does (see [Graceful shutdown](#graceful-shutdown)).
 `--probe-addr` must not collide with `--listen-addr`; the gateway refuses to start if it does.
 
@@ -771,7 +805,7 @@ A client library that treats every non-`2xx` status as a transport failure repor
 The request `id` is echoed when it can be recovered from the body.
 It is `null` for a batch (see below), except that a screen rejection inside a batch made only of submissions echoes the refused element's `id` (see [Transaction screening](#transaction-screening)).
 It is always `null` on a `405`, the request deadline's `408` and `504`, `413`, the `503` for an exhausted byte budget (`-32010`), the `400` for an unreadable body, and a `429` from the edge rate limits or from a batch's extra tokens (see [Batches](#batches)), which the gateway answers without recovering the id.
-With `--rate-limit-submissions` set, the global bucket's verdict is settled after the body is read (see [Rate limiting](#rate-limiting)), so the `429` it gives a single call, and the one the submission bucket gives, echo the `id` like any other error.
+With the submission budget on, the global bucket's verdict is settled after the body is read (see [Rate limiting](#rate-limiting)), so the `429` it gives a single call, and the one the submission bucket gives, echo the `id` like any other error.
 An `id` that is an array, an object, a boolean or a string over 256 bytes is echoed as `null` on every path, a refused batch element's included.
 
 The exceptions are a request whose head hyper, the HTTP library underneath, cannot parse (below), a connection that does not finish its request head within `--header-read-timeout` (closed without a response), a connection over `--max-connections-per-ip`, which is closed before any request is read, and an exchange still running when the connection-lifetime grace or `--graceful-shutdown-timeout` ends (see [Connection handling](#connection-handling) and [Graceful shutdown](#graceful-shutdown)).
@@ -823,7 +857,7 @@ Treat any of them like the deadline's `504` and look a submission up by hash bef
 
 A gateway error answering a batch (a JSON array) is one error object, not an array of per-call errors, and its `id` is `null`, except for a screen rejection inside a batch made only of submissions, which carries the refused element's `id` (see [Transaction screening](#transaction-screening)).
 The gateway refuses a batch only as a whole: it never splits one.
-A `405`, and a `429` from the edge rate limit, come before the body is read; a `429` for a batch's extra tokens, or with `--rate-limit-submissions` from its class's bucket, comes after it, still for the whole batch.
+A `405`, and a `429` from the edge rate limit, come before the body is read; a `429` for a batch's extra tokens, or with the submission budget on from its class's bucket, comes after it, still for the whole batch.
 That is the shape JSON-RPC 2.0 prescribes when a batch cannot be taken as a whole (invalid JSON or an empty array).
 A batch the upstream answers comes back as the upstream sent it.
 
@@ -848,7 +882,7 @@ On SIGTERM (or ctrl-c) the gateway shuts down in two phases.
 The probe listener (`--probe-addr`) follows the same phases: it keeps answering through the delay and stops accepting at the same moment as the client listener.
 With the delay at `0` the first phase is skipped: the listeners close as soon as the signal arrives, and a front that has not noticed yet sees refused connections.
 Set the delay to at least the time your fronts outside Kubernetes take to act on a failing `/ready` or `/ready/any` (health-check interval times unhealthy threshold, plus the record TTL for DNS).
-A request whose head has arrived when the listener closes can run for the whole request deadline, `--upstream-request-timeout` plus `--header-read-timeout` (45s at the defaults), and the drain defaults to that deadline so such a request can finish (one whose head is still arriving can be cut up to `--header-read-timeout` early, twice that with `--proxy-protocol`); an explicit `--graceful-shutdown-timeout` below it is kept, with a startup warning.
+A request whose head has arrived when the listener closes can run for the whole request deadline, `--upstream-request-timeout` plus `--header-read-timeout` (45s at the defaults), and the drain defaults to that deadline so such a request can finish (one whose head is still arriving can be cut up to `--header-read-timeout` early, 2s more with `--proxy-protocol`); an explicit `--graceful-shutdown-timeout` below it is kept, with a startup warning.
 Keep the delay plus the drain timeout plus about 2s (the join margin and the runtime shutdown) inside the orchestrator's termination grace period.
 Kubernetes' default `terminationGracePeriodSeconds` is 30s, shorter than the 45s default drain, so set the pod's grace period explicitly (the shutdown delay plus the drain plus about 2s); a pod spec that omits it is killed 30s into the drain.
 The reference manifest uses a 5s delay, a 45s drain and a 55s grace period; the 5s covers Kubernetes endpoint removal only (see `deploy/README.md`).
@@ -881,7 +915,7 @@ the same Prometheus stay out of it.
 | `tn_worker_gateway_upstream_inflight` | gauge | | Requests this gateway is forwarding to the worker, under `--max-upstream-inflight`. |
 | `tn_worker_gateway_inflight_request_bytes` | gauge | | Request-body bytes held against `--max-inflight-request-bytes` by requests in flight. |
 | `tn_worker_gateway_dns_lookups_total` | counter | `result` (`hit` / `miss` / `error` / `rejected`) | Upstream name resolutions: answered from the cache (fresh or stale), lookup started, lookup failed, or refused because every lookup slot was busy. A request that waits on a lookup already running for its host adds nothing. A stale answer whose background refresh is refused counts as both `hit` and `rejected`, and the request is still answered. The proxy and the readiness poller share the series. |
-| `tn_worker_gateway_connections_refused_total` | counter | `reason` (`per_ip_cap` / `proxy_header`) | Inbound connections closed before any request is read, by reason (`per_ip_cap`: the connection's client prefix already held `--max-connections-per-ip` connections, see [Connection handling](#connection-handling); `proxy_header`: a connection from a peer that must send a PROXY protocol v2 header sent a missing, malformed or late one, see [Client identity behind a front](#client-identity-behind-a-front); a peer that closes before its first byte, such as a TCP connect health check, is not counted). |
+| `tn_worker_gateway_connections_refused_total` | counter | `reason` (`per_ip_cap` / `proxy_header` / `proxy_header_cap`) | Inbound connections closed before any request is read, by reason (`per_ip_cap`: the connection's client prefix already held `--max-connections-per-ip` connections, see [Connection handling](#connection-handling); `proxy_header`: a connection from a peer that must send a PROXY protocol v2 header sent a missing, malformed or late one, see [Client identity behind a front](#client-identity-behind-a-front); a peer that closes before its first byte, such as a TCP connect health check, is not counted; `proxy_header_cap`: half of `--max-connections` connections from such peers, counted across all of them, were already waiting for their PROXY headers, see [Connection handling](#connection-handling)). |
 | `tn_worker_gateway_open_connections` | gauge | | Client-listener connections holding a `--max-connections` slot; at the cap, new connections wait in the kernel's accept backlog (the probe listener is not counted). |
 | `tn_worker_gateway_access_log_suppressed_total` | counter | | Sampled access-log lines dropped because `--access-log-max-lines-per-second` was reached; see [Access log](#access-log). |
 | `tn_worker_gateway_accept_errors_total` | counter | `listener` (`client` / `probe`), `kind` (`connection` / `resource`) | Failed `accept()` calls on the client or probe listener: `connection` is an error about the one connection being accepted, retried at once; `resource` is one about the process, such as fd exhaustion (`EMFILE`, `ENFILE`) or memory, after which the listener waits 100 ms. The warning for a `resource` failure is throttled; this counts every one. |
@@ -939,7 +973,7 @@ A line never carries the request URL, a header value, the body, the params, or a
 Under `--log-format json` a line is one object with `target` `gateway::access` and the same fields under `fields`, next to `message` `request`.
 With the default `--log-filter info` the lines join the gateway's normal output; a filter such as `warn,gateway::access=info` keeps them while quieting the rest.
 The line rate follows the raw request rate, ahead of the rate limiter: it is `rate` times whatever clients send, `429`s included, capped at `--access-log-max-lines-per-second` (default 1000; lines over it are dropped and counted in `tn_worker_gateway_access_log_suppressed_total`; the cap counts whole seconds, so a burst across one second's edge can write about twice it), so size the rate for the request rate a flood can reach at the listener, not for `--rate-limit-global`.
-One client is no exception: its `429`s are logged too, so its lines are bounded by how fast it can send on its `--max-connections-per-ip` connections, not by its rate limit.
+One client is no exception: its `429`s are logged too, so its lines are bounded by how fast it can send on its `--max-connections-per-ip` connections, or behind a front listed in `--trusted-proxies`, whose connections that cap does not count, on the front's, not by its rate limit.
 The ceiling is one window shared by every client: a client sending a flood of `429`s can take every line of a second, and the other clients' sampled lines in that second, proxied ones included, are dropped and counted, so a rising `tn_worker_gateway_access_log_suppressed_total` means lines of any client were lost.
 This is deliberate: the ceiling protects the log consumer, and a per-client share would need per-client state on the hot path.
 Lines are written synchronously to standard output, so a log consumer that stops reading stalls request handling, `/health` and `/ready` included, once the pipe fills; keep the rate low on a public edge and send standard output to a consumer that keeps up.
@@ -952,8 +986,10 @@ The [production-readiness review](docs/production-readiness.md#operator-guidance
 
 Set `--redirect-queries` on every gateway in front of a validator.
 Without it, every read reaches the worker and holds one of its `--rpc.max-connections` permits while the worker computes the answer (not while the client reads it); one gateway's reads hold at most `--max-upstream-inflight` less a fifth, but N gateways together can fill the worker's limit (see [Sizing for N gateways](#sizing-for-n-gateways)).
+At `--max-upstream-inflight 0` one gateway's reads are not held back at all, and startup warns.
 The [method policy](#method-policy) refuses the `tn_*` calls the node says a validator should not serve publicly, but every other read still lands on the validator.
 Point it at an `https` public RPC for the same chain.
+With it set, the submission budget is on by default at the global limit's rate and burst, so reads that empty the global bucket no longer refuse every submission (see [Rate limiting](#rate-limiting)); leave `--rate-limit-submissions` unset unless you size it yourself.
 
 ### Sizing for N gateways
 
@@ -961,7 +997,7 @@ Every limit is per process, so the worker sees the sum over all gateways.
 
 - **Rate.** The worker receives up to N × `--rate-limit-global` calls per second, where N is the largest number of gateways that can run at once: the HPA's `maxReplicas` if you install it (10 in the reference manifest).
   Size `--rate-limit-global` as the worker's budget divided by that N.
-  With `--rate-limit-submissions` and `--redirect-queries` both set, the worker receives submissions, up to N × `--rate-limit-submissions` requests per second, each carrying up to the batch cap; the calls beyond the first, and the [reads kept on the worker](#reads-kept-on-the-worker), count against `--rate-limit-global`; size that flag the same way.
+  With `--redirect-queries` set, the submission budget is on by default with the global limit's rate, and the worker receives submissions, up to N × `--rate-limit-submissions` requests per second, each carrying up to the batch cap; the calls beyond the first, and the [reads kept on the worker](#reads-kept-on-the-worker), count against `--rate-limit-global`; size that flag the same way, or leave it unset to follow `--rate-limit-global`.
   With `--rate-limit-submissions` set and no redirect, the worker receives both budgets, so keep N × (`--rate-limit-global` + `--rate-limit-submissions`) within the worker's budget.
 - **Worker connections.** Each gateway sends at most `--max-upstream-inflight` requests to the worker at once, so N gateways hold up to N × `--max-upstream-inflight` of the worker's `--rpc.max-connections` (500 by default), which counts in-flight HTTP requests, not TCP connections; the worker answers `429` to everything over its limit.
   Keep N × `--max-upstream-inflight` below the worker's `--rpc.max-connections`, where N counts every gateway that can hold worker requests at once: the HPA's `maxReplicas`, plus the pod a rollout is replacing while it drains (the reference manifest holds that to one pod with `maxSurge: 0`, `maxUnavailable: 1` and a `minReadySeconds` above the shutdown delay plus the drain plus 2 s), plus every pod evicted by a node drain that is still draining: the PDB counts only Ready pods that are not terminating, so it allows the next eviction as soon as the replacement is Ready, while the evicted pod drains for up to 52 s.
@@ -1013,24 +1049,114 @@ Without one, a `--redirect-queries` host that resolved slowly under steady reads
 - A steady rate of `tn_worker_gateway_dns_lookups_total{result="rejected"}` means more upstream names are resolving slowly at once than the cap allows.
   Fix the resolver before raising the cap: every slot is a thread blocked in the system resolver.
 
+### Behind a reverse proxy
+
+These rules are for an HTTP front between clients and the gateway: Caddy, which the [tn-node-deployment](https://github.com/Telcoin-Association/tn-node-deployment) scripts install in front of a gateway, nginx, HAProxy in HTTP mode, or a cloud HTTP load balancer.
+For a Caddy on the gateway's host, with the gateway started with `--listen-addr 127.0.0.1:8545 --probe-addr 127.0.0.1:8546 --trusted-proxies 127.0.0.1/32`, the rules below come to this Caddyfile, where `rpc.example.com` stands for the gateway's public name:
+
+```caddyfile
+{
+	servers {
+		timeouts {
+			read_header 2s
+			read_body 2s
+		}
+	}
+}
+
+rpc.example.com {
+	# optional: the probes, answered by the gateway's probe listener
+	@probes {
+		method GET HEAD
+		path /health /ready /ready/any
+	}
+	handle @probes {
+		reverse_proxy 127.0.0.1:8546
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8545 {
+			transport http {
+				keepalive 5s
+			}
+		}
+	}
+}
+```
+
+**Early answers.**
+An answer the gateway gives before it has read the request body carries `Connection: close`, and the gateway then closes the connection (see [Connection handling](#connection-handling)).
+A front that pools connections drops that connection after the answer and opens a new one for its next request, so it needs no setting for this; each such answer costs it one new connection to the gateway.
+
+**Idle connections.**
+The gateway closes a kept-alive connection that stays idle for `--header-read-timeout` (10 s by default) after its last answer, and closes any connection when it reaches `--max-connection-duration` (10 min after accept by default), at once if it is idle (see [Connection handling](#connection-handling)).
+A front that keeps an idle upstream connection longer can send a request on it just as the gateway closes it; Caddy does not resend a `POST` that failed that way, so the client gets a `502` from Caddy.
+Have the front drop idle upstream connections well before the gateway does: in Caddy, `keepalive 5s` in the `reverse_proxy` block's `transport http`, as above (Caddy's default is 2 minutes); elsewhere, the front's idle timeout for upstream connections, such as `keepalive_timeout` in an nginx `upstream` block (60 s by default).
+Raising `--header-read-timeout` past the front's idle timeout instead would also give every client that long to send each request head and lengthen the whole-request deadline (`--upstream-request-timeout` + `--header-read-timeout`), the gateway's bounds on a slow client; lower the front's timeout instead.
+The lifetime cap can still close an idle connection just as the front picks it, at most once per connection lifetime; no idle setting avoids that.
+
+**Client address.**
+List the front's own addresses in `--trusted-proxies`, so the gateway attributes each request to the right-most `X-Forwarded-For` entry that is not listed, and have the front end that header with the address it received the connection from, appended or in place of what the client sent, never passing the client's own value on unchanged (see [Client identity behind a front](#client-identity-behind-a-front)).
+Caddy's `reverse_proxy` does this by default: unless the client's address is in Caddy's own `trusted_proxies` server option, it discards the `X-Forwarded-For` the client sent, sends the client's address instead and sets `X-Forwarded-Proto`, so leave `trusted_proxies` unset, or limited to fronts ahead of Caddy.
+On one host, give Caddy the address literal the gateway listens on and lists, as above (`127.0.0.1`, not `localhost`, which can resolve to `::1`), so the peer the gateway sees is the one it trusts.
+
+**Per-client bounds behind a listed front.**
+The per-client connection cap does not count a front listed in `--trusted-proxies` (see [Connection handling](#connection-handling)), so behind such a front one client's share of the gateway's connections is bounded only by its per-IP rate (`--rate-limit-per-ip`, 100 a second, with a burst of 200 by default) and by how long its requests take to arrive.
+One client can then have about burst + rate × T requests open at once, where T is that time: with the gateway's whole-request deadline alone (45 s by default), 200 + 100 × 45 = 4,700, far more than `--max-connections` (500) and than the 512 idle 1 MiB requests that use up `--max-inflight-request-bytes` (see [Request size](#request-size)).
+The front has to bound T: Caddy's `read_body` server timeout bounds how long Caddy reads a request, its body included, and Caddy applies none unless it is set; nginx instead reads the whole body before it connects upstream (`proxy_request_buffering on`, its default).
+Keep burst + rate × `read_body` below both figures, which at the defaults means a `read_body` of at most 2 s (200 + 100 × 2 = 400), still enough for a 1 MiB body at about 4 Mbit/s, or lower the per-IP rate and burst.
+`read_header` protects the front itself: an HTTP front reads a request's whole head before it connects upstream, so a slow head never reaches the gateway.
+Behind an L4 front that sends PROXY protocol headers, each client is under the per-client cap on its own (see [Client identity behind a front](#client-identity-behind-a-front)).
+
+**Health checks.**
+A front that balances over several gateways checks each on `/ready/any`, which answers `200` while the gateway can serve any route, and on `/ready` only when it can send submissions to another validator's gateways instead (see [Gateway endpoints](#gateway-endpoints) and [DNS and the DDoS front](#dns-and-the-ddos-front)); in Caddy, `health_uri /ready/any` in the `reverse_proxy` block.
+A front with a single gateway behind it gains nothing from the check: with its only upstream marked down, it answers every request itself, without the gateway's JSON-RPC errors.
+A monitor should alert on each route on its own, from `/ready` for submissions or from the `submissions` and `queries` fields of `/ready/any`: `/ready/any` itself stays `200` while one of the two works.
+A front on the gateway's host may relay clients' `GET` and `HEAD` on `/health`, `/ready` and `/ready/any` to `--probe-addr`, as the `@probes` route above does, and run its own checks there (Caddy: `health_port`), so a connection flood on the client listener cannot make them time out.
+The probe listener has no connection cap or rate limit, which is why clients must not reach it directly, but behind an HTTP front a client that sends slowly holds a connection to the front, not to the probe listener, which sees one short connection per relayed request, answered from memory.
+
+**Caps along the path.**
+Through a gateway the smallest limits are the gateway's own, on either route: 50 calls in a batch (`--max-batch-len`, or the smallest per-IP or global burst when that is lower; see [Batches](#batches)) and a 1 MiB body (`--max-request-bytes`; see [Request size](#request-size)).
+The read node at the `--redirect-queries` URL takes up to 100 calls in a batch at its default `--rpc.max-batch-requests`, and a larger body, so a client can batch at most 50 calls through a gateway, and a client that reaches a read node directly meets that node's limits instead.
+
+**A forwarding RPC node is one client.**
+An RPC node that forwards its users' transactions to the endpoints validators advertise reaches the gateway from its own address, so everything it forwards counts as one client: one `--rate-limit-per-ip` bucket (100 a second, burst 200, by default) and, unless it comes through a listed front, one `--max-connections-per-ip` count (32).
+It sends no `X-Forwarded-For`, so listing it in `--trusted-proxies` does not lift that limit, and the gateway has no per-client override.
+To let such a node forward more, raise `--rate-limit-per-ip` and its burst, which applies to every client, or spread the forwarding over more nodes, each at an address of its own (for IPv6, in another `/64` at the default `--rate-limit-per-ip-v6-prefix`).
+
+**One query URL.**
+`--redirect-queries` takes one URL, and the query route has no fallback (see [Query redirect](#query-redirect)): while the URL is unreachable, every call the gateways send there gets `502` / `-32001` or `504` / `-32002`, while submissions still reach the worker and `/ready/any` stays `200` as long as the worker is ready.
+Point it at an address that survives one read node's restart, such as a front over two or more read nodes, rather than at a single node.
+
 ### Firewalling
 
 - The worker's RPC port: reachable from the gateway hosts only.
 - The node's `--healthcheck` port: reachable from the gateway hosts only.
-  It is unauthenticated and serves one connection at a time, so a few idle connections from anyone else make every gateway report not ready.
+  It is unauthenticated. It serves up to 64 connections at a time and gives a client that sends nothing at most 2 s, so a few idle connections no longer hold up a gateway's readiness poll, but 64 held open from anyone else still can.
 - The gateway's metrics port: inside the monitoring network only.
 - The gateway's probe port (`--probe-addr`): reachable from the orchestrator only; it has no connection cap.
 - When the gateway-to-worker hop leaves a network you control, use `https` worker URLs, ideally with a client certificate (see [TLS to workers](#tls-to-workers)), or run it through a tunnel; plain `http` to a public address logs a warning at startup.
 
 ## Deployment
 
-A container image is built by `bin/worker-gateway/Dockerfile`, which mirrors the
-node's `etc/Dockerfile` (rust:1.94 builder, slim debian runtime, non-root user).
-Build it from the repository root:
+Every signed release that ships the gateway publishes its image, built from the release's commit, as `ghcr.io/telcoin-association/tn-worker-gateway`.
+Run that image pinned by digest: once `SHA256SUMS-edge` and its signatures have verified, take the image reference from the release's `IMAGE_DIGEST-worker-gateway` file, as the "Edge images" and "Check the edge images" steps of [Installing a release](../../docs/src/getting-started/installing-a-release.md#edge-services-worker-gateway-and-node-record-api) show.
+The file holds the full reference, `ghcr.io/telcoin-association/tn-worker-gateway@sha256:<64 hex>`; put that, not a tag, in compose files, systemd units and manifests.
+A tag can be moved to another image (`:latest` moves to each final mainnet release and `:adiri` to each final Adiri release), while a digest names exactly one image; the signed `SHA256SUMS-edge` covers it through the hash of `IMAGE_DIGEST-worker-gateway`, and Docker checks an image pulled by digest against it.
+The release images are `linux/amd64` only.
+
+To build an image yourself instead, use `bin/worker-gateway/Dockerfile`, which mirrors the node's `etc/Dockerfile` (rust:1.94 builder, slim debian runtime, non-root user).
+Build it from the repository root, and pass the commit so that `--version` reports it (without `GIT_SHA` it reports `Commit SHA: unknown`):
 
 ```
-docker build -f bin/worker-gateway/Dockerfile -t telcoin-worker-gateway:<tag> .
+docker build -f bin/worker-gateway/Dockerfile \
+  --build-arg GIT_SHA=$(git rev-parse HEAD) -t telcoin-worker-gateway:<tag> .
 ```
+
+Such an image is not signed; to deploy it, push it to your own registry and pin it by digest there too.
+
+The local compose testnet (`etc/compose.yaml`, started with `make up`) is a running example: `worker-gateway1` to `worker-gateway4` each front one validator, with `--redirect-queries` pointing at an observer node in the same network.
+Each gateway's probe listener (`127.0.0.1:8546`) serves the compose healthcheck, which reads `/ready/any`, and its metrics bind its bridge address for the stack's Prometheus.
+The testnet turns the rate limits and `--max-connections-per-ip` off, because every client on the test host reaches a gateway from one address; `etc/README.md` ("Docker Compose") shows how to restore them and how to check which upstream answers each call.
 
 Reference Kubernetes manifests live under `deploy/k8s/` (a Deployment, a
 client Service carrying only the `rpc` port, a cluster-internal

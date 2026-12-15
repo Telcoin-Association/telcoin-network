@@ -19,8 +19,9 @@ use crate::{
     consensus::LeaderSchedule,
     error::{ProposerError, ProposerResult},
     metrics::{
-        DigestsRequeuedHandles, HeadersProposedHandles, OrderHoldHandles, ProposeReason,
-        RequeueCause, RequeueOrderUnknown, RequeuedOrderUnknownHandles, RequeuedOutOfOrderHandles,
+        DigestsRequeuedHandles, HeadersProposedHandles, LateParentsHandles, OrderHoldHandles,
+        ProposeReason, RequeueCause, RequeueOrderUnknown, RequeuedOrderUnknownHandles,
+        RequeuedOutOfOrderHandles,
     },
     order_hold::{HoldPlan, OwnChainOrder},
     ConsensusBus, RecentBlocks,
@@ -37,8 +38,8 @@ use tn_storage::{tables::LastProposed, ProposerStore};
 use tn_types::{
     forks::{seed_signature_active, subsecond_timestamp_active},
     now_ms, AuthorityIdentifier, BlockHash, BlockNumHash, BlockNumber, Certificate, Committee,
-    Database, Epoch, EpochDigest, EpochSeedMessage, Hash as _, Header, HeaderDigest, Noticer,
-    Round, TaskManager, TaskSpawner, TnReceiver, TnSender, VotingPower, WorkerId,
+    Database, Epoch, EpochDigest, EpochSeedMessage, Hash as _, Header, HeaderDigest, HeaderParams,
+    Noticer, Round, TaskManager, TaskSpawner, TnReceiver, TnSender, VotingPower, WorkerId,
 };
 use tokio::{
     sync::oneshot,
@@ -221,6 +222,9 @@ pub(crate) struct Proposer<DB: ProposerStore> {
     /// The `tn_primary_headers_held_total` and `tn_primary_digests_held` handles, resolved once
     /// per epoch.
     order_hold_metrics: OrderHoldHandles,
+    /// The `tn_primary_late_parents_total{origin}` counters, resolved once per epoch for its
+    /// committee.
+    late_parents: LateParentsHandles,
 }
 
 /// The identity a proposer stamps on a header it authors.
@@ -384,6 +388,7 @@ impl<DB: Database> Proposer<DB> {
             requeued_order_unknown: RequeuedOrderUnknownHandles::new(),
             order_hold: OwnChainOrder::default(),
             order_hold_metrics: OrderHoldHandles::new(),
+            late_parents: LateParentsHandles::new(config.committee()),
         }
     }
 
@@ -465,16 +470,16 @@ impl<DB: Database> Proposer<DB> {
         // synchronous: the ring's read guard is released before the next await
         let exec = exec_inputs.choose(consensus_bus);
 
-        let header = Header::new(
+        let header = Header::new(HeaderParams {
             author,
-            current_round,
-            current_epoch,
-            digests.iter().map(|m| (m.digest, m.worker_id)).collect(),
-            parents.iter().map(|x| x.header().digest()).collect(),
-            exec.block,
+            round: current_round,
+            epoch: current_epoch,
+            payload: digests.iter().map(|m| (m.digest, m.worker_id)).collect(),
+            parents: parents.iter().map(|x| x.header().digest()).collect(),
+            latest_execution_block: exec.block,
             seed_signature,
             created_at,
-        );
+        });
 
         // a digest's wait ends here, once the header carrying it exists, and one clock read keeps
         // the waits below comparable; a header without digests has no wait to report and records
@@ -534,6 +539,9 @@ impl<DB: Database> Proposer<DB> {
 
         // store and send newly built header
         Proposer::store_and_send_header(&header, proposer_store, consensus_bus).await?;
+        // only a new header counts for `tn_signingStatus`: a re-sent one carries no new
+        // signature, and a node cut off from its peers keeps re-sending its last header
+        consensus_bus.app().record_header_signed(current_epoch, current_round);
 
         Ok(header)
     }
@@ -887,7 +895,11 @@ impl<DB: Database> Proposer<DB> {
                     parent_round=?round,
                     "ignoring older parents",
                 );
-                // Ignore parents from older rounds.
+                // Ignore parents from older rounds: this node has proposed past them, so none of
+                // its headers can list them (issue #1803).
+                for parent in &parents {
+                    self.late_parents.record(parent.origin());
+                }
             }
             Ordering::Equal => {
                 trace!(

@@ -100,7 +100,14 @@ spec:
             # eth_sendRawTransactionSync goes to this JSON-RPC endpoint, a public
             # RPC for the same chain, so the worker receives only submissions.
             # Required in front of a validator: replace <PUBLIC_RPC_HOST>; the
-            # gateway refuses to start until you do.
+            # gateway refuses to start until you do. With it set, the gateway
+            # also reserves rate for submissions: the submission budget
+            # (WORKER_GATEWAY_RATE_LIMIT_SUBMISSIONS), left unset here,
+            # defaults to the global rate limit's rate and burst (3000/s,
+            # burst 6000), so reads that empty the global bucket cannot get
+            # every eth_sendRawTransaction refused with 429 (WG-09). It
+            # follows WORKER_GATEWAY_RATE_LIMIT_GLOBAL if you set that; 0
+            # turns it off.
             - name: WORKER_GATEWAY_REDIRECT_QUERIES
               value: "https://<PUBLIC_RPC_HOST>"
             # Client identity. The Service is a ClusterIP, so clients arrive

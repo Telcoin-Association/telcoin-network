@@ -3,12 +3,9 @@
 > [!NOTE]
 > Served only when `trace` is named in `--http.api` or `--ws.api`; see [Enabling Namespaces](../enabling-namespaces.md).
 
-> [!WARNING]
-> **Fee fields at `latest` and `pending`**
->
-> At `latest` and `pending` this method prices the call against the block header's base fee, not the worker's current epoch base fee that `eth_call` and `eth_estimateGas` use. A request that sets `gasPrice`, `maxFeePerGas` or `maxPriorityFeePerGas` can therefore be accepted by `eth_call` and rejected here, or the reverse; requests without fee fields are unaffected. Tracked in [#1587](https://github.com/Telcoin-Association/telcoin-network/issues/1587).
-
 Executes a sequence of calls on the state of a block, each one on top of the state changes of the calls before it, and returns the trace types requested for each call. This traces dependent transactions, such as an approval followed by a transfer, without sending them. Unlike [trace\_call](trace_call.md), this method takes no state or block overrides.
+
+At `latest` and `pending` the calls run at the worker's current epoch base fee, the fee [eth\_call](../eth/eth_call.md) uses, rather than at the block header's, so a call whose `maxFeePerGas` is below it fails the request with error `-32000` `max fee per gas less than block base fee`, as it fails `eth_call`. At any other block the calls run at that block's base fee.
 
 The request shares a gas budget of `--rpc.gascap` across all its calls. A request with more calls than the budget can hold at 21,000 gas each is refused before any runs, and the request fails once the gas its calls used exceeds the budget.
 

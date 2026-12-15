@@ -13,15 +13,15 @@ use super::{
     PeerExchangeMap, Penalty,
 };
 use crate::{
-    diagnostics::{bounded_error, bounded_reply_error as error, bounded_warn},
+    diagnostics::{bounded_error, bounded_warn},
     error::NetworkError,
     peers::{score::Reputation, status::NewConnectionStatus, types::PeerAction},
-    send_or_log_error,
     types::NetworkResult,
 };
 use libp2p::{Multiaddr, PeerId};
 use rand::seq::SliceRandom as _;
 use std::{
+    cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
     net::IpAddr,
     sync::Arc,
@@ -243,26 +243,34 @@ impl AllPeers {
     }
 
     /// Retain an operator hub while preserving existing reputation and connection accounting.
+    ///
+    /// Returns the peer id whose connection the caller must close, as for [`Self::upsert_peer`].
     pub(super) fn retain_operator_peer(
         &mut self,
         bls_public_key: BlsPublicKey,
         network_key: NetworkPublicKey,
         addrs: Vec<Multiaddr>,
-    ) {
-        self.upsert_peer(bls_public_key, network_key, addrs);
+    ) -> Option<PeerId> {
+        let displaced = self.upsert_peer(bls_public_key, network_key, addrs);
         self.peers
             .get_mut(&PeerIdentity::Confirmed(bls_public_key))
             .into_iter()
             .for_each(|peer| peer.retain_for_operator());
+        displaced
     }
 
     /// Create a peer.
+    ///
+    /// When the record of `bls_public_key` moves to a new network key while the previous peer id
+    /// still has a live connection, that peer id is left with an unidentified `Disconnecting`
+    /// record, so its close is still tracked, and is returned. The caller closes its connection
+    /// (issue #1924).
     pub(super) fn upsert_peer(
         &mut self,
         bls_public_key: BlsPublicKey,
         network_key: NetworkPublicKey,
         addrs: Vec<Multiaddr>,
-    ) {
+    ) -> Option<PeerId> {
         let peer_id: PeerId = network_key.clone().into();
         let confirmed = PeerIdentity::Confirmed(bls_public_key);
         let current = self.identity_for(&peer_id);
@@ -270,16 +278,45 @@ impl AllPeers {
         // reachable from the new peer id, so displace it through `evict` to clear the
         // `bls_by_peer_id` entry derived from its previous network key
         let rotated = (current != confirmed).then(|| self.evict(&confirmed)).flatten();
+        // the reputation moves with the key, but a live connection stays with the rotated-away
+        // peer id: keep that id, and whether its connection still has to be closed
+        let displaced = rotated.as_ref().and_then(|old| {
+            let old_id = old.peer_id().filter(|old_id| *old_id != peer_id)?;
+            match old.connection_status() {
+                ConnectionStatus::Connected { .. } | ConnectionStatus::Dialing { .. } => {
+                    Some((old_id, true))
+                }
+                ConnectionStatus::Disconnecting { .. } => Some((old_id, false)),
+                ConnectionStatus::Disconnected { .. }
+                | ConnectionStatus::Banned { .. }
+                | ConnectionStatus::Unknown => None,
+            }
+        });
         // migrate any record reachable from the new peer id (anonymous-inbound promotion or a
         // repeat upsert). when such a record collides with a rotated record already stored under
         // the confirmed identity, the promoted record wins the merge - but reputation belongs to
         // the confirmed identity, not to the transport key, so carry the worse of the two
         // reputations onto the promoted record before releasing the displaced record's counter
         // bookkeeping. Otherwise a banned peer could shed its ban by reconnecting anonymously under
-        // a fresh network key before its kad record arrives (issue #998).
+        // a fresh network key before its kad record arrives (issue #998). the displaced record's
+        // observed IPs move with its reputation, so the ban the promoted record completes on close
+        // counts them again after the release below. the caller starts that ban with
+        // [`Self::ban_live_connection`] (issue #1925).
         let mut migrated = self.peers.remove(&current);
         if let (Some(promoted), Some(displaced)) = (migrated.as_mut(), rotated.as_ref()) {
-            promoted.retain_worse_reputation(displaced);
+            // a promoted record that is already `Banned` is counted in `banned_peers` with its own
+            // IPs only. release that count before the carry and add it back after, so the counted
+            // set always equals the record's set: `remove_banned_peer` decrements every IP of the
+            // set when the record is unbanned, pruned or displaced, and an IP carried in
+            // uncounted would lift an IP ban other banned peers still hold.
+            let counted = promoted.connection_status().is_banned();
+            if counted {
+                let _ = self.banned_peers.remove_banned_peer(promoted.known_ip_addresses());
+            }
+            promoted.retain_protocol_reputation(displaced);
+            if counted {
+                self.banned_peers.add_banned_peer(promoted);
+            }
             self.release_displaced_record(displaced);
         }
         // otherwise the rotated record carries forward (same domain peer, new transport key),
@@ -303,6 +340,38 @@ impl AllPeers {
         }
         self.bls_by_peer_id.insert(peer_id, bls_public_key);
         self.peers.insert(confirmed, peer);
+        // a disconnect already in flight is left to finish; a ban pending on the old id moved
+        // with the reputation, so this record closes without one
+        displaced.and_then(|(old_id, needs_disconnect)| {
+            let mut stub = Peer::new_unidentified(self.score_config.clone());
+            stub.set_connection_status(ConnectionStatus::Disconnecting { banned: false });
+            self.peers.insert(PeerIdentity::Unidentified(old_id), stub);
+            needs_disconnect.then_some(old_id)
+        })
+    }
+
+    /// Start the ban of a live connection whose record holds a banned reputation.
+    ///
+    /// A record promoted over a banned one by [`Self::upsert_peer`] inherits its score but keeps
+    /// the status of its connection. A banned reputation never reaches the `Banned` transition
+    /// again, since later penalties see no change, so nothing else would close it or complete its
+    /// ban (issue #1925). A record already closing without a ban (`Disconnecting { banned:
+    /// false }`) is switched to banning on close. Any other record is left as is.
+    pub(super) fn ban_live_connection(&mut self, peer_id: &PeerId) -> PeerAction {
+        let banned_live = self.get_peer(peer_id).is_some_and(|peer| {
+            peer.reputation().banned()
+                && matches!(
+                    peer.connection_status(),
+                    ConnectionStatus::Connected { .. }
+                        | ConnectionStatus::Dialing { .. }
+                        | ConnectionStatus::Disconnecting { banned: false }
+                )
+        });
+        if banned_live {
+            self.update_connection_status(peer_id, NewConnectionStatus::Banned)
+        } else {
+            PeerAction::NoAction
+        }
     }
 
     /// Handle reported action.
@@ -562,10 +631,16 @@ impl AllPeers {
     }
 
     /// Notify the caller about the result of a dial attempt.
+    ///
+    /// A caller that stopped waiting is expected, not an error: the node's dialers wait a second
+    /// for the outcome while a handshake can take ten, so an unanswered dial's result usually
+    /// finds no reader.
     pub(super) fn notify_dial_result(&mut self, peer_id: &PeerId, result: NetworkResult<()>) {
         // return result to caller
         if let Some(reply) = self.reply_for_dial_attempt(peer_id) {
-            send_or_log_error!(reply, result, "DialResult", peer = peer_id);
+            if let Err(result) = reply.send(result) {
+                debug!(target: "network", ?peer_id, ?result, "dial result arrived after its caller stopped waiting");
+            }
         }
     }
 
@@ -1013,10 +1088,12 @@ impl AllPeers {
             .into()
     }
 
-    /// Sort connected peers considering both score and Kademlia routing table status.
+    /// Sort connected peers by score, Kademlia routing table status and connection age.
     ///
-    /// The shuffle ensures peers with equal scores are sorted in a random order. Peers with the
-    /// lowest score and are not part of the kademlia table are prioritized.
+    /// Peers with the lowest score that are not part of the kademlia table come first. Among peers
+    /// with the same score and routability the most recently connected peer comes first, so the
+    /// prune drops the youngest connection before a long-lived one (issue #1893). The shuffle keeps
+    /// exact ties in a random order.
     pub(super) fn connected_peers_by_score_and_routability(&self) -> Vec<(PeerId, &Peer)> {
         let mut connected_peers: Vec<(PeerId, &Peer)> = self
             .peers
@@ -1027,8 +1104,11 @@ impl AllPeers {
 
         // shuffle here for unbiased tie-breakers
         connected_peers.shuffle(&mut rand::rng());
-        // sort by (score, routable) - lowest score first, then non-routable first
-        connected_peers.sort_by_key(|(_, peer)| (peer.score(), peer.is_routable()));
+        // sort by (score, routable, youngest first) - lowest score first, then non-routable first,
+        // then the most recent connection first
+        connected_peers.sort_by_key(|(_, peer)| {
+            (peer.score(), peer.is_routable(), Reverse(peer.connected_since()))
+        });
         connected_peers
     }
 
@@ -1271,6 +1351,15 @@ impl AllPeers {
     /// Whether a `Confirmed` record is stored for `bls_key`.
     pub(super) fn has_confirmed_record(&self, bls_key: &BlsPublicKey) -> bool {
         self.peers.contains_key(&PeerIdentity::Confirmed(*bls_key))
+    }
+
+    /// The peer id bound to the `Confirmed` record of `bls_key`, if one is stored.
+    ///
+    /// The reverse of [`Self::bls_for_peer`]. It reads the peer store only, so a non-committee,
+    /// unpinned peer that confirmed its own identity through a self-advertised record resolves
+    /// too (issue #1891).
+    pub(super) fn peer_id_for_bls(&self, bls_key: &BlsPublicKey) -> Option<PeerId> {
+        self.peers.get(&PeerIdentity::Confirmed(*bls_key)).and_then(Peer::peer_id)
     }
 
     /// Evict the `Confirmed` record of `bls_key` and its `bls_by_peer_id` binding, but only while

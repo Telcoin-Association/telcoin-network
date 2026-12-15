@@ -8,7 +8,7 @@ use super::common::{
     pin_fork_epochs, read_consensus_headers, scrape_metric_value, start_nodes,
     start_validator_with_args, wait_for_rpc, walk_block_commit_times, BlockCommitTime,
     ProcessGuard, CROSS_FORK_EPOCH, EVM_TIMESTAMP_CLAMPED_SERIES, NEW_VALIDATOR, NODE_PASSWORD,
-    RPC_REQUEST_TIMEOUT,
+    RPC_REQUEST_TIMEOUT, TEST_GAS_PRICE,
 };
 use alloy::{
     eips::BlockNumberOrTag,
@@ -695,7 +695,7 @@ async fn send_worker_config_update<P: Provider>(
     let tx = governance.create_eip1559_encoded(
         chain,
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(WORKER_CONFIGS_ADDRESS),
         U256::ZERO,
         calldata,
@@ -904,7 +904,7 @@ async fn test_epoch_observer_forwards_to_second_worker() -> eyre::Result<()> {
         &super::common::get_key("test-source"),
         Address::from_slice(&[0x77; 20]),
         1_000_000_000_000_000,
-        250,
+        TEST_GAS_PRICE,
         21_000,
         0,
     )?
@@ -963,7 +963,7 @@ async fn assert_worker_commits_batch(
     let tx = governance.create_eip1559_encoded(
         chain,
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(recipient),
         U256::ZERO,
         Bytes::new(),

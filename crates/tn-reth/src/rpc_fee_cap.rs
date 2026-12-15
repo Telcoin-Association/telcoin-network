@@ -190,14 +190,21 @@ impl<Api, Mode> EthSubmitWithCap<Api, Mode> {
 
     /// Reject a removed worker before decoding or inserting into its retained pool.
     fn ensure_active_worker(&self) -> RpcResult<()> {
-        self.worker.is_active().then_some(()).ok_or_else(|| {
-            jsonrpsee::types::ErrorObjectOwned::owned(
-                -32000,
-                "worker is no longer active in this epoch; submit to an active worker",
-                None::<()>,
-            )
-        })
+        self.worker.is_active().then_some(()).ok_or_else(inactive_worker_error)
     }
+}
+
+/// The refusal a worker removed from this epoch's slots answers every submission with.
+///
+/// The observer forwarder lists it in `forward::INACTIVE_WORKER_MESSAGES`: it tries the next
+/// validator, and counts the answer as one that could not judge the transaction (#1928), so a
+/// lone rejection from another validator does not decide while this one is inactive.
+pub(crate) fn inactive_worker_error() -> jsonrpsee::types::ErrorObjectOwned {
+    jsonrpsee::types::ErrorObjectOwned::owned(
+        -32000,
+        "worker is no longer active in this epoch; submit to an active worker",
+        None::<()>,
+    )
 }
 
 #[async_trait]

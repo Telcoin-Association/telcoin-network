@@ -78,7 +78,8 @@ use tn_reth::{
 };
 use tn_test_utils::wait_until;
 use tn_types::{
-    get_available_tcp_port, Address, Genesis, GenesisAccount, MIN_PROTOCOL_BASE_FEE, U256,
+    gas_accumulator::compute_next_base_fee_eip1559, get_available_tcp_port, Address, Genesis,
+    GenesisAccount, MIN_PROTOCOL_BASE_FEE, U256,
 };
 use tracing::info;
 
@@ -233,10 +234,12 @@ async fn test_state_export_import_bootstrap_inner() -> eyre::Result<()> {
             let provider =
                 ProviderBuilder::new().connect_http(stream_url.parse().expect("valid stream url"));
             while !stop.load(Ordering::Relaxed) {
+                // The genesis default fee config holds the base fee at MIN for the whole run, and
+                // the pool refuses a fee cap below MIN: twice MIN always lands.
                 let raw = tx_factory.create_eip1559_encoded(
                     chain.clone(),
                     None,
-                    100,
+                    u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
                     Some(tx_sink),
                     U256::from(1_000u64),
                     Bytes::default(),
@@ -717,29 +720,40 @@ async fn test_state_export_import_idle_epoch_inner() -> eyre::Result<()> {
 ///
 /// `1` is the smallest useful target: any transaction at all overshoots it, so the fee takes the
 /// full +12.5% step at every boundary that saw gas and the full -12.5% step at every boundary that
-/// did not. At single-digit-wei magnitudes integer arithmetic makes both steps exactly 1 wei
-/// (`MIN_PROTOCOL_BASE_FEE` is 7), which is what lets this test predict the recorded value exactly.
+/// did not. Both steps are whole eighths of the current fee, floored at `MIN_PROTOCOL_BASE_FEE`
+/// (at adiri's 7 wei each is exactly 1 wei), so the warm-up budget below is computed with the
+/// chain's own formula, `compute_next_base_fee_eip1559`.
 const FEE_TARGET_GAS: u64 = 1;
 
-/// The fee (wei) worker 0 must reach before the warm-up stops generating traffic.
+/// Steps above `MIN_PROTOCOL_BASE_FEE` worker 0's fee must climb before the warm-up stops
+/// generating traffic.
 ///
-/// Every epoch after the warm-up is idle, and each idle boundary decays the fee one wei, so this
-/// floor is a budget for how many idle boundaries can pass before the exported one and still leave
-/// the recorded word clear of `MIN_PROTOCOL_BASE_FEE` (7). At `10` the exported epoch is at worst
-/// two boundaries past the last gas-bearing one, which records `8` — still above MIN and still
-/// below the exported epoch's own fee, the two facts the final assertion needs. In the common case
-/// it records `10`, three wei of margin.
-const FEE_WARMUP_FLOOR: u64 = 10;
+/// The warm-up floor is MIN taken this many +12.5% steps up: 14_238_281_250 wei at the 10 gwei
+/// floor (10_000_000_000 -> 11_250_000_000 -> 12_656_250_000 -> 14_238_281_250), 10 wei on adiri
+/// (7 -> 8 -> 9 -> 10). Every epoch after the warm-up is idle, and each idle boundary decays the
+/// fee 12.5%, so this floor is a budget for how many idle boundaries can pass before the exported
+/// one and still leave the recorded word clear of MIN. The last gas-bearing epoch runs at the floor
+/// or above and its close records at least 16_018_066_406. In the common case the exported epoch
+/// runs at that fee and records 14_015_808_106. At worst it is two boundaries further on, runs at
+/// 12_263_832_093 and records 10_730_853_082 — still above MIN and still below the exported epoch's
+/// own fee, the two facts the final assertion needs. One boundary more would record MIN.
+const FEE_WARMUP_STEPS: usize = 3;
 
-/// Hard bound on warm-up iterations. Four suffice (7 -> 8 -> 9 -> 10). The loop keys off the
-/// *measured* fee rather than an epoch count, so an epoch poll that skips an epoch — inserting an
-/// idle, decaying epoch into the ladder — costs an extra iteration instead of silently shifting the
-/// ladder out from under the oracle.
+/// Hard bound on warm-up iterations. Four suffice (MIN, then [`FEE_WARMUP_STEPS`] steps). The loop
+/// keys off the *measured* fee rather than an epoch count, so an epoch poll that skips an epoch —
+/// inserting an idle, decaying epoch into the ladder — costs extra iterations instead of silently
+/// shifting the ladder out from under the oracle. An idle epoch takes back a little more than a
+/// busy one adds, so one skip costs at most two extra iterations and two skips at most three: eight
+/// covers both.
 const FEE_WARMUP_MAX_EPOCHS: usize = 8;
 
-/// Gas price for warm-up transfers, far above the single-digit-wei base fee this test runs at, so
-/// the pool never treats a warm-up transaction as underpriced.
-const FEE_WARMUP_GAS_PRICE: u128 = 250;
+/// Gas price for warm-up transfers: twice `MIN_PROTOCOL_BASE_FEE`.
+///
+/// The warm-up stops at the first fee at or above its floor, so no warm-up epoch runs a full step
+/// past that floor (below 16_018_066_406 wei, about 1.6 * MIN), and the pool never treats a warm-up
+/// transaction as underpriced. The pool refuses any fee cap below MIN, so the price cannot be
+/// smaller than that either.
+const FEE_WARMUP_GAS_PRICE: u128 = MIN_PROTOCOL_BASE_FEE as u128 * 2;
 
 /// Value moved by each warm-up transfer (0.001 TEL) — small enough that the dev-funded
 /// `test-source` account covers every iteration.
@@ -833,12 +847,14 @@ async fn land_fee_warmup_tx(
 /// ## Shape
 ///
 /// 1. **Warm up.** Land one transfer per epoch until worker 0's fee is at least
-///    [`FEE_WARMUP_FLOOR`], then stop. Traffic must start in epoch 1 or later: epoch 0 has no
-///    previous epoch to price from and always runs at MIN.
+///    [`FEE_WARMUP_STEPS`] EIP-1559 steps above MIN, then stop. Traffic must start in epoch 1 or
+///    later: epoch 0 has no previous epoch to price from and always runs at MIN.
 /// 2. **Go quiet** and take the import epoch as `current + 1`, read from the registry after the
 ///    last warm-up transfer confirmed. Nothing is submitted after that read, so the import epoch is
 ///    idle by construction — the same case the companion idle test covers — and its close records
-///    one decay step down from its own fee.
+///    one decay step down from its own fee. Once it has closed, land one probe transfer in its
+///    successor, so that epoch's first block is a transaction-bearing block carrying the fee the
+///    epoch was entered on (an idle epoch's lone closing block would only copy its parent's fee).
 /// 3. **Export and import** that idle epoch's bundle into a fresh observer.
 /// 4. **Assert the value.** The oracle is the recorded word itself, read from `WorkerConfigs`
 ///    pinned to the snapshot block, so nothing here depends on inferring which block header carries
@@ -905,10 +921,15 @@ async fn test_state_export_import_recovers_recorded_fee_inner() -> eyre::Result<
     network_advancing(&client_urls)?;
     let provider = ProviderBuilder::new().connect_http(client_urls[0].parse()?);
 
-    // ---- 1) Warm-up: one transfer per epoch until worker 0's fee clears `FEE_WARMUP_FLOOR`.
+    // ---- 1) Warm-up: one transfer per epoch until worker 0's fee clears the warm-up floor, MIN
+    // taken `FEE_WARMUP_STEPS` steps up by the chain's own formula.
     // `test-source` sends every transfer, so its nonce must stay monotonic.
+    let warmup_floor = (0..FEE_WARMUP_STEPS).fold(MIN_PROTOCOL_BASE_FEE, |fee, _| {
+        compute_next_base_fee_eip1559(fee, 21_000, FEE_TARGET_GAS)
+    });
     let funded_key = get_key("test-source");
     let mut last_gas_epoch: Option<(u32, u64)> = None;
+    let mut next_nonce: u128 = 0;
     for (i, nonce) in (0..FEE_WARMUP_MAX_EPOCHS).zip(0_u128..) {
         let next_epoch = last_gas_epoch.map_or(1, |(epoch, _)| epoch + 1);
         wait_for_epoch_at_least(&provider, next_epoch).await?;
@@ -926,25 +947,27 @@ async fn test_state_export_import_recovers_recorded_fee_inner() -> eyre::Result<
             })?;
         info!(target: "restart-test", epoch = snap.epoch_id, block, fee, "fee warm-up epoch");
         last_gas_epoch = Some((snap.epoch_id, fee));
-        if fee >= FEE_WARMUP_FLOOR {
+        next_nonce = nonce + 1;
+        if fee >= warmup_floor {
             break;
         }
     }
     let (gas_epoch, gas_epoch_fee) = last_gas_epoch.expect("the warm-up loop runs at least once");
     eyre::ensure!(
-        gas_epoch_fee >= FEE_WARMUP_FLOOR,
+        gas_epoch_fee >= warmup_floor,
         "worker 0's fee only reached {gas_epoch_fee} after {FEE_WARMUP_MAX_EPOCHS} warm-up epochs \
-         (need {FEE_WARMUP_FLOOR}); the ladder below cannot separate a recorded fee from MIN. Check \
+         (need {warmup_floor}); the ladder below cannot separate a recorded fee from MIN. Check \
          crates/e2e-tests/test_logs/state_export_fee/"
     );
 
     // ---- 2) Go quiet, and pick the import epoch from the chain rather than from `gas_epoch`.
     //
-    // No transaction is submitted after this point, and this read happens after the last warm-up
-    // transfer confirmed, so every epoch strictly greater than the one the registry reports here is
-    // guaranteed to see zero gas. Taking `current + 1` makes the import epoch idle by construction
-    // even if a warm-up transfer was orphaned across a boundary and credited to a later epoch than
-    // the one measured when it was sent.
+    // No transaction is submitted between this read and the import epoch's close (the probe in
+    // step 2b waits for that close), and this read happens after the last warm-up transfer
+    // confirmed, so every epoch after the one the registry reports here, up to and including the
+    // import epoch, is guaranteed to see zero gas. Taking `current + 1` makes the import epoch idle
+    // by construction even if a warm-up transfer was orphaned across a boundary and credited to a
+    // later epoch than the one measured when it was sent.
     let after_warmup = current_epoch(&provider).await?;
     let import_epoch = after_warmup.epoch_id + 1;
     let min_lead_epoch = import_epoch + 2;
@@ -952,6 +975,39 @@ async fn test_state_export_import_recovers_recorded_fee_inner() -> eyre::Result<
         target: "restart-test",
         gas_epoch, gas_epoch_fee, after_warmup = after_warmup.epoch_id, import_epoch,
         "fee warm-up complete; going quiet"
+    );
+
+    // ---- 2b) One probe transfer in epoch `import_epoch + 1`, sent only once the import epoch has
+    // closed, so it cannot touch the word `import_block` recorded.
+    //
+    // An idle epoch's only block is its closing block, which copies its parent's
+    // `base_fee_per_gas` verbatim (see `read_base_fee`): left idle, the first block of the import
+    // epoch's successor would carry the last warm-up block's fee, not the fee that epoch was
+    // entered on. (At 7 wei the two coincided, because an idle step exactly undid a busy one.) The
+    // probe makes that first block a batch block, built at the fee worker 0 entered the epoch on
+    // and accepted by committee peers that check a batch's fee against their own entry read.
+    wait_for_epoch_at_least(&provider, import_epoch + 1).await?;
+    let probe_snap = wait_for_mid_epoch(&provider, &client_urls[0]).await?;
+    let probe_to = address_from_word("state-export-fee-probe");
+    let (probe_block, probe_fee) =
+        land_fee_warmup_tx(&client_urls[0], &funded_key, probe_to, next_nonce).await.map_err(
+            |e| {
+                eyre::eyre!(
+                    "epoch {}: probe tx (nonce {next_nonce}) did not confirm: {e}. Check \
+                     crates/e2e-tests/test_logs/state_export_fee/",
+                    probe_snap.epoch_id
+                )
+            },
+        )?;
+    info!(target: "restart-test", epoch = probe_snap.epoch_id, probe_block, probe_fee, "probe transfer landed");
+    eyre::ensure!(
+        probe_snap.epoch_id == import_epoch + 1 && probe_block == probe_snap.block_height,
+        "the probe transfer landed in block {probe_block}, not as epoch {}'s first block {} (epoch \
+         poll at epoch {}): the first block read below would carry a copied fee instead of the \
+         entered one. Check crates/e2e-tests/test_logs/state_export_fee/",
+        import_epoch + 1,
+        probe_snap.block_height,
+        probe_snap.epoch_id
     );
 
     let registry = ConsensusRegistry::new(CONSENSUS_REGISTRY_ADDRESS, &provider);
@@ -1009,6 +1065,15 @@ async fn test_state_export_import_recovers_recorded_fee_inner() -> eyre::Result<
     // `> MIN` is what separates the recorded word from a defaulted one, and `< stale` is what
     // separates it from the previous boundary's word carried over unchanged. The second also
     // confirms the import epoch really was idle — a boundary that saw gas steps the word UP.
+    //
+    // With a warm-up that stops exactly at its floor (`FEE_WARMUP_STEPS`), the common case reads
+    // stale 16_018_066_406 and expected 14_015_808_106 against MIN 10_000_000_000; the latest
+    // import epoch the budget allows reads stale 12_263_832_093 and expected 10_730_853_082 (a
+    // warm-up that overshoots its floor only widens both gaps). In both, a defaulted MIN and
+    // a carried-over `stale` each differ from `expected`, so the headline assertion can fail. The
+    // guard itself fires when the fixture degenerates: one idle boundary past that budget, or a
+    // warm-up that never left MIN, records exactly MIN, and an import epoch that saw gas records
+    // a word above `stale`.
     eyre::ensure!(
         expected > MIN_PROTOCOL_BASE_FEE && expected < stale,
         "fixture is degenerate: epoch {import_epoch}'s closing block {import_block} recorded \
@@ -1043,10 +1108,17 @@ async fn test_state_export_import_recovers_recorded_fee_inner() -> eyre::Result<
 
     // ---- 5) Control: the live network prices the import epoch's successor at `expected`.
     // `concludeEpoch` records the entered epoch's first block as `closing block + 1`, so
-    // `import_block + 1` is the first block of epoch `import_epoch + 1`. Asserting it here pins the
-    // block the recorded word priced *from the chain*, so the observer comparison below is against
-    // a block whose expected fee is established rather than assumed.
+    // `import_block + 1` is the first block of epoch `import_epoch + 1`: the probe transfer's block
+    // (step 2b). Asserting it here pins the block the recorded word priced *from the chain*, so the
+    // observer comparison below is against a block whose expected fee is established rather than
+    // assumed.
     let first_new_block = import_block + 1;
+    eyre::ensure!(
+        probe_block == first_new_block,
+        "the probe transfer landed in block {probe_block}, but epoch {}'s first block is \
+         {first_new_block}",
+        import_epoch + 1
+    );
     let network_fee = read_base_fee(&client_urls[0], first_new_block)?;
     assert_eq!(
         network_fee, expected,

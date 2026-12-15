@@ -530,7 +530,7 @@
         "overrides": []
       },
       "options": {},
-      "description": "Inbound connections closed at accept without being served, per second, by reason: per_ip_cap (the client's prefix already held --max-connections-per-ip connections, 32 per prefix by default) or proxy_header (a --proxy-protocol peer's PROXY header was missing, malformed or late). These connections never reach the request counters, so no other panel shows them."
+      "description": "Inbound connections closed at accept without being served, per second, by reason: per_ip_cap (the client's prefix already held --max-connections-per-ip connections, 32 per prefix by default), proxy_header (a --proxy-protocol peer's PROXY header was missing, malformed or late) or proxy_header_cap (half of --max-connections connections from --proxy-protocol peers were already waiting for their PROXY headers). These connections never reach the request counters, so no other panel shows them."
     },
     {
       "id": 19,

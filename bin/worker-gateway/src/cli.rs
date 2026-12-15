@@ -59,7 +59,7 @@ const MIN_QUIET_V6_PREFIX: u8 = 32;
 
 /// Mostly stateless reverse proxy in front of Telcoin Network worker JSON-RPC.
 #[derive(Parser)]
-#[command(author, version, about, long_about = None)]
+#[command(author, version, long_version = crate::version::LONG_VERSION, about, long_about = None)]
 pub(crate) struct Cli {
     /// Address the gateway listens on for client JSON-RPC, and for its own
     /// `/health` (liveness) and `/ready` (readiness) endpoints.
@@ -303,9 +303,9 @@ pub(crate) struct Cli {
 
     /// How long a new connection may take to send its complete request headers
     /// before it is disconnected (slow-loris guard). With `--proxy-protocol`, a
-    /// connection from a trusted proxy first gets this long for its PROXY
-    /// header, so its request headers may complete up to twice this long after
-    /// accept.
+    /// connection from a `--proxy-protocol-from` peer first has up to 2s for its
+    /// PROXY header (this long, if that is shorter), so its request headers may
+    /// complete up to that much later after accept.
     #[arg(
         long,
         env = "WORKER_GATEWAY_HEADER_READ_TIMEOUT",
@@ -331,10 +331,10 @@ pub(crate) struct Cli {
     /// over the cap is closed at once, without a response, so one client
     /// cannot hold every `--max-connections` slot.
     /// Keep it at or below the per-IP burst (`--rate-limit-per-ip-burst`, 200
-    /// by default; the default 32 is within it): with
-    /// `--rate-limit-submissions`, a first-seen client's concurrent first
-    /// requests all pass the edge before its entry exists, and are recorded
-    /// against it as debt afterwards.
+    /// by default; the default 32 is within it): with the submission budget
+    /// on (`--rate-limit-submissions`, on by default with `--redirect-queries`),
+    /// a first-seen client's concurrent first requests all pass the edge
+    /// before its entry exists, and are recorded against it as debt afterwards.
     #[arg(
         long,
         env = "WORKER_GATEWAY_MAX_CONNECTIONS_PER_IP",
@@ -377,7 +377,9 @@ pub(crate) struct Cli {
     /// the worker (pending nonce reads and recent submission lookups) may hold
     /// at most a fifth of it (at least one slot), and one over that share is
     /// answered at once with the same `503`. At `1` no slot stays free for
-    /// submissions, and startup warns.
+    /// submissions, and startup warns; it also warns at `0` without
+    /// `--redirect-queries`, where no slot is kept free and reads can take
+    /// every permit the worker has.
     #[arg(long, env = "WORKER_GATEWAY_MAX_UPSTREAM_INFLIGHT", default_value_t = 100)]
     pub(crate) max_upstream_inflight: usize,
 
@@ -406,8 +408,8 @@ pub(crate) struct Cli {
     /// flight gets the whole-request deadline to finish before the connection
     /// is closed, so a response still streaming then is cut off; size the cap
     /// well above the longest legitimate transfer. Must be at least the gateway's own
-    /// single-request bound (`--header-read-timeout`, twice with `--proxy-protocol`, plus the
-    /// whole-request deadline `--upstream-request-timeout` +
+    /// single-request bound (`--header-read-timeout`, plus the PROXY header's 2s with
+    /// `--proxy-protocol`, plus the whole-request deadline `--upstream-request-timeout` +
     /// `--header-read-timeout`) so the first request on a connection can never
     /// be cut off. `0` disables, and then a streamed answer that keeps
     /// arriving, or a client that keeps reading it slowly, holds its class
@@ -536,15 +538,21 @@ pub(crate) struct Cli {
 
     /// Sustained gateway-wide rate reserved for requests made only of
     /// transaction submissions, in requests per second, with a burst of twice
-    /// the rate (default `0` disables it). When set, a submission request's
-    /// first call is metered by this budget and every other request by the
-    /// global rate limit; a submission batch's further calls are charged to
-    /// the per-IP and global limits like any batch's, so this bounds submission
-    /// requests, not submitted transactions. A read flood that empties the
-    /// global bucket no longer refuses single submissions; the per-IP limit
-    /// still applies to both.
-    #[arg(long, env = "WORKER_GATEWAY_RATE_LIMIT_SUBMISSIONS", default_value_t = 0)]
-    pub(crate) rate_limit_submissions: u32,
+    /// the rate (`0` disables it). Unset, the budget is on when
+    /// `--redirect-queries` is set and the per-IP and global rate limits are
+    /// both on, with the global limit's rate and burst (3000/s, burst 6000, at
+    /// the defaults), and off otherwise: without the redirect every read
+    /// reaches the worker too, and a second budget would let the worker
+    /// receive more than `--rate-limit-global`; without the per-IP limit,
+    /// nothing would refuse a request before its body is read. When on, a
+    /// submission request's first call is metered by this budget and every
+    /// other request by the global rate limit; a submission batch's further
+    /// calls are charged to the per-IP and global limits like any batch's, so
+    /// this bounds submission requests, not submitted transactions. A read
+    /// flood that empties the global bucket no longer refuses single
+    /// submissions; the per-IP limit still applies to both.
+    #[arg(long, env = "WORKER_GATEWAY_RATE_LIMIT_SUBMISSIONS")]
+    pub(crate) rate_limit_submissions: Option<u32>,
 
     /// Most client prefixes the per-IP rate limiter tracks at once (default
     /// 100,000); a first-seen client beyond it, once no tracked entry is idle,
@@ -582,8 +590,10 @@ pub(crate) struct Cli {
     /// and take the client address from it; `X-Forwarded-For` is then
     /// believed only when that address is itself in `--trusted-proxies`. A
     /// connection from such a peer whose header is missing, malformed or not
-    /// complete within `--header-read-timeout` is closed; any other peer is
-    /// served as plain HTTP. Off by default; requires a non-empty
+    /// complete within 2s (`--header-read-timeout`, if that is shorter) is
+    /// closed, and so is one that finds half of `--max-connections` from such
+    /// peers, counted across all of them, still waiting for their headers; any
+    /// other peer is served as plain HTTP. Off by default; requires a non-empty
     /// `--proxy-protocol-from` or `--trusted-proxies`. Turn it on only once
     /// every listed peer sends the header on every connection: from a listed
     /// peer that does not, a client's own first bytes are read as the header.
@@ -622,8 +632,8 @@ pub(crate) struct Cli {
     /// Default: the request deadline, `--upstream-request-timeout` +
     /// `--header-read-timeout` (45s at the defaults), so a request whose head
     /// has arrived when the drain starts can run to its deadline. A connection
-    /// still sending its head can be cut up to `--header-read-timeout` (twice
-    /// that with `--proxy-protocol`) before its own deadline. An explicit value
+    /// still sending its head can be cut up to `--header-read-timeout` (2s more
+    /// with `--proxy-protocol`) before its own deadline. An explicit value
     /// is kept as given, and one below the deadline logs a startup warning.
     #[arg(
         long,
@@ -948,23 +958,26 @@ impl Cli {
         // The longest a single request stays live from the gateway's own point
         // of view: up to `header_read_timeout` reading the head before the
         // service's whole-request deadline (see [`crate::app`]) is even armed,
-        // plus that deadline itself. With `--proxy-protocol` a trusted front's
-        // connection may first spend up to another `header_read_timeout` on its
-        // PROXY header. A connection cap below this bound could cut off a
-        // request the gateway still considers live, so reject the combination
-        // at startup.
+        // plus that deadline itself. With `--proxy-protocol` a front's
+        // connection may first spend up to the PROXY header deadline on its
+        // header (2s, or `header_read_timeout` if that is shorter). A connection
+        // cap below this bound could cut off a request the gateway still
+        // considers live, so reject the combination at startup.
         let deadline = request_deadline(self.upstream_request_timeout, self.header_read_timeout);
-        let proxy_header_bound =
-            if self.proxy_protocol { self.header_read_timeout } else { Duration::ZERO };
+        let proxy_header_bound = if self.proxy_protocol {
+            crate::server::proxy_header_timeout(self.header_read_timeout)
+        } else {
+            Duration::ZERO
+        };
         let single_request_bound =
             self.header_read_timeout.saturating_add(deadline).saturating_add(proxy_header_bound);
         max_connection_duration.map_or(Ok(()), |cap| {
             eyre::ensure!(
                 cap >= single_request_bound,
                 "--max-connection-duration ({}) is shorter than the gateway's own \
-                 single-request bound (--header-read-timeout, twice with --proxy-protocol, plus \
-                 the whole-request deadline --upstream-request-timeout + --header-read-timeout \
-                 = {}); raise the cap or set it to 0 to disable it",
+                 single-request bound (--header-read-timeout, plus the PROXY header's 2s with \
+                 --proxy-protocol, plus the whole-request deadline --upstream-request-timeout + \
+                 --header-read-timeout = {}); raise the cap or set it to 0 to disable it",
                 humantime::format_duration(cap),
                 humantime::format_duration(single_request_bound),
             );
@@ -1004,14 +1017,34 @@ impl Cli {
         } else {
             max_inflight_queries
         };
-        if submission_reserve(self.max_upstream_inflight, worker_bound_reads) == Some(0) {
-            warn!(
+        match submission_reserve(self.max_upstream_inflight, worker_bound_reads) {
+            Some(0) => warn!(
                 target: "gateway",
                 max_upstream_inflight = self.max_upstream_inflight,
                 "no worker slot stays free for submissions: one slow read can hold every worker \
                  slot, and every concurrent submission is then refused with 503; raise \
                  --max-upstream-inflight"
-            );
+            ),
+            // an unlimited worker cap keeps no slot free for submissions, and reads reach the
+            // worker either way: every read without a redirect, the reads kept on the worker with
+            // one (their share of the worker slots is a fifth of the cap, so unlimited here)
+            None if query_upstream.is_none() => warn!(
+                target: "gateway",
+                max_inflight_queries,
+                "--max-upstream-inflight is 0 and --redirect-queries is not set: every read goes \
+                 to the worker and no worker slot is kept free for submissions, so reads, from \
+                 this gateway and any other in front of the worker, can take every permit of the \
+                 worker's --rpc.max-connections and leave submissions none; set \
+                 --max-upstream-inflight or --redirect-queries"
+            ),
+            None => warn!(
+                target: "gateway",
+                "--max-upstream-inflight is 0: the reads kept on the worker (pending nonce reads \
+                 and recent submission lookups) have no cap and no worker slot is kept free for \
+                 submissions, so those reads can take every permit of the worker's \
+                 --rpc.max-connections and leave submissions none; set --max-upstream-inflight"
+            ),
+            Some(_) => {}
         }
         if query_cap_reaches_connections(max_inflight_queries, self.max_connections) {
             warn!(
@@ -1082,6 +1115,12 @@ impl Cli {
             resolve_rate_limit(self.rate_limit_per_ip, self.rate_limit_per_ip_burst);
         let rate_limit_global =
             resolve_rate_limit(self.rate_limit_global, self.rate_limit_global_burst);
+        let rate_limit_submissions = resolve_submission_budget(
+            self.rate_limit_submissions,
+            rate_limit_per_ip,
+            rate_limit_global,
+            query_upstream.is_some(),
+        );
         if rate_limit_per_ip.is_some()
             && self.rate_limit_per_ip_max_entries.get() > crate::ratelimit::MAX_QUIET_PER_IP_ENTRIES
         {
@@ -1222,8 +1261,7 @@ impl Cli {
             rate_limit_per_ip,
             rate_limit_prefix,
             rate_limit_global,
-            // no burst flag: the burst derives like a `0` burst on the others
-            rate_limit_submissions: resolve_rate_limit(self.rate_limit_submissions, 0),
+            rate_limit_submissions,
             rate_limit_per_ip_max_entries: self.rate_limit_per_ip_max_entries,
             trusted_proxies,
             proxy_protocol,
@@ -1489,6 +1527,50 @@ fn resolve_rate_limit(rate: u32, burst: u32) -> Option<RateLimit> {
         // the (non-zero) rate rather than panic if that ever fails to hold.
         RateLimit::new(rate, NonZeroU32::new(burst).unwrap_or(rate))
     })
+}
+
+/// The submission budget for `--rate-limit-submissions`, or `None` when it is off.
+///
+/// A rate given is kept, with a burst of twice the rate (there is no burst flag), and `0` turns
+/// the budget off. Unset, the budget is a copy of the global limit `global` when the gateway
+/// redirects queries and the per-IP limit `per_ip` is on too, and off otherwise.
+///
+/// Without the budget, enough clients each within the per-IP limit (30 at the default rates) can
+/// empty the global bucket with reads, and every single submission is then refused with `429`
+/// (#1902). The copy keeps the rates that sharing the global bucket gave: submissions get the
+/// rate the global limit gave them, and reads keep the whole global bucket. A refusal costs a
+/// client more, though: the class charge comes after the body is read and keeps the edge's per-IP
+/// token spent, where the global refusal at the edge refunded it. So a client that keeps retrying
+/// refused requests while reads have emptied the global bucket spends its own per-IP burst, and
+/// its later requests, submissions included, can then be refused at the edge. A client within its
+/// per-IP rate, refusals included, sees no change. The default stays off where the budget would
+/// change more:
+///
+/// - Without a redirect every read reaches the worker too, and the global limit is the rate the
+///   worker receives; a second bucket would let reads and submissions together reach it at twice
+///   that. With a redirect the only reads the worker receives are the reads kept on it, which the
+///   global bucket charges and which hold at most a fifth of the worker slots, so the budget adds
+///   at most its own rate of submission requests to what the worker receives.
+/// - With the global limit off there is no rate to copy, and a budget would add a cap where there
+///   was none.
+/// - With the per-IP limit off the budget's edge check admits every request, so each body would be
+///   read before any rate limit could refuse it, where the global limit alone refuses a request
+///   before its body is read.
+///
+/// With the budget on, the edge runs only the per-IP limit, so the global limit refuses a request
+/// after its body is read: a flood from many clients, each within the per-IP limit, is read and
+/// parsed before its `429`. `--max-connections`, the per-client connection cap and the per-IP limit
+/// bound that work (README, "Rate limiting").
+fn resolve_submission_budget(
+    rate: Option<u32>,
+    per_ip: Option<RateLimit>,
+    global: Option<RateLimit>,
+    redirect: bool,
+) -> Option<RateLimit> {
+    match rate {
+        Some(rate) => resolve_rate_limit(rate, 0),
+        None => global.filter(|_| redirect && per_ip.is_some()),
+    }
 }
 
 /// Turn `--max-inflight-request-bytes` into a budget, or `None` when `0`
@@ -2834,12 +2916,53 @@ mod tests {
         Ok(())
     }
 
+    /// The submission budget a gateway started with `flags` resolves to, as `(rate, burst)`.
+    fn submission_budget(flags: &[&str]) -> eyre::Result<Option<(u32, u32)>> {
+        Ok(cli_with_flags(flags)
+            .into_settings()?
+            .rate_limit_submissions
+            .map(|limit| (limit.rate().get(), limit.burst().get())))
+    }
+
+    /// Unset, the budget copies the global limit on a gateway that redirects queries with both
+    /// rate limits on (#1902), and stays off wherever a copy would change more than which bucket
+    /// a submission draws on.
     #[test]
-    fn submission_budget_is_off_by_default_and_derives_its_burst() -> eyre::Result<()> {
-        assert!(cli_with_flags(&[]).into_settings()?.rate_limit_submissions.is_none());
-        let settings = cli_with_flags(&["--rate-limit-submissions=50"]).into_settings()?;
-        let submissions = settings.rate_limit_submissions.expect("submission budget on");
-        assert_eq!((submissions.rate().get(), submissions.burst().get()), (50, 100));
+    fn submission_budget_defaults_to_the_global_limit_behind_a_redirect() -> eyre::Result<()> {
+        let redirect = "--redirect-queries=https://rpc.example.com/";
+        assert_eq!(submission_budget(&[redirect])?, Some((3_000, 6_000)));
+        // it follows the global limit's rate and burst
+        assert_eq!(submission_budget(&[redirect, "--rate-limit-global=500"])?, Some((500, 1_000)));
+        assert_eq!(
+            submission_budget(&[
+                redirect,
+                "--rate-limit-global=500",
+                "--rate-limit-global-burst=700"
+            ])?,
+            Some((500, 700))
+        );
+        // without a redirect every read reaches the worker, whose rate the global limit bounds
+        assert_eq!(submission_budget(&[])?, None);
+        assert_eq!(submission_budget(&["--rate-limit-global=500"])?, None);
+        // no global limit to copy, and no per-IP limit to refuse a request before its body
+        assert_eq!(submission_budget(&[redirect, "--rate-limit-global=0"])?, None);
+        assert_eq!(submission_budget(&[redirect, "--rate-limit-per-ip=0"])?, None);
+        Ok(())
+    }
+
+    /// A rate given is kept, whatever the other flags, with a burst of twice the rate, and `0`
+    /// turns the budget off.
+    #[test]
+    fn submission_budget_set_explicitly_derives_its_burst() -> eyre::Result<()> {
+        let redirect = "--redirect-queries=https://rpc.example.com/";
+        let set = "--rate-limit-submissions=50";
+        assert_eq!(submission_budget(&[set])?, Some((50, 100)));
+        assert_eq!(submission_budget(&[redirect, set])?, Some((50, 100)));
+        assert_eq!(
+            submission_budget(&[redirect, set, "--rate-limit-global=0", "--rate-limit-per-ip=0"])?,
+            Some((50, 100))
+        );
+        assert_eq!(submission_budget(&[redirect, "--rate-limit-submissions=0"])?, None);
         Ok(())
     }
 
@@ -3146,13 +3269,24 @@ mod tests {
 
     #[test]
     fn proxy_protocol_counts_its_header_in_the_single_request_bound() {
-        // 10s for the proxy header, then the default 55s bound
+        // 2s for the proxy header, then the default 55s bound
         let flags = ["--proxy-protocol", "--trusted-proxies=10.0.0.0/8"];
-        let below = cli_with_flags(&[&flags[..], &["--max-connection-duration=55s"]].concat())
+        let below = cli_with_flags(&[&flags[..], &["--max-connection-duration=56s"]].concat())
             .into_settings();
         assert!(below.is_err(), "the proxy header's read time must count toward the bound");
-        let boundary = cli_with_flags(&[&flags[..], &["--max-connection-duration=65s"]].concat())
+        let boundary = cli_with_flags(&[&flags[..], &["--max-connection-duration=57s"]].concat())
             .into_settings();
+        assert!(boundary.is_ok(), "a cap equal to the bound must be accepted");
+        // a header read timeout under 2s bounds the proxy header too:
+        // 1s + (35s + 1s) + 1s
+        let short = ["--header-read-timeout=1s"];
+        let below =
+            cli_with_flags(&[&flags[..], &short[..], &["--max-connection-duration=37s"]].concat())
+                .into_settings();
+        assert!(below.is_err(), "the bound counts the proxy header's time");
+        let boundary =
+            cli_with_flags(&[&flags[..], &short[..], &["--max-connection-duration=38s"]].concat())
+                .into_settings();
         assert!(boundary.is_ok(), "a cap equal to the bound must be accepted");
     }
 
@@ -3248,6 +3382,37 @@ mod tests {
             let (settings, logs) = into_settings_logged(cli_with_flags(flags));
             settings?;
             assert!(!logs.contains(WARNING), "{flags:?}: {logs}");
+        }
+        Ok(())
+    }
+
+    /// An unlimited worker cap keeps no worker slot free for submissions; without a redirect
+    /// every read takes one, so startup warns (#1902).
+    #[test]
+    fn unlimited_worker_cap_warns() -> eyre::Result<()> {
+        const WITHOUT_REDIRECT: &str =
+            "--max-upstream-inflight is 0 and --redirect-queries is not set";
+        const WITH_REDIRECT: &str = "--max-upstream-inflight is 0: the reads kept on the worker";
+        let redirect = "--redirect-queries=https://rpc.example.com/";
+        for flags in [
+            &["--max-upstream-inflight=0"][..],
+            &["--max-upstream-inflight=0", "--max-inflight-queries=4"],
+        ] {
+            let (settings, logs) = into_settings_logged(cli_with_flags(flags));
+            settings?;
+            assert!(logs.contains(WITHOUT_REDIRECT), "{flags:?}: {logs}");
+            assert!(!logs.contains(WITH_REDIRECT), "{flags:?}: {logs}");
+        }
+        // with the redirect only the reads kept on the worker reach it, still uncapped
+        let flags = ["--max-upstream-inflight=0", redirect];
+        let (settings, logs) = into_settings_logged(cli_with_flags(&flags));
+        settings?;
+        assert!(logs.contains(WITH_REDIRECT), "{flags:?}: {logs}");
+        assert!(!logs.contains(WITHOUT_REDIRECT), "{flags:?}: {logs}");
+        for flags in [&[][..], &[redirect], &["--max-upstream-inflight=1"]] {
+            let (settings, logs) = into_settings_logged(cli_with_flags(flags));
+            settings?;
+            assert!(!logs.contains("--max-upstream-inflight is 0"), "{flags:?}: {logs}");
         }
         Ok(())
     }
@@ -4386,5 +4551,74 @@ mod tests {
         .expect_err("--config conflicts with the inline upstream flags");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
         assert_eq!(redacted_parse_error(&err), None);
+    }
+
+    /// The flags the node deployment scripts (tn-node-deployment,
+    /// `lib/gateway.sh`) pass in the unit they render. The scripts refuse an
+    /// image whose `--help` lacks one, so renaming or removing one here breaks
+    /// every installed gateway at its next update.
+    const DEPLOYMENT_FLAGS: [&str; 8] = [
+        "--listen-addr",
+        "--probe-addr",
+        "--metrics",
+        "--upstream-rpc-url",
+        "--upstream-readiness-url",
+        "--worker-id",
+        "--redirect-queries",
+        "--trusted-proxies",
+    ];
+
+    /// Whether `help` lists `flag` whole, matched as the deployment scripts
+    /// match it: with no letter, digit or `-` on either side, so
+    /// `--redirect-queries-header` does not count as `--redirect-queries`.
+    fn lists_flag(help: &str, flag: &str) -> bool {
+        let part_of_a_flag = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        help.match_indices(flag).any(|(at, _)| {
+            let before = help[..at].chars().next_back();
+            let after = help[at + flag.len()..].chars().next();
+            !before.is_some_and(part_of_a_flag) && !after.is_some_and(part_of_a_flag)
+        })
+    }
+
+    /// The deployment scripts check every flag in [`DEPLOYMENT_FLAGS`] against
+    /// the image's `--help`, which they run in a container with no network, a
+    /// read-only root and an unprivileged user, before they accept the image.
+    /// So `--help` must list each flag whole, and must succeed with no other
+    /// argument and nothing from the environment.
+    #[test]
+    fn help_lists_every_flag_the_deployment_scripts_pass() {
+        use clap::CommandFactory as _;
+
+        // `--help` alone, parsed with no env fallback, stops the parse with
+        // clap's help, which `main` lets clap print and exit 0 with
+        let err = test_command()
+            .try_get_matches_from(["worker-gateway", "--help"])
+            .expect_err("--help stops the parse");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert_eq!(err.exit_code(), 0);
+        assert_eq!(redacted_parse_error(&err), None);
+        let printed = err.to_string();
+        let rendered = Cli::command().render_long_help().to_string();
+        let command = Cli::command();
+        for flag in DEPLOYMENT_FLAGS {
+            assert!(lists_flag(&rendered, flag), "--help must list {flag}:\n{rendered}");
+            assert!(lists_flag(&printed, flag), "--help must print {flag}:\n{printed}");
+            // the help's prose names some flags too, so a renamed flag can stay
+            // in `--help` after it is gone from the command line, which the
+            // scripts' check cannot see
+            let long = flag.trim_start_matches("--");
+            assert!(
+                command.get_arguments().any(|arg| arg.get_long() == Some(long)),
+                "{flag} must be a flag the gateway accepts"
+            );
+        }
+
+        // the match takes whole flags only
+        assert!(lists_flag("  --metrics <METRICS>", "--metrics"));
+        assert!(lists_flag("--metrics", "--metrics"));
+        assert!(!lists_flag("  --redirect-queries-header <LINE>", "--redirect-queries"));
+        assert!(!lists_flag("  x--metrics", "--metrics"));
+        assert!(rendered.contains("--redirect-queries-header"));
+        assert!(!lists_flag(&rendered, "--redirect-queries-head"), "a prefix of a flag is no flag");
     }
 }

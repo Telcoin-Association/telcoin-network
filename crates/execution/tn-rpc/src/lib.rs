@@ -6,12 +6,12 @@ mod rpc_ext;
 
 pub use rpc_ext::{TelcoinNetworkRpcExt, TelcoinNetworkRpcExtApiServer};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
+use std::{future::Future, time::Duration};
 use thiserror::Error;
 use tn_types::{
     Address, AuthorityIdentifier, BlsPublicKey, Bytes, ConsensusHeader, ConsensusHeaderDigest,
     Epoch, EpochCertificate, EpochDigest, EpochRecord, Multiaddr, NetworkPublicKey, NodeMode,
-    WorkerId,
+    Round, WorkerId,
 };
 
 /// Contain the node's identifying info to provide over RPC.
@@ -224,6 +224,111 @@ pub enum RpcEntrySource {
     Unresolved,
 }
 
+/// Whether this node is signing in the current epoch, served by `tn_signingStatus`.
+///
+/// A validator signs each header it proposes and a vote for each peer header it accepts, so a
+/// committee member that takes part in consensus signs several times every round. `signing` is
+/// true only while that is visibly happening: the node is an active committee member, and its
+/// newest header or vote is at most [`Self::WINDOW_ROUNDS`] rounds below `current_round` and was
+/// made at most [`Self::WINDOW`] ago. The round bound catches a node that still signs but has
+/// fallen behind the committee. The time bound catches a node that has lost its peers: it sees no
+/// newer round, so the round bound alone would keep it signing forever.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcSigningStatus {
+    /// The epoch the node last entered; the rounds below belong to it.
+    pub epoch: Epoch,
+    /// The node's consensus participation mode when the request was answered.
+    pub node_mode: NodeMode,
+    /// The highest round of `epoch` the node knows of (see
+    /// [`RpcSigningActivity::current_round`]).
+    pub current_round: Round,
+    /// The highest round of a header the node proposed in `epoch`, or `None` if it has proposed
+    /// none.
+    pub last_header_round: Option<Round>,
+    /// The highest round of a peer header the node created a vote for in `epoch`, or `None` if it
+    /// has created none.
+    pub last_vote_round: Option<Round>,
+    /// Milliseconds since the node last proposed a header or created a vote in `epoch`, or `None`
+    /// if it has done neither.
+    pub last_signature_age_ms: Option<u64>,
+    /// True when the node is an active committee member whose newest header or vote is within
+    /// [`Self::WINDOW_ROUNDS`] rounds of `current_round` and [`Self::WINDOW`] of now.
+    pub signing: bool,
+}
+
+impl RpcSigningStatus {
+    /// How many rounds the node's newest signature may trail `current_round`.
+    ///
+    /// A committee member that takes part votes on its peers' headers of the round it is in, so in
+    /// normal operation its newest signature is at most a round or two below the highest round it
+    /// knows of. Ten rounds leaves room for a node that runs a few rounds behind under load, and
+    /// stays well inside the activity window (40 rounds at the default `gc_depth` of 50) past
+    /// which the node demotes itself to catch up.
+    pub const WINDOW_ROUNDS: Round = 10;
+
+    /// How long ago the node's newest signature may have been made.
+    ///
+    /// A node cut off from its peers learns of no newer round and keeps re-sending its last
+    /// header, which signs nothing new, so this bounds how long such a node still reports signing.
+    /// A committee that makes progress gives each member new headers to vote on every round, and
+    /// even an idle one takes about one `max_header_delay` (2.5 s by default) per round, so thirty
+    /// seconds without a new signature is a dozen rounds missed. A committee that stalls as a whole
+    /// stops every member signing, and each then reports so.
+    pub const WINDOW: Duration = Duration::from_secs(30);
+
+    /// The status for `activity`: its fields, plus whether they show the node signing.
+    pub fn new(activity: RpcSigningActivity) -> Self {
+        let RpcSigningActivity {
+            epoch,
+            node_mode,
+            current_round,
+            last_header_round,
+            last_vote_round,
+            since_last_signature,
+        } = activity;
+        // `None` orders below every round, so this is the newer of the two, if any
+        let newest_round = last_header_round.max(last_vote_round);
+        let signing = node_mode == NodeMode::CvvActive
+            && newest_round
+                .is_some_and(|round| round.saturating_add(Self::WINDOW_ROUNDS) >= current_round)
+            && since_last_signature.is_some_and(|age| age <= Self::WINDOW);
+        Self {
+            epoch,
+            node_mode,
+            current_round,
+            last_header_round,
+            last_vote_round,
+            last_signature_age_ms: since_last_signature
+                .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX)),
+            signing,
+        }
+    }
+}
+
+/// What the consensus layer knows about this node's own signatures in its current epoch, for
+/// [`RpcSigningStatus`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RpcSigningActivity {
+    /// The epoch the node last entered.
+    pub epoch: Epoch,
+    /// The node's current consensus participation mode.
+    pub node_mode: NodeMode,
+    /// The highest round of `epoch` the node knows of: the largest of the round its proposer is
+    /// in, its committed round, and the leader round of the newest consensus header of `epoch` it
+    /// has seen. A node that follows the committee from behind learns the committee's round from
+    /// that header.
+    pub current_round: Round,
+    /// The highest round of a header the node proposed in `epoch`. A header re-sent unchanged is
+    /// not counted.
+    pub last_header_round: Option<Round>,
+    /// The highest round of a peer header the node created a new vote for in `epoch`. A vote
+    /// returned again for a header it already voted for is not counted.
+    pub last_vote_round: Option<Round>,
+    /// How long ago the node last proposed a header or created a vote in `epoch`.
+    pub since_last_signature: Option<Duration>,
+}
+
 /// Trait used to get primary data for our RPC extension (tn namespace).
 pub trait EngineToPrimary {
     /// Retrieve the latest consensus block.
@@ -258,6 +363,11 @@ pub trait EngineToPrimary {
     /// Read live so callers can observe transient modes (e.g. `CvvInactive` while a restarted node
     /// catches up); it is not part of the static [`RpcNodeInfo`].
     fn node_mode(&self) -> NodeMode;
+    /// Return what the consensus layer knows about this node's own signatures in its current
+    /// epoch.
+    ///
+    /// Read live from memory, so the call is cheap and touches no storage.
+    fn signing_activity(&self) -> RpcSigningActivity;
     /// Return the admission view of every swarm this node runs.
     ///
     /// Returns `None` until the node's networks have started; the RPC layer reports that as "not

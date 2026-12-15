@@ -2,8 +2,11 @@
 //!
 //! [`TxForwarder::submit`] sends the client's bytes as `eth_sendRawTransaction` to the first
 //! target that is not demoted, then down the list. A JSON-RPC error reply to the request is the
-//! validator's verdict and ends the walk: the client receives the error object unchanged. A
-//! request too large to send (refused by the client's own size cap, or answered with HTTP 413)
+//! validator's verdict and ends the walk: the client receives the error object unchanged. The
+//! one exception is [`POOL_FULL_CODE`] (`-32003`, "txpool is full"), which describes the
+//! target's pool rather than the transaction: the walk moves to the next target without
+//! demoting this one, and the client receives the last such answer only when no target accepts.
+//! A request too large to send (refused by the client's own size cap, or answered with HTTP 413)
 //! also ends the walk, with the oversized-request error: the bytes are at fault, not the target,
 //! and failing over would upload them to every target in turn. Anything else short of a reply (a
 //! refused or reset connection, a timeout, another non-2xx status, an oversized or malformed
@@ -91,6 +94,15 @@ const REQUEST_SIZE_HEADROOM: u32 = 1024;
 /// attempt timeout, which bounds the load one public node can put on its validator.
 pub(crate) const MAX_INFLIGHT_PER_TARGET: usize = 128;
 
+/// The JSON-RPC code reth answers a full pool with (`RpcPoolError::TxPoolOverflow`, "txpool is
+/// full"). Another target's pool may have room, so this answer moves the submission to the next
+/// target instead of ending it.
+///
+/// Reth also uses this code as its catch-all for invalid-transaction variants with no code of
+/// their own (insufficient funds, for example). Every target repeats such a verdict, so failing
+/// over on it costs one attempt per target and the client still receives the same error.
+pub(crate) const POOL_FULL_CODE: i32 = -32003;
+
 /// The least time between two "all targets failed" warnings.
 const UNAVAILABLE_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -120,6 +132,9 @@ pub(crate) struct TxForwarder {
     last_unavailable_warn_ms: AtomicU64,
     /// Whether the "set on a committee member" warning has been logged.
     committee_warned: AtomicBool,
+    /// `--forward-txs-mirror`: whether each worker's submission handler copies an accepted
+    /// transaction into its own pool.
+    mirror: bool,
 }
 
 impl TxForwarder {
@@ -161,12 +176,25 @@ impl TxForwarder {
             started: Instant::now(),
             last_unavailable_warn_ms: AtomicU64::new(NEVER),
             committee_warned: AtomicBool::new(false),
+            mirror: false,
         })
     }
 
     /// The `--sanitize-txs` checks, or `None` when the precheck is the fee cap alone.
     pub(crate) const fn sanitize(&self) -> Option<SanitizeRules> {
         self.sanitize
+    }
+
+    /// Set `--forward-txs-mirror`. The relay itself never reads it: each worker's RPC server
+    /// reads it once, when it builds its submission handler.
+    pub(crate) const fn with_mirror(mut self, mirror: bool) -> Self {
+        self.mirror = mirror;
+        self
+    }
+
+    /// Whether `--forward-txs-mirror` is set.
+    pub(crate) const fn mirror(&self) -> bool {
+        self.mirror
     }
 
     /// Mark the committee-member warning as logged. `true` only for the first call, so the
@@ -191,9 +219,14 @@ impl TxForwarder {
     ///
     /// `Ok` carries the hash a target returned. `Err` carries a target's JSON-RPC error object
     /// exactly as received, the oversized-request error when the request is too large to send,
-    /// or the fixed unavailable error when no target answered within [`SUBMIT_BUDGET`].
+    /// or the fixed unavailable error when no target answered within [`SUBMIT_BUDGET`]. A
+    /// [`POOL_FULL_CODE`] answer is not a verdict: the next target is tried, and the client
+    /// receives the last such answer if no later target gives a verdict.
     pub(crate) async fn submit(&self, bytes: &Bytes) -> Result<B256, ErrorObjectOwned> {
         let deadline = Instant::now() + self.timeouts.budget;
+        // the last full-pool answer, returned instead of the unavailable error when no target
+        // gives a verdict: a target did answer, and "txpool is full" tells the client to retry
+        let mut pool_full = None;
         for index in self.attempt_order() {
             let Some(target) = self.targets.get(index) else { continue };
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -214,6 +247,19 @@ impl TxForwarder {
                     target.clear_demotion();
                     RpcTxForwardMetrics::record_outcome(RpcTxForwardOutcome::Accepted);
                     return Ok(hash);
+                }
+                Ok(Err(ClientError::Call(error))) if error.code() == POOL_FULL_CODE => {
+                    // the target answered, so it is healthy and keeps its place, but a full
+                    // pool says nothing about the transaction: another target may have room
+                    debug!(
+                        target: "tn::rpc::forward",
+                        target_index = index,
+                        code = error.code(),
+                        "target pool is full; trying the next target"
+                    );
+                    target.clear_demotion();
+                    pool_full = Some(error);
+                    continue;
                 }
                 Ok(Err(ClientError::Call(error))) => {
                     // the target answered this request (`ReplyIdCheck` matched the id): its
@@ -263,6 +309,10 @@ impl TxForwarder {
             };
             target.demote_until(self.now_ms().saturating_add(millis(self.timeouts.cooldown)));
             RpcTxForwardMetrics::record_target_failure(index, kind);
+        }
+        if let Some(error) = pool_full {
+            RpcTxForwardMetrics::record_outcome(RpcTxForwardOutcome::UpstreamError);
+            return Err(error);
         }
         RpcTxForwardMetrics::record_outcome(RpcTxForwardOutcome::Unavailable);
         self.warn_unavailable();
@@ -319,6 +369,7 @@ impl fmt::Debug for TxForwarder {
         f.debug_struct("TxForwarder")
             .field("targets", &self.targets.len())
             .field("sanitize", &self.sanitize)
+            .field("mirror", &self.mirror)
             .finish_non_exhaustive()
     }
 }

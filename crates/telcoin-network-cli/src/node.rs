@@ -18,12 +18,12 @@ use std::{
     sync::Arc,
     thread::available_parallelism,
 };
-use tn_config::{Config, KeyConfig, PidLock, TelcoinDirs, BLS_KEYFILE};
+use tn_config::{Config, KeyConfig, PidLock, TelcoinDirs, BLS_KEYFILE, BLS_WRAPPED_KEYFILE_BACKUP};
 use tn_node::{engine::TnBuilder, HealthcheckBind};
 use tn_reth::{parse_socket_address, RethChainSpec, RethCommand, RethConfig, FAUCET_ENABLED};
 use tn_types::{
-    BlsPublicKey, BootstrapServer, Committee, Genesis, ADIRI_CHAIN_ID, B256, MAINNET_CHAIN_ID,
-    MAINNET_GENESIS,
+    BlsPublicKey, BootstrapServer, Committee, Epoch, Genesis, ADIRI_CHAIN_ID, B256,
+    MAINNET_CHAIN_ID, MAINNET_GENESIS,
 };
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
@@ -97,8 +97,29 @@ impl NamedChain {
     }
 }
 
+/// Closing section of `node --help` naming the reth transaction-pool flags that parse but do
+/// nothing on Telcoin Network (issue #1384).
+///
+/// A doc comment on the flattened `txpool` field cannot carry this: clap shows no help for a
+/// `#[clap(flatten)]` field. `test_inert_txpool_flags_named_in_long_help` checks that every flag
+/// named here is still registered, so a reth upgrade that renames one fails the test.
+const INERT_TXPOOL_FLAGS_HELP: &str = "\
+Transaction-pool flags with no effect on Telcoin Network:
+  Blob pool: --txpool.blobpool-max-count, --txpool.blobpool-max-size,
+    --txpool.blob-cache-size, --txpool.max-cached-entries, --blobpool.pricebump and
+    --txpool.disable-blobs-support. The pool rejects blob (EIP-4844) transactions, so blob
+    support is always off. As in reth, --txpool.disable-blobs-support cannot be passed with
+    the first three or with --blobpool.pricebump.
+  Local transaction backup: --txpool.transactions-backup (alias --txpool.journal) and
+    --txpool.disable-transactions-backup (alias --txpool.disable-journal), which cannot be
+    passed together. The pool is held in memory only; nothing is saved or restored across a
+    restart.
+  --txpool.no-local-transactions-propagation: no transaction enters the pool with local
+    origin, and the node does not gossip transactions over devp2p.";
+
 /// Start the node
 #[derive(Debug, Parser)]
+#[command(after_long_help = INERT_TXPOOL_FLAGS_HELP)]
 pub struct NodeCommand<Ext: clap::Args + fmt::Debug = NoArgs> {
     /// Join a named telcoin network (for instance test or main net).
     #[arg(long, value_name = "NAMED_TN_NETWORK", verbatim_doc_comment)]
@@ -192,8 +213,9 @@ pub struct NodeCommand<Ext: clap::Args + fmt::Debug = NoArgs> {
     /// liveness, `/health/workers` and `/health/network`. Unset starts no listener. A bind
     /// failure stops startup; an unparsable value is rejected here.
     ///
-    /// Each connection is handled synchronously in the accept loop with a read timeout; no
-    /// connection limits or rate limiting, so keep the bind private.
+    /// Connections are served concurrently, up to 64 at a time, and a client that sends no
+    /// request holds its connection for at most 2 s, so idle clients do not hold up a probe.
+    /// There is no authentication or rate limiting, so keep the bind private.
     #[arg(long, value_name = "PORT|ADDR", global = true, env = "HEALTHCHECK_TCP_PORT")]
     pub healthcheck: Option<HealthcheckBind>,
 
@@ -255,13 +277,16 @@ impl<Ext: clap::Args + fmt::Debug> NodeCommand<Ext> {
             leader_seeded_ordering_fork_epoch = tn_types::forks::LEADER_SEEDED_ORDERING_FORK_EPOCH,
             subsecond_timestamp_fork_epoch = tn_types::forks::SUBSECOND_TIMESTAMP_FORK_EPOCH,
             governance_safe_fork_epoch = tn_types::forks::GOVERNANCE_SAFE_FORK_EPOCH,
+            leader_schedule_window_fork_epoch =
+                tn_types::forks::LEADER_SCHEDULE_WINDOW_FORK_EPOCH,
             "fork schedule (adiri)"
         );
         #[cfg(not(feature = "adiri"))]
         info!(
             target: "cli",
             "fork schedule: seed_signature, multi_workers, prevrandao, \
-             leader_seeded_ordering, and subsecond_timestamp active from genesis"
+             leader_seeded_ordering, subsecond_timestamp, and leader_schedule_window active from \
+             genesis"
         );
 
         // Both lines above report compiled fork points, which a `test-utils` binary does not have
@@ -340,6 +365,7 @@ impl<Ext: clap::Args + fmt::Debug> NodeCommand<Ext> {
             ));
         }
         validate_bls_key_protection(chain_id, key_config.bls_key_is_cleartext())?;
+        validate_fork_overrides(chain_id, &tn_types::forks::fork_epoch_overrides())?;
         warn_stale_cleartext_bls_key(
             chain_id,
             key_config.bls_key_is_cleartext(),
@@ -378,6 +404,12 @@ impl<Ext: clap::Args + fmt::Debug> NodeCommand<Ext> {
         // Refuse a second node on this datadir before opening the execution database a live node
         // may hold; the node keeps the lock for its lifetime (handed over in the builder).
         let pid_lock = PidLock::acquire(&tn_datadir)?;
+        // the key opened with the passphrase this node was given, so the copy a `keytool rewrap`
+        // kept under the previous passphrase is no longer needed; done under the datadir lock,
+        // which a rewrap also holds, and never fatal
+        if let Err(e) = key_config.remove_rewrap_backup(&tn_datadir) {
+            warn!(target: "cli", "could not remove {BLS_WRAPPED_KEYFILE_BACKUP}: {e}");
+        }
         // create dbs to survive between sync state transitions
         let reth_db = open_execution_database(&node_config, &tn_datadir)?;
         // the bundled committee is written only once every startup check above and the database
@@ -517,6 +549,34 @@ pub(crate) fn validate_bls_key_protection(chain_id: u64, cleartext_key: bool) ->
              the key was read from node-keys/bls.key without a passphrase (for example with \
              --bls-passphrase-source no-passphrase); mainnet requires a passphrase-encrypted key \
              (bls.kw) and a passphrase source"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse fork-epoch overrides on mainnet (chain id [`MAINNET_CHAIN_ID`]).
+///
+/// `overrides` is [`tn_types::forks::fork_epoch_overrides`]: the `TN_*_FORK_EPOCH` variables in
+/// force. Only a binary built with `tn-types/test-utils` reads them. A release build
+/// (`-p telcoin-network`) leaves that feature off and always passes an empty list, but a
+/// workspace-root source build pulls it in through `e2e-tests`. Such a binary would follow its
+/// environment's fork schedule on mainnet instead of the network's, and fork away from the other
+/// validators at the first gate they disagree on. Nothing lifts the refusal. Other chain ids,
+/// the e2e and adiri test lanes among them, keep the overrides.
+pub(crate) fn validate_fork_overrides(
+    chain_id: u64,
+    overrides: &[(&'static str, Epoch)],
+) -> eyre::Result<()> {
+    if chain_id == MAINNET_CHAIN_ID && !overrides.is_empty() {
+        let set = overrides
+            .iter()
+            .map(|(var, fork_epoch)| format!("{var}={fork_epoch}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(eyre::eyre!(
+            "refusing to start on mainnet (chain id {MAINNET_CHAIN_ID}) with fork-epoch overrides \
+             set: {set}; they are for test chains only, and this binary was built with test-utils, \
+             which a release build leaves out"
         ));
     }
     Ok(())
@@ -1120,6 +1180,42 @@ mod tests {
         Ok(())
     }
 
+    /// `node --help` names every inert transaction-pool flag (issue #1384), and each name is
+    /// still a flag the command registers, so the text cannot go stale on a reth upgrade.
+    #[test]
+    fn test_inert_txpool_flags_named_in_long_help() {
+        use clap::CommandFactory as _;
+
+        const INERT: [&str; 11] = [
+            "txpool.blobpool-max-count",
+            "txpool.blobpool-max-size",
+            "txpool.blob-cache-size",
+            "txpool.max-cached-entries",
+            "blobpool.pricebump",
+            "txpool.disable-blobs-support",
+            "txpool.transactions-backup",
+            "txpool.journal",
+            "txpool.disable-transactions-backup",
+            "txpool.disable-journal",
+            "txpool.no-local-transactions-propagation",
+        ];
+        let mut command = NodeCommand::<NoArgs>::command();
+        let registered: Vec<&str> = command
+            .get_arguments()
+            .flat_map(|arg| {
+                arg.get_long().into_iter().chain(arg.get_all_aliases().into_iter().flatten())
+            })
+            .collect();
+        for flag in INERT {
+            assert!(registered.contains(&flag), "--{flag} is no longer a node flag");
+        }
+        let help = command.render_long_help().to_string();
+        for flag in INERT {
+            assert!(help.contains(&format!("--{flag}")), "--{flag} missing from node --help");
+        }
+        assert!(!command.render_help().to_string().contains("no effect on Telcoin Network"));
+    }
+
     /// An empty value reads as unset; booleans parse as clap's boolish parser does, in any case;
     /// anything else is an argument error.
     #[test]
@@ -1189,6 +1285,29 @@ mod tests {
         assert!(msg.contains("no-passphrase"), "{msg}");
         assert!(msg.contains("bls.kw"), "{msg}");
         assert!(!msg.contains("allow-cleartext"), "{msg}");
+    }
+
+    /// Any fork-epoch override in force stops a mainnet start, and the error names each one.
+    #[test]
+    fn fork_overrides_refused_on_mainnet() {
+        let overrides = [("TN_PREVRANDAO_FORK_EPOCH", 0), ("TN_MULTI_WORKERS_FORK_EPOCH", 3)];
+        let err = validate_fork_overrides(MAINNET_CHAIN_ID, &overrides)
+            .expect_err("overrides on mainnet");
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("mainnet (chain id {MAINNET_CHAIN_ID})")), "{msg}");
+        assert!(msg.contains("TN_PREVRANDAO_FORK_EPOCH=0"), "{msg}");
+        assert!(msg.contains("TN_MULTI_WORKERS_FORK_EPOCH=3"), "{msg}");
+    }
+
+    /// Mainnet starts with no override in force, and other chains keep their overrides: adiri's
+    /// governance-safe lane, devnet, and the e2e ceremony's default chain id.
+    #[test]
+    fn fork_overrides_allowed_off_mainnet() {
+        assert!(validate_fork_overrides(MAINNET_CHAIN_ID, &[]).is_ok());
+        let overrides = [("TN_GOVERNANCE_SAFE_FORK_EPOCH", 1)];
+        for chain_id in [ADIRI_CHAIN_ID, DEVNET_CHAIN_ID, 911_329] {
+            assert!(validate_fork_overrides(chain_id, &overrides).is_ok(), "chain id {chain_id}");
+        }
     }
 
     /// An encrypted key passes on mainnet, and other chain ids accept a cleartext key.
@@ -1396,6 +1515,55 @@ mod tests {
         // written for the launcher
         assert!(dir.path().to_path_buf().committee_path().exists());
         assert!(dir.path().to_path_buf().reth_db_path().exists());
+        Ok(())
+    }
+
+    /// The `bls.kw.bak` a `keytool rewrap` keeps survives a start with the previous passphrase,
+    /// which no longer opens the key, and is removed by the first start that opens the key with
+    /// the new one.
+    #[cfg(not(feature = "adiri"))]
+    #[test]
+    fn node_start_removes_the_rewrap_backup() -> eyre::Result<()> {
+        use crate::keytool::KeyArgs;
+        use tn_types::test_utils::CommandParser;
+
+        // a build that carries the faucet mint is refused on mainnet before the datadir lock
+        if FAUCET_ENABLED {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let datadir = dir.path().to_str().ok_or_else(|| eyre::eyre!("utf-8 temp path"))?;
+        let tn_datadir = dir.path().to_path_buf();
+        let secret = |value: &str| zeroize::Zeroizing::new(value.to_owned());
+        // one PBKDF2 round keeps the key operations fast; the backup handling does not depend
+        // on the work factor
+        CommandParser::<KeyArgs>::try_parse_from([
+            "tn",
+            "generate",
+            "validator",
+            "--workers",
+            "1",
+            "--address",
+            "0",
+        ])?
+        .args
+        .execute_insecure(tn_datadir.clone(), Some(secret("old passphrase")), 1)?;
+        KeyConfig::rewrap_insecure(
+            &tn_datadir,
+            secret("old passphrase"),
+            || Ok(secret("new passphrase")),
+            1,
+        )?;
+        let backup = tn_datadir.node_keys_path().join(BLS_WRAPPED_KEYFILE_BACKUP);
+        assert!(backup.exists());
+
+        let err = run_mainnet_node(datadir, Some(secret("old passphrase")), &[])
+            .expect_err("the previous passphrase no longer opens the key");
+        assert!(format!("{err:#}").contains("wrong passphrase"), "{err:#}");
+        assert!(backup.exists(), "a start that did not open the key keeps the backup");
+
+        run_mainnet_node(datadir, Some(secret("new passphrase")), &[])?;
+        assert!(!backup.exists(), "the start that opened the rewrapped key removes the backup");
         Ok(())
     }
 }

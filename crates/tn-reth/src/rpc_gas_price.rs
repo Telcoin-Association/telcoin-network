@@ -4,10 +4,11 @@
 //! tips of recent blocks (`suggest_tip_cap`, reth `crates/rpc/rpc-eth/src/gas_oracle.rs`)
 //! and adds the latest header's base fee for `eth_gasPrice`. No sampling regime lets
 //! that oracle quote TN correctly (issue #1305):
-//! - TN's base fee is flat within an epoch and sits at the worker's on-chain `WorkerConfigs` fee, 7
-//!   wei today. An honestly priced transaction therefore has an effective tip of 0 or 1 wei, below
-//!   the oracle's 2-wei `ignore_price` floor, so the oracle discards every honest sample and falls
-//!   back to a cached `last_price` that never decays (1 gwei on a fresh process);
+//! - TN's base fee is flat within an epoch and sits at the worker's on-chain `WorkerConfigs` fee,
+//!   which starts at [`MIN_PROTOCOL_BASE_FEE`] (7 wei on adiri). An honestly priced transaction
+//!   therefore has an effective tip of 0 or 1 wei, below the oracle's 2-wei `ignore_price` floor,
+//!   so the oracle discards every honest sample and falls back to a cached `last_price` that never
+//!   decays (1 gwei on a fresh process);
 //! - a client that prices off the quote and re-submits feeds its bumped price back into the sample
 //!   window, so the estimate compounds by the client's bump factor until reth's 500-gwei
 //!   `DEFAULT_MAX_GAS_PRICE` clamp becomes the answer. Adiri quoted 500,000,000,007 wei against a
@@ -72,9 +73,9 @@ impl EpochGasPriceServer for GasPriceWithEpochBaseFee {
     async fn gas_price(&self) -> RpcResult<U256> {
         // Keep reth's request-trace parity: operators grep this target.
         tracing::trace!(target: "rpc::eth", "Serving eth_gasPrice");
-        // Floor at the protocol constant, which equals the pool's default admission
-        // minimum. A `WorkerFeeConfig::Static` row is not clamped. An operator can
-        // independently raise `--txpool.minimal-protocol-fee`; such a node may refuse
+        // Floor at `MIN_PROTOCOL_BASE_FEE`, which `init_reth_defaults` seeds as the pool's
+        // default admission minimum. A `WorkerFeeConfig::Static` row is not clamped. An operator
+        // can independently raise `--txpool.minimal-protocol-fee`; such a node may refuse
         // this quote and is outside this handler's default-pool admission guarantee.
         // Quote the chain fee without headroom: legacy transactions pay the full quote.
         Ok(U256::from(self.base_fee.base_fee().max(MIN_PROTOCOL_BASE_FEE)))
@@ -100,16 +101,21 @@ mod tests {
     async fn test_gas_price_tracks_the_container() {
         let accumulator = GasAccumulator::new(1);
         let container = accumulator.base_fee(0);
-        container.set_base_fee(7);
+        container.set_base_fee(MIN_PROTOCOL_BASE_FEE);
         let subject = GasPriceWithEpochBaseFee::new(accumulator.worker_base_fee(0));
 
-        assert_eq!(subject.gas_price().await.expect("gas price"), U256::from(7));
+        assert_eq!(
+            subject.gas_price().await.expect("gas price"),
+            U256::from(MIN_PROTOCOL_BASE_FEE)
+        );
 
-        // Governance rewrites the worker's fee at an epoch boundary.
-        container.set_base_fee(2_468_013_579);
+        // Governance rewrites the worker's fee at an epoch boundary, to a value above the floor
+        // in either build so the quote shows the container rather than the clamp.
+        let updated = MIN_PROTOCOL_BASE_FEE + 2_468_013_579;
+        container.set_base_fee(updated);
         assert_eq!(
             subject.gas_price().await.expect("gas price after the epoch update"),
-            U256::from(2_468_013_579_u64)
+            U256::from(updated)
         );
     }
 
@@ -122,7 +128,8 @@ mod tests {
     }
 
     /// A sub-floor governance fee (an unclamped `WorkerFeeConfig::Static` row) quotes
-    /// the protocol minimum, which equals the pool's default admission minimum.
+    /// the protocol minimum, which `init_reth_defaults` seeds as the pool's default admission
+    /// minimum.
     #[tokio::test]
     async fn test_gas_price_floors_at_the_protocol_minimum() {
         let accumulator = GasAccumulator::new(1);

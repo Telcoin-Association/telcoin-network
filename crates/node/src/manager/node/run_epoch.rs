@@ -16,6 +16,7 @@
 //! `parse_listener_address_for_swarm`, plus the [`RunEpochMode`] /
 //! [`ReplayResult`] types that thread control flow through the loop.
 
+use super::worker_preflight::{spawn_worker_count_preflight, WorkerCountPreflight};
 use crate::{
     engine::ExecutionNode, manager::EpochManager, metrics::EpochMetrics,
     worker::worker_task_manager_name,
@@ -53,6 +54,11 @@ const EPOCH_TASK_MANAGER: &str = "Epoch Task Manager";
 /// before the rest are aborted. Matches the epoch task manager's join wait: epoch handoff must not
 /// wait long.
 const EPOCH_TASK_EXIT_GRACE: Duration = Duration::from_millis(200);
+/// How long aborting and joining the epoch's tasks may take once the exit grace is over
+/// ([`TaskManager::abort_and_join_tasks`]). A task still running after it is logged and left to end
+/// at its next yield, so a task that outlives its abort, or a long-lived handle that keeps
+/// spawning through the epoch's spawner, cannot stop the node at an epoch change.
+const EPOCH_TASK_ABORT_BUDGET: Duration = Duration::from_millis(500);
 
 /// Why `run_epoch` is being entered, and on exit what kind of transition just happened.
 ///
@@ -139,6 +145,9 @@ where
         epoch_mode: RunEpochMode,
         gas_accumulator: GasAccumulator,
     ) -> eyre::Result<RunEpochMode> {
+        // entering the epoch after a live close: the closing output's commit time, for the entry
+        // lag recorded once this epoch's consensus has started
+        let closing_committed_at = self.closing_committed_at.take();
         info!(target: "epoch-manager", "Starting epoch");
         // counts epoch transitions AND mid-epoch restarts (recovery/flapping signal)
         self.metrics.record_epoch_run(&epoch_mode);
@@ -247,9 +256,9 @@ where
                 // If things go down at exactly the wrong time we might have to replay the epoch end
                 // so account for that.
                 self.close_epoch(None, &reth_env, &gas_accumulator, target_hash).await?;
-                // write the record before clearing tables: a crash after an epoch-0 replay-close
-                // that left no durable record 0 would trip the epoch-0 guard above on every
-                // restart (peers cannot backfill epoch 0), bricking the node
+                // write the record before clearing tables: a restart that finds the record
+                // missing rebuilds it and then clears the tables (`recover_previous_epoch_record`),
+                // which is safe only because every close writes the record first
                 self.write_epoch_record(committee.epoch(), engine).await?;
                 self.clear_consensus_db_for_next_epoch(committee.epoch())?;
                 return Ok(RunEpochMode::NewEpoch);
@@ -408,13 +417,32 @@ where
             self.consensus_chain.clone(),
             self.epoch_boundary,
         );
+        if let Some(committed_at) = closing_committed_at {
+            let lag = committed_at.elapsed();
+            self.metrics.entry_lag_seconds.set(lag.as_secs_f64());
+            info!(
+                target: "epoch-manager",
+                entry_lag_ms = lag.as_millis(),
+                ?node_mode,
+                "epoch consensus started after the close"
+            );
+        }
 
         // Snapshot the previous cache before any new builder can write this epoch's batches.
         // Recovery removes only completed snapshot entries, retaining unfinished work on shutdown.
-        self.orphan_batches(engine.clone(), workers.clone(), current_epoch).await?;
+        // The epoch's network loops are running and spawning a task per message: keep taking
+        // them in while the recovery awaits, so the spawn queue does not overflow (#1806).
+        epoch_task_manager
+            .take_in_tasks_while(self.orphan_batches(
+                engine.clone(),
+                workers.clone(),
+                current_epoch,
+            ))
+            .await?;
 
         let batch_builder_task_spawner = epoch_task_manager.get_spawner();
         for worker in &mut workers {
+            epoch_task_manager.update_tasks();
             let worker_id = worker.id();
             let base_fee = gas_accumulator.base_fee(worker_id).base_fee();
             if produces_batches(worker.seals_via_quorum(), proposer_started) {
@@ -447,6 +475,19 @@ where
                 );
             }
         }
+
+        // Warn ahead of the boundary when governance has raised the worker count past this
+        // node's config (#1400). It only logs and sets a gauge, and it ends with the epoch.
+        spawn_worker_count_preflight(
+            &epoch_task_manager.get_spawner(),
+            reth_env.clone(),
+            WorkerCountPreflight::new(
+                self.builder.tn_config.node_info.p2p_info.num_workers(),
+                self.key_config.clone(),
+                self.metrics.worker_count_shortfall.clone(),
+            ),
+            current_epoch,
+        );
 
         // update tasks
         epoch_task_manager.update_tasks();
@@ -495,51 +536,64 @@ where
                 let target_hash = res.inspect_err(|e| {
                     error!(target: "epoch-manager", ?e, "failed to reach epoch boundary");
                 })?;
-                self.close_epoch(
-                    Some(consensus_shutdown.clone()),
-                    &reth_env,
-                    &gas_accumulator,
-                    target_hash,
-                )
-                .await?;
+                // The closing epoch's network loops keep spawning a task per message until the
+                // abort below, and under load the close waits seconds for the closing output's
+                // execution. Keep tracking those tasks meanwhile, so the abort reaches them: past
+                // the spawn queue's 1,000 slots an untracked task outlives the epoch.
+                epoch_task_manager
+                    .track_tasks_while(async {
+                        self.close_epoch(
+                            Some(consensus_shutdown.clone()),
+                            &reth_env,
+                            &gas_accumulator,
+                            target_hash,
+                        )
+                        .await?;
 
-                // Deactivate removed workers before writing records or exporting execution state.
-                // Admission is already closed by the accumulator resize inside close_epoch.
-                engine.deactivate_workers_above(gas_accumulator.num_workers()).await;
+                        // Deactivate removed workers before writing records or exporting execution
+                        // state. Admission is already closed by the accumulator resize inside
+                        // close_epoch.
+                        engine.deactivate_workers_above(gas_accumulator.num_workers()).await;
 
-                // e2e fault injection, always false without `tn-types/test-utils`: the closing
-                // block is executed and canonical, the record and the tables clear are not done
-                if tn_types::test_hooks::exit_before_epoch_record(current_epoch) {
-                    warn!(
-                        target: "epoch-manager",
-                        epoch = current_epoch,
-                        "test hook: exiting before the epoch record is written",
-                    );
-                    // stop where a SIGTERM inside this window stops: `run` sees the shutdown and
-                    // drops this future while it is parked, then runs the graceful exit path
-                    self.node_shutdown.notify();
-                    std::future::pending::<()>().await;
-                }
+                        // e2e fault injection, always false without `tn-types/test-utils`: the
+                        // closing block is executed and canonical, the record and the tables clear
+                        // are not done
+                        if tn_types::test_hooks::exit_before_epoch_record(current_epoch) {
+                            warn!(
+                                target: "epoch-manager",
+                                epoch = current_epoch,
+                                "test hook: exiting before the epoch record is written",
+                            );
+                            // stop where a SIGTERM inside this window stops: `run` sees the
+                            // shutdown and drops this future while it is parked, then runs the
+                            // graceful exit path
+                            self.node_shutdown.notify();
+                            std::future::pending::<()>().await;
+                        }
 
-                // Write the epoch record to DB and save in manager for next epoch.
-                self.write_epoch_record(current_epoch, engine).await?;
+                        // Write the epoch record to DB and save in manager for next epoch.
+                        self.write_epoch_record(current_epoch, engine).await?;
 
-                // e2e fault injection, always false without `tn-types/test-utils`: the record is
-                // durable, the state export and the epoch tables clear that follow it are not done
-                if tn_types::test_hooks::exit_after_epoch_record(current_epoch) {
-                    warn!(
-                        target: "epoch-manager",
-                        epoch = current_epoch,
-                        "test hook: exiting after the epoch record is written",
-                    );
-                    // same stop as the before-record hook: `run` sees the shutdown and drops this
-                    // future while it is parked
-                    self.node_shutdown.notify();
-                    std::future::pending::<()>().await;
-                }
+                        // e2e fault injection, always false without `tn-types/test-utils`: the
+                        // record is durable, the state export and the epoch tables clear that
+                        // follow it are not done
+                        if tn_types::test_hooks::exit_after_epoch_record(current_epoch) {
+                            warn!(
+                                target: "epoch-manager",
+                                epoch = current_epoch,
+                                "test hook: exiting after the epoch record is written",
+                            );
+                            // same stop as the before-record hook: `run` sees the shutdown and
+                            // drops this future while it is parked
+                            self.node_shutdown.notify();
+                            std::future::pending::<()>().await;
+                        }
 
-                // Export the epoch's final execution state (no-op unless --enable-state-export).
-                self.export_epoch_state(&primary, &reth_env).await?;
+                        // Export the epoch's final execution state (no-op unless
+                        // --enable-state-export).
+                        self.export_epoch_state(&primary, &reth_env).await
+                    })
+                    .await?;
 
                 info!(target: "epoch-manager", "epoch boundary success - clearing consensus db tables for next epoch");
                 epoch_boundary_reached = true;
@@ -569,17 +623,19 @@ where
         consensus_shutdown.notify();
         // Give the epoch's tasks a short window to exit on their own first, so their graceful
         // exits run (the subscriber saves the outputs it already holds; `finish_epoch` seals the
-        // certificate pack once they are gone). Then abort whatever is still running.
+        // certificate pack once they are gone). Then abort whatever is still running, including
+        // tasks spawned during this wait.
         epoch_task_manager.wait_for_exit(EPOCH_TASK_EXIT_GRACE).await;
-        epoch_task_manager.abort_all_tasks();
-        // Expect complaints from join so swallow those errors...
-        // If we timeout here something is not playing nice and shutting down so return the
-        // timeout.
-        tokio::time::timeout(
-            Duration::from_millis(500),
-            epoch_task_manager.wait_for_task_shutdown(),
-        )
-        .await?;
+        // Abort the rest, and in a further pass what a task spawns while the abort lands. The
+        // manager logs a task still running when the budget is spent, and the epoch goes on to
+        // finish: stopping the node for it would turn one slow task into a validator restart.
+        if !epoch_task_manager.abort_and_join_tasks(EPOCH_TASK_ABORT_BUDGET).await {
+            warn!(
+                target: "epoch-manager",
+                epoch = current_epoch,
+                "the epoch's tasks did not all end within the abort budget; finishing the epoch",
+            );
+        }
         let certificate_pack = self.certificate_pack.take();
         self.finish_epoch(
             engine,
@@ -908,11 +964,22 @@ where
             }
             // observe epoch boundary to initiate epoch transition
             if output.reaches_epoch_boundary(self.epoch_boundary) {
+                // how far behind this node reaches the close: the outputs it still has to
+                // execute, the closing one included, and the time since the closing commit
+                let executed =
+                    self.consensus_bus.recent_blocks().borrow().latest_consensus_block_num_hash();
+                let backlog_outputs = output.number().saturating_sub(executed.number);
+                let detect_lag = output.committed_at_ms().elapsed();
+                self.metrics.close_backlog_outputs.set(backlog_outputs as f64);
+                self.metrics.close_detect_lag_seconds.set(detect_lag.as_secs_f64());
+                self.closing_committed_at = Some(output.committed_at_ms());
                 info!(
                     target: "epoch-manager",
                     epoch=?output.leader().epoch(),
                     commit=?output.committed_at(),
                     epoch_boundary=?self.epoch_boundary,
+                    backlog_outputs,
+                    detect_lag_ms = detect_lag.as_millis(),
                     "epoch boundary detected",
                 );
                 // update output so engine closes epoch
@@ -965,6 +1032,7 @@ where
         // close-time identity check it carries (proof the fees were priced off a genuine
         // closing block) lives afterwards.
         let mut live_boundary = false;
+        let drain_started = Instant::now();
         // begin consensus shutdown while engine executes
         if let Some(s) = shutdown_consensus {
             s.notify();
@@ -973,6 +1041,13 @@ where
         self.consensus_bus.wait_for_consensus_execution(target_hash).await?;
         // adjust basefees after final execution
         if live_boundary {
+            let drain = drain_started.elapsed();
+            self.metrics.close_drain_seconds.set(drain.as_secs_f64());
+            info!(
+                target: "epoch-manager",
+                drain_ms = drain.as_millis(),
+                "closing output executed",
+            );
             adjust_base_fees(reth_env, gas_accumulator).await?;
         }
         gas_accumulator.clear(); // Clear the accumlated values for next epoch.
@@ -1394,8 +1469,9 @@ fn store_failure<DB: TNDatabase>(
 /// not enough: it reaches the slowest validator routinely while that validator still closes the
 /// epoch itself, because the record collector asks for the running epoch's record every few
 /// seconds. A validator exactly one epoch behind is demoted by the certificate branch of the
-/// primary network handler's behind-consensus check once the next epoch's certificates pass its
-/// activity window (about forty rounds), or sooner by a consensus result that skips ahead. Only an
+/// primary network handler's behind-consensus check once the next epoch's certificates pass the
+/// rebuild window (78 rounds at a `gc_depth` of 50), or sooner by a consensus result that skips
+/// ahead. Only an
 /// active validator acts on it: an inactive one is already catching up and an observer follows
 /// the network anyway.
 fn certified_record_closes_running_epoch(
@@ -2775,7 +2851,7 @@ pub(super) mod tests {
         let poison_tx = governance.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
             Some(WORKER_CONFIGS_ADDRESS),
             U256::ZERO,
             WorkerConfigs::setWorkerConfigCall {
@@ -2896,15 +2972,19 @@ pub(super) mod tests {
     /// Epoch 0 runs at a preloaded `START_FEE` (accumulator slot and epoch-0 block headers
     /// carry the same value — the input-consistency production guarantees by pricing batches
     /// from the accumulator), standing in for any epoch N with a real fee so the ±12.5% moves
-    /// are exercised at full scale rather than degenerating to MIN±1. The second boundary is
-    /// fully organic: epoch 1 runs at the fee the FIRST close wrote on-chain, so boundary 2
-    /// starts from a written fee, not genesis defaults.
+    /// are exercised at full scale rather than clamping at the floor or degenerating to MIN±1.
+    /// `START_FEE` is twice [`MIN_PROTOCOL_BASE_FEE`] plus a margin, so both one-eighth falls
+    /// stay above the floor in every build. The second boundary is fully organic: epoch 1 runs
+    /// at the fee the FIRST close wrote on-chain, so boundary 2 starts from a written fee, not
+    /// genesis defaults.
     #[tokio::test]
     async fn close_record_adjust_and_entry_read_agree_across_boundaries() -> eyre::Result<()> {
         const TARGET_GAS: u64 = 1_000_000;
-        const START_FEE: u64 = 1_000_000;
+        const START_FEE: u64 = 2 * MIN_PROTOCOL_BASE_FEE + 1_000_000;
         const STATIC_FEE: u64 = 12_345;
-        const TX_GAS_PRICE: u128 = 2_000_000;
+        // above every block's base fee here: `START_FEE` and the fees it falls to,
+        // `MIN_PROTOCOL_BASE_FEE` and `STATIC_FEE`
+        const TX_GAS_PRICE: u128 = 2 * START_FEE as u128;
         let cfg0 = WorkerFeeConfig::Eip1559 { target_gas: TARGET_GAS };
 
         // fund an EOA so every epoch (and both closing blocks) carries real user-tx gas
@@ -3658,6 +3738,54 @@ pub(super) mod tests {
         let stamp = forwarded.forwarded_at().expect("a forwarded output is stamped");
         assert!(stamp >= sent_at, "stamped on arrival");
         assert_eq!(fx.manager.last_forwarded_consensus_number, 2);
+        Ok(())
+    }
+
+    /// Detecting a close records how far behind this node reaches it (#1806): the outputs it
+    /// still has to execute, the closing one included, and the time since the closing commit, in
+    /// the `tn_epoch` gauges, and keeps the closing commit for the next epoch's entry lag.
+    #[tokio::test]
+    async fn detecting_a_close_records_the_backlog_and_the_detect_lag() -> eyre::Result<()> {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        // the manager registers its gauges with the recorder active while it is built
+        let mut fx = {
+            let _local_recorder = metrics::set_default_local_recorder(&recorder);
+            ForwardFixture::new(4).await?
+        };
+        assert_eq!(fx.manager.closing_committed_at, None);
+        // output 1 waits in the engine channel and nothing is executed, so output 2, the close,
+        // leaves two outputs to execute
+        let executed =
+            fx.manager.consensus_bus.recent_blocks().borrow().latest_consensus_block_num_hash();
+        assert_eq!(executed.number, 0, "the fixture's engine has executed no output");
+        let boundary = member_output_at(&fx.committee, 2);
+        let committed_at = boundary.committed_at_ms();
+        let (queue_tx, mut queue) = mpsc::channel(8);
+        queue_tx.send(boundary).await?;
+        let before = Instant::now();
+        fx.manager.wait_for_epoch_boundary(&fx.to_engine, &mut queue).await?;
+        let waited = before.elapsed();
+        assert_eq!(fx.manager.closing_committed_at, Some(committed_at), "kept for the entry lag");
+
+        let gauges: std::collections::HashMap<String, f64> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter_map(|(key, _, _, value)| match value {
+                DebugValue::Gauge(level) => Some((key.key().name().to_string(), level.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gauges.get("tn_epoch.close_backlog_outputs"), Some(&2.0));
+        let detect_lag = gauges["tn_epoch.close_detect_lag_seconds"];
+        let expected = committed_at.elapsed().as_secs_f64();
+        assert!(
+            detect_lag <= expected && expected - detect_lag <= waited.as_secs_f64() + 1.0,
+            "the commit's age at detection: {detect_lag} against {expected} now",
+        );
         Ok(())
     }
 

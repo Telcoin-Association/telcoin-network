@@ -121,6 +121,7 @@
     * [tn\_latestHeader](rpc-methods/tn/tn_latestheader.md)
     * [tn\_nodeMode](rpc-methods/tn/tn_nodemode.md)
     * [tn\_proofOfPossessionMessage](rpc-methods/tn/tn_proofofpossessionmessage.md)
+    * [tn\_signingStatus](rpc-methods/tn/tn_signingstatus.md)
     * [tn\_undistributedIssuance](rpc-methods/tn/tn_undistributedissuance.md)
   * [debug](rpc-methods/debug/README.md)
     * [debug\_chainConfig](rpc-methods/debug/debug_chainconfig.md)

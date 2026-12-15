@@ -52,9 +52,6 @@ async fn wait_for_rpc(url: &str) -> eyre::Result<HttpClient> {
 #[tokio::test]
 async fn test_precompile_genesis_accounts() -> eyre::Result<()> {
     let _permit = super::common::acquire_test_permit();
-    //
-    // TODO: Issue #584: LZ adapter + safe
-    //
 
     // fetch precompile accounts (no ITS args needed now)
     let precompile_accounts = NetworkGenesis::fetch_precompile_genesis_accounts()?;

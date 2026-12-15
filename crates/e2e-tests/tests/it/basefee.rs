@@ -40,7 +40,8 @@
 //! - The testnet is single-worker (worker 0), so every block's `base_fee_per_gas` is worker 0's
 //!   fee. A submitted transaction must carry a `gas_price >= base_fee` or the pool treats it as
 //!   underpriced and it never lands — for the static-fee tests we price transactions above the
-//!   static fee on purpose.
+//!   static fee on purpose. The pool also refuses any fee cap below `MIN_PROTOCOL_BASE_FEE`, so
+//!   every price these tests pay is derived from that symbol.
 //!
 //! The deterministic assertion every test makes is therefore: *a block committed inside epoch
 //! ≥ 1 carries exactly the fee the previous epoch's closing block recorded.*
@@ -79,18 +80,26 @@ use crate::common::{
 /// epoch cadence.
 const EPOCH_DURATION: u64 = 5;
 
-/// Static fee used by the deterministic tests. A clearly non-`MIN` value so any block produced
-/// under the static strategy is unmistakable.
-const STATIC_FEE: u64 = 1_000_000;
+/// Static fee used by the deterministic tests: three times [`MIN_PROTOCOL_BASE_FEE`]. A clearly
+/// non-`MIN` value so any block produced under the static strategy is unmistakable.
+///
+/// It sits above the floor, as a governance-set static fee would. A `Static` fee is never floored,
+/// but the pool refuses any fee cap below `MIN_PROTOCOL_BASE_FEE`; under the floor, the pool's
+/// floor rather than this fee would decide which transactions land.
+const STATIC_FEE: u64 = MIN_PROTOCOL_BASE_FEE * 3;
 
 /// A gas price comfortably above [`STATIC_FEE`] so the gas-generating transactions are never
 /// rejected as underpriced when the static strategy is active.
-const HIGH_GAS_PRICE: u128 = 2_000_000;
+const HIGH_GAS_PRICE: u128 = STATIC_FEE as u128 * 2;
 
-/// Gas price for the gas-generating transactions of the EIP-1559 tests. Those fees stay tiny
-/// (single/low double digits) across the handful of boundaries any one test crosses, so 250 sits
-/// far above the base fee without pinning the tests to a particular fee value.
-const CHEAP_GAS_PRICE: u128 = 250;
+/// Gas price for the gas-generating transactions of the EIP-1559 tests: twice
+/// [`MIN_PROTOCOL_BASE_FEE`].
+///
+/// Those fees start at MIN and climb one +12.5% step per epoch that saw gas. No test here pays this
+/// price in an epoch more than three steps above MIN (MIN * 1.125^3, about 1.42 * MIN:
+/// 14_238_281_250 wei at the 10 gwei floor, 10 wei on adiri), so twice MIN sits above every fee
+/// these tests reach without pinning them to a particular fee value.
+const CHEAP_GAS_PRICE: u128 = MIN_PROTOCOL_BASE_FEE as u128 * 2;
 
 /// BLS passphrase used by [`start_validator`] (see `common.rs`).
 const NODE_PASSWORD: &str = "restart_test";
@@ -122,12 +131,19 @@ const BOUNDARY_EPOCH_DURATION: u64 = 8;
 /// in before the boundary kill.
 ///
 /// Each such epoch raises worker 0's fee by one EIP-1559 step (+12.5%, minimum +1 against
-/// `target_gas = 1`), so two of them lift it from [`MIN_PROTOCOL_BASE_FEE`] (7) to 8 and make the
-/// expected next-epoch fee 9. That is enough separation: at every assertion, 9 is distinct from a
-/// node which defaulted to MIN (7) and from one which kept the closed epoch's value (8), so
-/// neither failure mode can satisfy the assertions by coincidence. The decay/readmission
-/// arithmetic in steps 3-4 also stays exact on this band (`decay(step(x)) = x` for every fee in
-/// 7..12, because each step is the +1 minimum and decay is its -1 mirror above MIN).
+/// `target_gas = 1`), so two of them lift it from [`MIN_PROTOCOL_BASE_FEE`] one step, to the closed
+/// epoch's fee, and make the expected next-epoch fee two steps above MIN: 10_000_000_000 to
+/// 11_250_000_000 to 12_656_250_000 wei at the 10 gwei floor (7 to 8 to 9 wei on adiri). That is
+/// enough separation: at every assertion, the expected 12_656_250_000 is distinct from a node which
+/// defaulted to MIN (10_000_000_000) and from one which kept the closed epoch's value
+/// (11_250_000_000), so neither failure mode can satisfy the assertions by coincidence. One warm-up
+/// epoch would not do: it runs at MIN, so the stale fee and the defaulted one would be equal.
+///
+/// The decay/readmission arithmetic in steps 3-4 holds on this band because an idle epoch takes
+/// back at least what a busy one added: `decay(step(x)) <= x` (9/8 * 7/8 = 63/64, floored at MIN;
+/// on adiri's single-digit fees each step is the +1 minimum and decay its -1 mirror, so there it is
+/// an equality). E+2 runs one step above the expected fee, at 14_238_281_250, and E+3 decays to
+/// 12_458_496_094, back under it.
 const BOUNDARY_WARMUP_EPOCHS: usize = 2;
 
 // ---------------------------------------------------------------------------------------------
@@ -209,8 +225,9 @@ async fn test_static_fee_applied_at_epoch_boundary() -> eyre::Result<()> {
 ///
 /// Each epoch a transaction is confirmed (generating gas) and the resulting block's fee is
 /// recorded. Against `target_gas = 1`, any gas in an epoch forces a +12.5% (min +1) increase at
-/// its boundary. The fee starts at `MIN` (7) and rises slowly, so a gas price of 250 stays far
-/// above it for the handful of boundaries crossed here.
+/// its boundary. The fee starts at `MIN`, and the four records see at most three steps:
+/// 10_000_000_000, 11_250_000_000, 12_656_250_000 and 14_238_281_250 wei at the 10 gwei floor
+/// (7, 8, 9 and 10 wei on adiri), so [`CHEAP_GAS_PRICE`] (twice MIN) stays above it.
 ///
 /// This test depends on transactions confirming in specific epochs, which is more timing-sensitive
 /// than the static tests under parallel CI load. A tx that misses its confirmation deadline fails
@@ -262,8 +279,8 @@ async fn test_eip1559_fee_rises_at_epoch_boundaries() -> eyre::Result<()> {
     let target_boundaries = 3u32;
     for i in 0..=target_boundaries {
         let nonce = i as u128;
-        // Cheap gas price is fine: the EIP-1559 fee stays tiny (single/low double digits) across
-        // these few epochs. A tx that misses its deadline is FATAL: skipping an epoch lets empty
+        // Cheap gas price is fine: four records see at most three +12.5% steps above MIN, under
+        // the twice-MIN price. A tx that misses its deadline is FATAL: skipping an epoch lets empty
         // 5s epochs pass (each *decreasing* the fee against `target_gas = 1`), which would
         // poison the monotonic assertion below. Every recorded epoch must land exactly one tx.
         let (block, fee) = land_cheap_tx_mid_epoch(&client_urls[0], &funded_key, to, nonce)
@@ -308,7 +325,10 @@ async fn test_eip1559_fee_rises_at_epoch_boundaries() -> eyre::Result<()> {
         // `target_gas = 1` the oracle clamps `gas_used` to the 2-gas elasticity bound, so the
         // expected step is insensitive to any extra gas that lands in the epoch.)
         // `wait_for_epoch_at_least` can overshoot boundaries between records, so non-consecutive
-        // pairs are covered only by the inequalities above.
+        // pairs are covered only by the inequalities above. Such a pair passes them only while the
+        // fee is still MIN: the skipped epoch is idle and takes back 12.5%, more than the busy
+        // epoch before it added (11_250_000_000 -> 12_656_250_000 -> 11_074_218_750 wei), so past
+        // MIN an overshoot fails the monotonic check, as a missed deadline does.
         if ne == pe + 1 {
             let expected = compute_next_base_fee_eip1559(pf, 21_000, 1);
             assert_eq!(
@@ -923,7 +943,8 @@ async fn land_priced_tx_mid_epoch(
     land_tx_and_read_fee(node, funded_key, to, nonce, HIGH_GAS_PRICE).await
 }
 
-/// Land a cheap-gas-price transaction mid-epoch (fine while the EIP-1559 fee is tiny) and return
+/// Land a cheap-gas-price transaction mid-epoch (fine while the EIP-1559 fee is below
+/// [`CHEAP_GAS_PRICE`], twice MIN) and return
 /// the produced block's `(number, base_fee)`. Waits for a MEASURED mid-epoch window first (the same
 /// [`wait_for_mid_epoch`] phase check) instead of a fixed 3s sleep, so the tx lands clear of a
 /// boundary at any epoch duration.

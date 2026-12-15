@@ -3,12 +3,9 @@
 > [!NOTE]
 > Served only when `trace` is named in `--http.api` or `--ws.api`; see [Enabling Namespaces](../enabling-namespaces.md).
 
-> [!WARNING]
-> **Fee fields at `latest` and `pending`**
->
-> At `latest` and `pending` this method prices the call against the block header's base fee, not the worker's current epoch base fee that `eth_call` and `eth_estimateGas` use. A request that sets `gasPrice`, `maxFeePerGas` or `maxPriorityFeePerGas` can therefore be accepted by `eth_call` and rejected here, or the reverse; requests without fee fields are unaffected. Tracked in [#1587](https://github.com/Telcoin-Association/telcoin-network/issues/1587).
-
 Executes a call on the state of a block without creating a transaction, and returns the trace types requested: the call frames, the executed instructions, the state changes, or any combination. Nothing is sent or stored.
+
+At `latest` and `pending` the call runs at the worker's current epoch base fee, the fee [eth\_call](../eth/eth_call.md) uses, rather than at the block header's, so a `maxFeePerGas` below it fails with error `-32000` `max fee per gas less than block base fee`, as it does in `eth_call`. A `baseFee` block override replaces the epoch fee. At any other block the call runs at that block's base fee.
 
 #### Parameters
 
@@ -25,7 +22,7 @@ Executes a call on the state of a block without creating a transaction, and retu
 
 `Array` - The trace types to return, any of `"trace"`, `"vmTrace"` and `"stateDiff"`.
 
-`QUANTITY|TAG|DATA` - (optional) The block whose state the call runs on: a hexadecimal block number, a 32-byte block hash, or one of the string tags `latest`, `earliest`, `safe` or `finalized`. See the [default block parameter](https://ethereum.org/en/developers/docs/apis/json-rpc/#default-block). Defaults to `latest`.
+`QUANTITY|TAG|DATA` - (optional) The block whose state the call runs on: a hexadecimal block number, a 32-byte block hash, or one of the string tags `latest`, `earliest`, `pending`, `safe` or `finalized`. See the [default block parameter](https://ethereum.org/en/developers/docs/apis/json-rpc/#default-block). Defaults to `latest`.
 
 `Object` - (optional) State overrides, keyed by account address. Each entry may set `balance`, `nonce`, `code`, `state` (replaces the account's whole storage) or `stateDiff` (overrides single storage slots).
 

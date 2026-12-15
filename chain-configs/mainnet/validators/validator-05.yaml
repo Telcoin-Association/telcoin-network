@@ -1,0 +1,14 @@
+---
+name: node-WAwWab1v8yB
+bls_public_key: 235X1RdNWDnLjpuG7gNxtF1ZWaLoViuPhWNapFQh6oeezJcgreDcfTNZbvjfwwhG5AsrTqcVkjwhdWDgNA9PZQ5okw3Qew5PDF5YcGHAEuKwQdsRrUoppPhF8bKTKHgbRn42
+p2p_info:
+  primary:
+    network_address: /ip4/15.222.193.160/udp/49590/quic-v1/p2p/12D3KooWKKHq8q1mtHm4ZBUT6VuL8JcwhnvBGbQJCWYVqFpYbUdt
+    network_key: 4XTTMAdyUyyUrVetiaqvsDXoAGuGcBTudPp1XvixFsVS5ZFQz
+    rpc: ~
+  workers:
+    - network_address: /ip4/15.222.193.160/udp/49594/quic-v1/p2p/12D3KooWNCkJma6AskfyE8jnCLAJ5HkMzroRyiKxXZ8j69CdMKTi
+      network_key: 4XTTMDXRxciZFV7odFoCCKN48DtQ2UXnt6vwCFmYV8NpAK6Ep
+      rpc: ~
+execution_address: "0x000000000000000000000000000007a00005eed5"
+proof_of_possession: 7bSvVt1fUznjoYFHdN14mkSo9i4EPbFxKdf5o52iK779skSyEJvyz5uXqg3KaS4XSt

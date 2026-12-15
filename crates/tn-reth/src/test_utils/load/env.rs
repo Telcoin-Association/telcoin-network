@@ -406,7 +406,7 @@ mod tests {
         },
     };
     use reth_db::mdbx::SyncMode;
-    use tn_types::{test_genesis, Address, Bytes, SealedHeader, U256};
+    use tn_types::{test_genesis, Address, Bytes, SealedHeader, MIN_PROTOCOL_BASE_FEE, U256};
 
     /// Production `--db.*` with durable sync, as the bench runs by default.
     const DURABLE: [&str; 2] = ["--db.sync-mode", "durable"];
@@ -422,7 +422,7 @@ mod tests {
         let tx = factory.create_eip1559_encoded(
             chain.clone(),
             Some(21_000),
-            7,
+            MIN_PROTOCOL_BASE_FEE.into(),
             Some(Address::ZERO),
             U256::from(100),
             Bytes::new(),
@@ -431,6 +431,10 @@ mod tests {
             consensus_output_for_tests_at(number as u32, 0, number, false, parent.timestamp + 1);
         let payload = TNPayload::new_for_test(parent, &output);
         let block = execute_payload_and_update_canonical_chain(env, payload, vec![tx])?;
+        eyre::ensure!(
+            block.recovered_block.body().transactions.len() == 1,
+            "block {number} must carry its one transfer"
+        );
         Ok(block.recovered_block.clone_sealed_header())
     }
 

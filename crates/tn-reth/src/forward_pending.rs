@@ -81,6 +81,8 @@ struct PendingTransaction<Validator, Output> {
     insertion_budget: Duration,
     /// Current owner of the transaction's next action.
     state: PendingState,
+    /// Walks that ended on a lone rejection without a verdict and returned it to the pool.
+    unconfirmed: u8,
 }
 
 /// Pool-owned, bounded forwarding state. Callers serialize access and perform I/O outside its lock.
@@ -158,6 +160,7 @@ impl<Hash: Ord + Clone, Validator: Ord + Clone, Output: Eq>
                                 retry_not_before: now + prune_grace,
                                 insertion_budget: send_budget,
                                 state: PendingState::Queued,
+                                unconfirmed: 0,
                             }
                         });
                         matches!(entry.state, PendingState::Queued | PendingState::Reinserting(_))
@@ -190,6 +193,17 @@ impl<Hash: Ord + Clone, Validator: Ord + Clone, Output: Eq>
                 PendingState::ObserveOnly
             };
         });
+    }
+
+    /// Count one walk that ended on an unconfirmed lone rejection, and say whether the
+    /// transaction may go back to the pool for another walk: `false` once `limit` walks have
+    /// ended that way. The count lives as long as the entry, which re-admission keeps. A missing
+    /// entry has no count to keep, so it may go back.
+    pub(crate) fn unconfirmed(&mut self, hash: &Hash, limit: u8) -> bool {
+        self.entries.get_mut(hash).is_none_or(|entry| {
+            entry.unconfirmed = entry.unconfirmed.saturating_add(1);
+            entry.unconfirmed <= limit
+        })
     }
 
     /// Preserve an earlier acknowledgement when a later walk cannot reach a fresh validator.
@@ -378,6 +392,23 @@ mod tests {
         pending.committed(105, 13, []);
         assert_eq!(pending.ready(now + GRACE, 10).0, vec![(1, vec![42])]);
         assert!(pending.ready(now + GRACE, 10).0.is_empty());
+    }
+
+    /// The count of unconfirmed walks survives re-admission, so its limit holds across passes;
+    /// a hash with no entry has no count to limit.
+    #[test]
+    fn unconfirmed_walks_are_counted_across_readmission() {
+        let now = Instant::now();
+        let mut pending = Pending::new(RetentionLimits::new(1, 8));
+        assert!(admit(&mut pending, 1, 0, now).is_some());
+        for _ in 0..2 {
+            assert!(pending.unconfirmed(&1, 2));
+            pending.reinserting(&1, now);
+            pending.reinserted(&1, true);
+            assert_eq!(admit(&mut pending, 1, 0, now), Some(vec![vec![42]]));
+        }
+        assert!(!pending.unconfirmed(&1, 2));
+        assert!(pending.unconfirmed(&2, 2));
     }
 
     /// Retry routing survives re-admission and excludes both earlier false acknowledgements.

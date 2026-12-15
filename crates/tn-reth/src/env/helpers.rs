@@ -51,7 +51,7 @@ use reth_revm::context::result::ExecutionResult;
 use tn_types::{
     Account, Address, BlockHashOrNumber, BlockNumHash, BlockNumber, Bytes,
     CanonicalExecutionReader, ExecHeader, Receipt, Recovered, SealedBlock, SealedHeader,
-    TransactionMeta, TransactionSigned, TxHash, TxNumber, B256,
+    TransactionMeta, TransactionSigned, TxHash, TxNumber, B256, MIN_PROTOCOL_BASE_FEE,
 };
 
 use crate::{
@@ -279,9 +279,15 @@ impl RethEnv {
     /// per epoch (see `worker_fee_configs_inner` in `env/epoch.rs`). Do not use this value for
     /// fee enforcement. The header it prices from is the committed-DB head
     /// ([`Self::lookup_head`]).
+    ///
+    /// The result is floored at [`MIN_PROTOCOL_BASE_FEE`], the transaction pool's default minimal
+    /// protocol fee. Ethereum's schedule has no such floor: from a head on the floor with little
+    /// gas used it prices up to 12.5% below it (8.75 gwei from a 10 gwei head), a price the pool
+    /// rejects. A head with no base fee prices at the floor rather than zero.
     pub fn get_gas_price(&self) -> TnRethResult<u128> {
         let header = self.lookup_head()?;
-        Ok(header.next_block_base_fee(BaseFeeParams::ethereum()).unwrap_or_default().into())
+        let next = header.next_block_base_fee(BaseFeeParams::ethereum()).unwrap_or_default();
+        Ok(next.max(MIN_PROTOCOL_BASE_FEE).into())
     }
 
     /// Return the execution header for hash if available.
@@ -734,12 +740,32 @@ mod tests {
         let mut factory = TransactionFactory::new();
         let recipient = Address::from_slice(&[0xcc; 20]);
         let value = U256::from(1_000_000);
-        let tx1 =
-            factory.create_eip1559(chain.clone(), None, 100, Some(recipient), value, Bytes::new());
-        let tx2 =
-            factory.create_eip1559(chain.clone(), None, 100, Some(recipient), value, Bytes::new());
-        let tx3 =
-            factory.create_eip1559(chain.clone(), None, 100, Some(recipient), value, Bytes::new());
+        // the test payloads inherit genesis's base fee, the protocol minimum
+        let gas_price = u128::from(MIN_PROTOCOL_BASE_FEE);
+        let tx1 = factory.create_eip1559(
+            chain.clone(),
+            None,
+            gas_price,
+            Some(recipient),
+            value,
+            Bytes::new(),
+        );
+        let tx2 = factory.create_eip1559(
+            chain.clone(),
+            None,
+            gas_price,
+            Some(recipient),
+            value,
+            Bytes::new(),
+        );
+        let tx3 = factory.create_eip1559(
+            chain.clone(),
+            None,
+            gas_price,
+            Some(recipient),
+            value,
+            Bytes::new(),
+        );
 
         // block 1: two transfers
         let consensus_output = consensus_output_for_tests(2, 0, 1, false);
@@ -880,12 +906,13 @@ mod tests {
             .expect("factory funded in genesis")
             .balance;
 
-        // execute one transfer so the factory's nonce and balance move
+        // execute one transfer so the factory's nonce and balance move; the test payload inherits
+        // genesis's base fee, the protocol minimum
         let recipient = Address::from_slice(&[0xcc; 20]);
         let transfer = factory.create_eip1559_encoded(
             chain.clone(),
             None,
-            100,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(recipient),
             U256::from(1_000_000),
             Bytes::new(),
@@ -1031,6 +1058,32 @@ mod tests {
         assert_eq!(resolve(BlockId::number(u64::MAX))?, None);
         assert_eq!(resolve(BlockId::hash(unknown_hash))?, None);
 
+        Ok(())
+    }
+
+    /// `get_gas_price` never quotes below [`MIN_PROTOCOL_BASE_FEE`]. From an empty head on the
+    /// floor, which Ethereum's schedule prices an eighth lower, it quotes the floor. From an empty
+    /// head far above the floor it quotes Ethereum's next-block fee unchanged.
+    #[tokio::test]
+    async fn get_gas_price_never_quotes_below_min_protocol_base_fee() -> eyre::Result<()> {
+        let task_manager = TaskManager::new("Test Task Manager");
+        let high = 1_000 * MIN_PROTOCOL_BASE_FEE;
+        for (head_fee, quote) in
+            [(MIN_PROTOCOL_BASE_FEE, MIN_PROTOCOL_BASE_FEE), (high, high - high / 8)]
+        {
+            // A fresh chain's head is its genesis block, which carries no gas.
+            let genesis = test_genesis().with_base_fee(Some(head_fee.into()));
+            let tmp_dir = TempDir::new()?;
+            let reth_env = RethEnv::new_for_temp_chain(
+                Arc::new(RethChainSpec::from(genesis)),
+                tmp_dir.path(),
+                &task_manager,
+                None,
+            )?;
+            let head = reth_env.lookup_head()?;
+            assert_eq!((head.base_fee_per_gas, head.gas_used), (Some(head_fee), 0));
+            assert_eq!(reth_env.get_gas_price()?, u128::from(quote), "head fee {head_fee}");
+        }
         Ok(())
     }
 }

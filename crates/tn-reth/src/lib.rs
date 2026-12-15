@@ -113,7 +113,7 @@ pub use reth_tracing::Layers;
 pub use reth_transaction_pool::{
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind, PoolTransactionError},
     identifier::{SenderId, SenderIdentifiers},
-    BestTransactions, EthPooledTransaction,
+    BestTransactions, EthPooledTransaction, TransactionOrigin,
 };
 /// tn-lmdb's gap fill setting (`--db.gap-fill`, [`RethConfig::db_gap_fill`]): off, a width in
 /// pages, or `auto`.
@@ -143,7 +143,9 @@ mod rpc_fee_history;
 mod rpc_fill_transaction;
 mod rpc_gas_price;
 pub mod rpc_server_args;
+mod rpc_trace;
 mod rpc_tx_forward;
+mod rpc_witness;
 pub mod snapshot;
 pub mod system_calls;
 mod types;

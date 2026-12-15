@@ -1375,6 +1375,7 @@ mod tests {
     use tempfile::TempDir;
     use tn_types::{
         test_chain_spec_arc, test_genesis, Bytes, CertifiedBatch, ConsensusHeader, TaskManager,
+        MIN_PROTOCOL_BASE_FEE,
     };
 
     /// Bytes that do not decode as an EIP-2718 transaction, so their signer cannot be recovered.
@@ -1771,7 +1772,7 @@ mod tests {
                         factory.create_eip1559_encoded(
                             chain.clone(),
                             None,
-                            100,
+                            u128::from(MIN_PROTOCOL_BASE_FEE) * 2,
                             Some(recipient),
                             U256::from(1_000_000),
                             Bytes::new(),

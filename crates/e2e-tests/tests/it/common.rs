@@ -55,7 +55,7 @@ use tn_types::{
     get_available_tcp_port, keccak256,
     test_utils::{init_test_tracing, CommandParser},
     Address, Epoch, EpochCertificate, EpochRecord, Genesis, GenesisAccount, NodeMode, RpcInfo,
-    DEFAULT_WORKER_ID, U256,
+    DEFAULT_WORKER_ID, MIN_PROTOCOL_BASE_FEE, U256,
 };
 use tokio::{
     runtime::Builder,
@@ -71,6 +71,14 @@ static TEST_SEMAPHORE: TestSemaphore = TestSemaphore::new(MAX_CONCURRENT_TESTS);
 
 /// One unit of TEL (10^18) measured in wei.
 pub(crate) const WEI_PER_TEL: u128 = 1_000_000_000_000_000_000;
+
+/// Price the e2e transactions pay: the legacy `gas_price` of [`send_tel`] transfers and the
+/// `max_fee_per_gas` (with no tip) of the EIP-1559 transactions the helpers sign.
+///
+/// Twice [`MIN_PROTOCOL_BASE_FEE`], the epoch-0 base fee and the transaction pool's minimum fee
+/// cap, so a transaction is admitted and still clears a base fee that rises a few EIP-1559 steps
+/// (12.5% each) during a test.
+pub(crate) const TEST_GAS_PRICE: u128 = 2 * MIN_PROTOCOL_BASE_FEE as u128;
 
 /// Acquire a permit to run an e2e test. Blocks until a slot is available.
 /// The returned guard releases the permit on drop. Also ensure test tracing.
@@ -921,7 +929,7 @@ pub(crate) fn send_and_confirm(
     let current_basefee = get_balance(node_test, &basefee_address.to_string(), 1)?;
     let amount = 10 * WEI_PER_TEL; // 10 TEL
     let expected = current + amount;
-    send_tel(node, key, to_account, amount, 250, 21000, nonce)?;
+    send_tel(node, key, to_account, amount, TEST_GAS_PRICE, 21000, nonce)?;
 
     info!(target: "restart-test", "calling get_positive_balance_with_retry...");
 
@@ -1382,7 +1390,7 @@ pub(crate) fn generate_new_validator_txs(
     let mint_nft = governance_wallet.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(CONSENSUS_REGISTRY_ADDRESS),
         U256::ZERO,
         calldata,
@@ -1401,7 +1409,7 @@ pub(crate) fn generate_new_validator_txs(
     let stake_tx = new_validator.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(CONSENSUS_REGISTRY_ADDRESS),
         parse_ether(INITIAL_STAKE_AMOUNT)?,
         calldata,
@@ -1412,7 +1420,7 @@ pub(crate) fn generate_new_validator_txs(
     let activate_tx = new_validator.create_eip1559_encoded(
         chain.clone(),
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(CONSENSUS_REGISTRY_ADDRESS),
         U256::ZERO,
         calldata,
@@ -1434,7 +1442,7 @@ pub(crate) async fn send_owner_tx(
     let tx = owner_wallet.create_eip1559_encoded(
         chain,
         None,
-        100,
+        TEST_GAS_PRICE,
         Some(CONSENSUS_REGISTRY_ADDRESS),
         U256::ZERO,
         calldata,
@@ -2467,7 +2475,7 @@ pub(crate) async fn drive_light_tx_load<P: Provider>(
             let tx = sender.create_eip1559_encoded(
                 chain.clone(),
                 None,
-                100,
+                TEST_GAS_PRICE,
                 Some(sink),
                 U256::from(1),
                 Bytes::new(),

@@ -918,6 +918,113 @@ pub fn subsecond_timestamp_fork_epoch_override() -> Option<Epoch> {
     })
 }
 
+#[cfg(feature = "adiri")]
+/// First epoch whose Bullshark reputation window is 61 leader slots instead of 60 (#472).
+///
+/// Bullshark scores leaders over a window of leader slots and rebuilds the leader swap table when
+/// a window closes, so an underperforming leader is replaced by a well-scored one. The slot index
+/// is the committed leader's `nonce() / 2`, that is `epoch * 2^31 + round / 2`, which counts
+/// leader rounds rather than commits: a window closes only when the leader of one particular round
+/// is committed. With a 60-slot window and a committee size that divides 60 (4, 5, 6, 10, 12, and
+/// so on), that round's scheduled leader is the same committee position in every window of an
+/// epoch. When that validator is down, no window closes, the swap table is never built, and the
+/// down validator keeps its leader slots until the epoch ends, each one a round that commits
+/// nothing and a proposer wait of up to `max_header_delay`. 61 is prime, so for every committee
+/// smaller than 61 the window-closing slot moves to a different committee position each window
+/// and reaches every position. One absent validator then blocks at most one window close per
+/// epoch, and the next close swaps it out.
+///
+/// The window decides when reputation scores reset and when `final_of_schedule` is set, and both
+/// are hashed into every committed sub-DAG's digest. Changing it changes consensus output even
+/// when every validator is up, so the whole fleet must switch at one epoch boundary.
+///
+/// Not yet armed: `Epoch::MAX` keeps every adiri epoch on the 60-slot window, so a build that
+/// carries this gate is safe to roll out before an epoch is chosen. To arm it, set an epoch at
+/// least 8 epochs above the live adiri epoch when the arming PR merges, so every node runs the
+/// armed build before the boundary. Nothing machine-checks this margin: re-verify it against the
+/// live chain at merge and at tag time, and raise the constant in the same PR if the chosen epoch
+/// has begun. The full fork schedule is logged at startup so operators can diff it across the
+/// fleet; a compile-time constant that differs between binaries has no other in-protocol
+/// detection.
+///
+/// Rollout sequence (standard hard-fork rule): the gate-capable build goes out fleet-wide first
+/// (safe indefinitely while dormant), and every validator, observer and RPC node must run a build
+/// that carries the armed constant before the closing block of the epoch before it. A straggler
+/// keeps the 60-slot window, so from the first window close of the fork epoch its reputation
+/// scores, and with them its sub-DAG and consensus header digests, differ from the fleet's.
+///
+/// Non-adiri builds (mainnet) have no dormant period: the 61-slot window is active from genesis
+/// and this constant does not exist there.
+pub const LEADER_SCHEDULE_WINDOW_FORK_EPOCH: Epoch = Epoch::MAX;
+
+/// Whether Bullshark uses the 61-slot reputation window in `epoch` (#472), as documented on
+/// [`LEADER_SCHEDULE_WINDOW_FORK_EPOCH`].
+///
+/// `epoch` is the epoch of the committee a Bullshark instance orders. An instance runs for one
+/// epoch, picks its window once when it is built, and commits only certificates of its
+/// committee's epoch, so this is also the epoch inside every leader it commits.
+///
+/// Adiri builds activate at [`LEADER_SCHEDULE_WINDOW_FORK_EPOCH`]; all other builds are active
+/// from genesis (mainnet never uses the 60-slot window). Under `test-utils`, an explicit
+/// `TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH` override takes precedence over the build's fork point
+/// (see [`leader_schedule_window_fork_epoch_override`]), so a test states the fork point it means
+/// rather than inheriting whichever one its feature set happens to select.
+#[inline]
+pub fn leader_schedule_window_fork_active(epoch: Epoch) -> bool {
+    #[cfg(feature = "test-utils")]
+    {
+        leader_schedule_window_fork_epoch_override().map_or_else(
+            || leader_schedule_window_build_fork_active(epoch),
+            |fork| fork_active_at(epoch, fork),
+        )
+    }
+    #[cfg(not(feature = "test-utils"))]
+    {
+        leader_schedule_window_build_fork_active(epoch)
+    }
+}
+
+/// This build's compile-time leader-schedule-window fork point, with no test override applied.
+///
+/// Same contract as [`build_fork_active`]: adiri (testnet, whose history uses the 60-slot window)
+/// is dormant before [`LEADER_SCHEDULE_WINDOW_FORK_EPOCH`] and active from it; every other build
+/// is active from genesis.
+#[inline]
+const fn leader_schedule_window_build_fork_active(epoch: Epoch) -> bool {
+    #[cfg(feature = "adiri")]
+    {
+        fork_active_at(epoch, LEADER_SCHEDULE_WINDOW_FORK_EPOCH)
+    }
+    #[cfg(not(feature = "adiri"))]
+    {
+        let _ = epoch;
+        true
+    }
+}
+
+/// Test-only override of the effective leader-schedule-window fork epoch, read once from
+/// `TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH` (`4294967295` for "never fires", `0` for "active from
+/// genesis").
+///
+/// An environment variable for the same reason as [`seed_signature_fork_epoch_override`]: e2e
+/// tests drive real node processes spawned via `TN_BIN_PATH`, which share no memory with the
+/// harness, so a process-global setter would silently reach only in-process tests. The e2e harness
+/// pins it dormant by default: the mixed-binary lanes run a previous binary that predates this
+/// gate and always uses the 60-slot window, and both binaries must use the same window. Compiled
+/// out entirely without `test-utils`, so node-scoped release builds lack it, but any
+/// workspace-root build without `-p` has it (see [`seed_signature_fork_epoch_override`]). An
+/// unparseable value is ignored rather than defaulted, leaving the build's own fork point in
+/// force.
+#[cfg(feature = "test-utils")]
+pub fn leader_schedule_window_fork_epoch_override() -> Option<Epoch> {
+    static OVERRIDE: std::sync::OnceLock<Option<Epoch>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH")
+            .ok()
+            .and_then(|raw| raw.trim().parse().ok())
+    })
+}
+
 /// Every `test-utils` fork-epoch override actually in force in this process, for the startup
 /// fork-schedule log (#1086).
 ///
@@ -956,6 +1063,7 @@ pub fn fork_epoch_overrides() -> Vec<(&'static str, Epoch)> {
             ("TN_MULTI_WORKERS_FORK_EPOCH", multi_workers_fork_epoch_override()),
             ("TN_LEADER_SEEDED_ORDERING_FORK_EPOCH", leader_seeded_ordering_fork_epoch_override()),
             ("TN_SUBSECOND_TIMESTAMP_FORK_EPOCH", subsecond_timestamp_fork_epoch_override()),
+            ("TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH", leader_schedule_window_fork_epoch_override()),
         ]
         .into_iter()
         .chain(governance_safe)
@@ -1730,6 +1838,10 @@ mod tests {
                     leader_seeded_ordering_fork_epoch_override(),
                 ),
                 ("TN_SUBSECOND_TIMESTAMP_FORK_EPOCH", subsecond_timestamp_fork_epoch_override()),
+                (
+                    "TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH",
+                    leader_schedule_window_fork_epoch_override(),
+                ),
             ]
             .into_iter()
             .chain(governance_safe)
@@ -1844,6 +1956,67 @@ mod tests {
             assert_eq!(
                 multi_workers_fork_active(epoch),
                 multi_workers_build_fork_active(epoch),
+                "an unset override must not shift the gate at epoch {epoch}",
+            );
+        });
+    }
+
+    /// Pin the leader-schedule-window gate (#472) to the rollout contract this build actually
+    /// implements: adiri stays on the 60-slot window before
+    /// [`LEADER_SCHEDULE_WINDOW_FORK_EPOCH`] and every other build, mainnet included, uses the
+    /// 61-slot window from genesis.
+    ///
+    /// Asserts against [`leader_schedule_window_build_fork_active`], the override-free decision,
+    /// so the result does not depend on whether `test-utils` was unified into this build. The grid
+    /// is derived from the constant, so arming the fork does not require editing this test (while
+    /// the constant is the `Epoch::MAX` placeholder the adiri grid's last pre-fork epoch is
+    /// `Epoch::MAX - 1`).
+    #[test]
+    fn leader_schedule_window_build_fork_gate_matches_this_builds_rollout_contract() {
+        #[cfg(not(feature = "adiri"))]
+        [0, 1, 2, Epoch::MAX].into_iter().for_each(|epoch| {
+            assert!(
+                leader_schedule_window_build_fork_active(epoch),
+                "non-adiri builds never use the 60-slot window and are active from genesis; \
+                 epoch {epoch} must be post-fork",
+            );
+        });
+        #[cfg(feature = "adiri")]
+        {
+            [0, 1, 2, LEADER_SCHEDULE_WINDOW_FORK_EPOCH - 1].into_iter().for_each(|epoch| {
+                assert!(
+                    !leader_schedule_window_build_fork_active(epoch),
+                    "adiri stays on the 60-slot window before \
+                     LEADER_SCHEDULE_WINDOW_FORK_EPOCH; epoch {epoch} must be pre-fork",
+                );
+            });
+            [LEADER_SCHEDULE_WINDOW_FORK_EPOCH, Epoch::MAX].into_iter().for_each(|epoch| {
+                assert!(
+                    leader_schedule_window_build_fork_active(epoch),
+                    "the gate must fire from the fork epoch onward (`>=`, not `>`); epoch \
+                     {epoch} must be post-fork",
+                );
+            });
+        }
+    }
+
+    /// With no `TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH` in the environment, the test override must
+    /// be completely inert: the gate answers exactly as the compile-time contract does.
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn leader_schedule_window_override_is_inert_when_unset() {
+        // The override latches in a process-wide `OnceLock`, so a harness launched WITH the
+        // variable set cannot observe the unset behaviour. Fail loudly rather than assert a
+        // property this process cannot hold: a silent skip here would read as a pass.
+        assert!(
+            leader_schedule_window_fork_epoch_override().is_none(),
+            "this test requires a process without TN_LEADER_SCHEDULE_WINDOW_FORK_EPOCH set; the \
+             override is OnceLock-latched, so run the unset case in its own process",
+        );
+        [0, 1, 2, Epoch::MAX].into_iter().for_each(|epoch| {
+            assert_eq!(
+                leader_schedule_window_fork_active(epoch),
+                leader_schedule_window_build_fork_active(epoch),
                 "an unset override must not shift the gate at epoch {epoch}",
             );
         });

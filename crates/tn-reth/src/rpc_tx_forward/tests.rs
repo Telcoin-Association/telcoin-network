@@ -346,6 +346,66 @@ async fn test_forward_does_not_fail_over_on_upstream_error() -> eyre::Result<()>
     Ok(())
 }
 
+/// A full pool describes the target, not the transaction: the next target is tried, and its
+/// hash reaches the client.
+#[tokio::test]
+async fn test_forward_fails_over_on_txpool_full() -> eyre::Result<()> {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let hash = B256::repeat_byte(3);
+    let full = FakeUpstream::start(Reply::Error(ErrorObject::owned(
+        client::POOL_FULL_CODE,
+        "txpool is full",
+        None::<()>,
+    )))
+    .await?;
+    let accepting = FakeUpstream::start(Reply::Hash(hash)).await?;
+    let forwarder = forwarder(&[&full.url, &accepting.url])?;
+
+    let result = forwarder.submit(&raw_tx()).await;
+
+    assert_eq!(result, Ok(hash));
+    assert_eq!(full.calls(), vec![raw_tx_call()]);
+    assert_eq!(accepting.calls(), vec![raw_tx_call()]);
+    let counters = Counters::take(&snapshotter);
+    assert_eq!(counters.outcome("accepted"), Some(1));
+    assert_eq!(counters.outcome("upstream_error"), Some(0));
+    // the full target answered, so it was not counted as failed, and it keeps its place: a
+    // demoted target would be tried after the accepting one, which would end the walk first
+    assert_eq!(counters.failures("0", RpcTxForwardFailure::Transport), Some(0));
+    assert_eq!(forwarder.submit(&raw_tx()).await, Ok(hash));
+    assert_eq!(full.calls().len(), 2);
+    Ok(())
+}
+
+/// With every target full, the client receives the last target's full-pool answer unchanged,
+/// not the unavailable error: every target answered.
+#[tokio::test]
+async fn test_forward_returns_last_txpool_full_when_every_target_is_full() -> eyre::Result<()> {
+    let full = |data: &'static str| {
+        Reply::Error(ErrorObject::owned(
+            client::POOL_FULL_CODE,
+            "txpool is full",
+            Some(serde_json::json!(data)),
+        ))
+    };
+    let first = FakeUpstream::start(full("first")).await?;
+    let second = FakeUpstream::start(full("second")).await?;
+
+    let err = forwarder(&[&first.url, &second.url])?
+        .submit(&raw_tx())
+        .await
+        .expect_err("every pool is full");
+
+    assert_eq!(err.code(), client::POOL_FULL_CODE);
+    assert_eq!(err.message(), "txpool is full");
+    assert_eq!(err.data().map(|data| data.get()), Some(r#""second""#));
+    assert_eq!(first.calls(), vec![raw_tx_call()]);
+    assert_eq!(second.calls(), vec![raw_tx_call()]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_forward_fails_over_on_connection_refused() -> eyre::Result<()> {
     let hash = B256::repeat_byte(2);
@@ -602,7 +662,7 @@ async fn test_forward_metrics_count_outcomes() -> eyre::Result<()> {
     relay.submit(&raw_tx()).await.expect("second target accepts");
     forwarder(&[&rejecting.url])?.submit(&raw_tx()).await.expect_err("upstream error");
     forwarder(&[&closed])?.submit(&raw_tx()).await.expect_err("unavailable");
-    let handler = EthSubmitForwarded::new((), Arc::new(relay), TxFeeCapWei::new(1));
+    let handler = EthSubmitForwarded::new((), Arc::new(relay), TxFeeCapWei::new(1), None);
     handler.local_check(b"not a transaction").expect_err("over the cap check");
 
     let counters = Counters::take(&snapshotter);

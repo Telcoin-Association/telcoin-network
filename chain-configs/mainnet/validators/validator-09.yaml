@@ -1,0 +1,14 @@
+---
+name: node-VMbb4AMhx1K
+bls_public_key: 21Q1qGvHPjE4r4igZFhvTfUc87NEwiLTYTe3tSLfLJjZ7nEvG8Phog8xdER8y5aJnA3XLzSbWznyxixeEya1bzMDJGj6vyszjUhtSTy397atyxF4zPEm4Rg5yzoRhkfJe1Py
+p2p_info:
+  primary:
+    network_address: /ip4/35.242.218.164/udp/49590/quic-v1/p2p/12D3KooWS5VhQyuGGP42nuQfNnQQUPwJiusG9ba7BjXuisLmGpvN
+    network_key: 4XTTMHQBMG8NLskBgpZs5VpJEczayCariGpBLuwwfm6xJEbhU
+    rpc: ~
+  workers:
+    - network_address: /ip4/35.242.218.164/udp/49594/quic-v1/p2p/12D3KooWKwsCHqxsfsEjPLXXQqX4foGgrhNkCZJ6dwiCgbN9MMM5
+      network_key: 4XTTMBGYr8zRxHENPQzywXsQtpPvMLNNCKmuLNA7xipygK88B
+      rpc: ~
+execution_address: "0x000000000000000000000000000007a00005eed9"
+proof_of_possession: 5uf5yuEadtGtcqnLEqgsYpyKt4SE2ZMm6istwGT2uZBaxkh1KJB8TBSt35UscBXrq6

@@ -8,8 +8,8 @@
 //! are deliberate no-ops. The chain spec is held behind an `Arc`, so cloning the shim is cheap.
 //!
 //! [`WorkerComponents`] bundles what the node keeps per worker: the retained RPC handle,
-//! the worker's transaction pool, and the [`WorkerNetwork`] (retained so its peer-count task can be
-//! respawned when the epoch rolls over).
+//! the worker's transaction pool, and the [`WorkerNetwork`] (retained so the node can start its
+//! peer-count task once the worker's swarm exists, and drive its sync flags).
 
 use crate::{ChainSpec, RethEnv, WorkerTxPool};
 use enr::secp256k1::SecretKey;
@@ -22,10 +22,13 @@ use reth_network_peers::{Enr, NodeRecord, PeerId as RethPeerId};
 use reth_rpc_builder::RpcServerHandle;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
-use tn_types::MIN_PROTOCOL_BASE_FEE;
+use tn_types::{TaskSpawner, MIN_PROTOCOL_BASE_FEE};
 use tn_worker::WorkerNetworkHandle;
 
 /// Execution components on a per-worker basis.
@@ -37,7 +40,8 @@ pub struct WorkerComponents {
     pool: WorkerTxPool,
     /// Relay late admissions to worker 0 while this worker has no batch builder.
     pool_handoff: Option<tokio::task::JoinHandle<()>>,
-    /// Keep the WorkerNetwork around so we can update it's task(s).
+    /// The RPC network shim, kept so the node can start its peer-count task and update its
+    /// sync flags.
     network: WorkerNetwork,
 }
 
@@ -124,6 +128,8 @@ pub struct WorkerNetwork {
     chain_spec: Arc<RethChainSpec>,
     /// Track our peer count for queries.
     peer_count: Arc<RwLock<usize>>,
+    /// Set once the task that writes `peer_count` is spawned, so the count has one writer.
+    peer_count_started: Arc<AtomicBool>,
     /// App version.
     version: &'static str,
     /// Consensus catch-up state backing `eth_syncing` (issue #1231).
@@ -200,12 +206,13 @@ impl WorkerNetwork {
 
     /// Create an RPC network shim that reports syncing until the node publishes its mode.
     ///
-    /// Peer tracking starts separately through [`Self::respawn_peer_count`] when the worker's
-    /// epoch tasks are ready, so RPC can bind before startup waits for peers.
+    /// Peer tracking starts separately through [`Self::spawn_peer_count`] once the worker's swarm
+    /// exists, so RPC can bind before the node's networks start.
     pub fn new(chain_spec: ChainSpec, version: &'static str, reth_env: RethEnv) -> Self {
         Self {
             chain_spec: chain_spec.reth_chain_spec(),
             peer_count: Arc::new(RwLock::new(0)),
+            peer_count_started: Arc::new(AtomicBool::new(false)),
             version,
             sync_flags: Arc::new(RwLock::new(SyncFlags::default())),
             rpc_admission: WorkerRpcAdmission::default(),
@@ -222,6 +229,7 @@ impl WorkerNetwork {
         Self {
             chain_spec: chain_spec.reth_chain_spec(),
             peer_count: Arc::new(RwLock::new(0)),
+            peer_count_started: Arc::new(AtomicBool::new(false)),
             version: "test",
             sync_flags: Arc::new(RwLock::new(SyncFlags::default())),
             rpc_admission: WorkerRpcAdmission::default(),
@@ -244,13 +252,23 @@ impl WorkerNetwork {
         flags.syncing = syncing;
     }
 
-    /// Spawn a new task to keep up with peer counts.
-    /// Call once when the worker enters an epoch, including its first epoch. The previous
-    /// epoch's task manager must stop its task before this is called again.
-    pub fn respawn_peer_count(&self, worker_network: WorkerNetworkHandle) {
+    /// Spawn the task that refreshes the peer count `net_peerCount` reports, every 15 seconds.
+    ///
+    /// The count comes from the worker's process-lifetime swarm, so the task belongs on the
+    /// node's `spawner` and runs until the node stops; on an epoch spawner it would end at the
+    /// next boundary. Only the first call spawns: a later one returns `false` and leaves the
+    /// running task as the count's only writer.
+    pub fn spawn_peer_count(
+        &self,
+        spawner: &TaskSpawner,
+        worker_network: WorkerNetworkHandle,
+    ) -> bool {
+        if self.peer_count_started.swap(true, Ordering::AcqRel) {
+            return false;
+        }
         let peer_count = self.peer_count.clone();
-        let spawner = worker_network.get_task_spawner().clone();
-        spawner.spawn_task("Worker Network Peers", async move {
+        let name = format!("Worker {} Network Peers", worker_network.worker_id());
+        spawner.spawn_task(name, async move {
             loop {
                 if let Ok(peers) = worker_network.connected_peers_count().await {
                     let mut guard = peer_count.write();
@@ -259,6 +277,7 @@ impl WorkerNetwork {
                 tokio::time::sleep(Duration::from_secs(15)).await;
             }
         });
+        true
     }
 }
 
@@ -342,6 +361,7 @@ mod tests {
         WorkerNetwork {
             chain_spec: Arc::new(test_genesis().into()),
             peer_count: Arc::new(RwLock::new(0)),
+            peer_count_started: Arc::new(AtomicBool::new(false)),
             version: "test",
             sync_flags: Arc::new(RwLock::new(SyncFlags::default())),
             rpc_admission: WorkerRpcAdmission::default(),

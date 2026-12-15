@@ -39,6 +39,10 @@ Eviction removes the rejected transaction and its sender's later nonces before q
 
 The per-worker `unpackable_txs_total` counter records transactions rejected for whole-batch limit violations, excluding their descendants. Each rejection logs a warning with the transaction hash, offending gas limit or encoded length, and the epoch's limit. Submitters still receive no eviction receipt and may time out waiting for confirmation.
 
+##### Private transactions on a forwarding node
+
+On a node started with `--forward-txs`, every private-origin transaction is a `--forward-txs-mirror` copy of one a validator already accepted (`tn-reth` `rpc_tx_forward.rs`). The builder skips such a transaction before any other check, with its sender's later nonces for that build, and does not evict it (`PrivateTxPolicy::Skip`). Packing it would send it a second time, through this node's batch and the observer forwarder. The copy stays pooled for this node's reads until it executes or `--txpool.lifetime` expires it. The build gate and the `pending_pool_transactions` gauge leave pending private transactions out, so a pool that holds only copies starts no build. A node without `--forward-txs` packs private transactions like any other (`PrivateTxPolicy::Pack`), though nothing creates them there.
+
 #### Validation
 
 The logic for validating batches is in the `batch-validator` library.

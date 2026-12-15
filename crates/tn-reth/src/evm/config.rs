@@ -21,12 +21,16 @@
 //! `catchup_accumulator` (in `tn-node`) rebuilds the accumulator from chain state at startup, and
 //! the epoch manager seeds the rewards counter's committee before replaying an epoch's outputs —
 //! so a block built or re-executed through the payload builder always sees correct live values.
-//! Ad-hoc re-execution that rebuilds the ctx from a sealed header alone (e.g.
-//! `debug_executionWitness`) gets no such seeding and stays degraded: it runs `applyIncentives`
-//! with whatever the counter holds at that moment, not the amounts the historical block
-//! distributed. Reconstructing the historical counts from `block.body.withdrawals` (which records
-//! them) is a known follow-up. Widening this from the rewards counter to the whole accumulator
-//! extends the same accepted limitation to the gas and fee data.
+//! Ad-hoc re-execution that rebuilds the ctx from a sealed header alone gets no such seeding.
+//! Only the epoch close reads the accumulator: it runs `applyIncentives` with the leader counts
+//! the counter holds and prices the next-epoch base fees from the accumulator's gas and fee data,
+//! so an ad-hoc re-execution of an epoch-closing block (one for which [`epoch_close_seed`] is
+//! `Some`) uses the values the node holds at that moment, not the ones the block used, and its
+//! result can differ from the block's. The RPC therefore refuses `debug_executionWitness` for
+//! such a block (`crate::rpc_witness`). Its block traces replay only the pre-execution system
+//! calls and the transactions, which read no accumulator. The leader counts could be rebuilt from
+//! `block.body.withdrawals`, but the fee words come from the whole epoch's gas, which the block
+//! does not record.
 //!
 //! Callers that construct a `RethEnv` with a defaulted accumulator (e.g. the snapshot machinery,
 //! `new_for_temp_chain`) must never drive block EXECUTION through it. The accumulator now backs
@@ -43,6 +47,7 @@
 
 use super::{TNBlockAssembler, TNBlockExecutionCtx, TNBlockExecutorFactory, TNEvmFactory};
 use crate::{error::TnRethError, payload::TNPayload, TNPrimitives};
+use alloy::consensus::Sealable;
 use reth_chainspec::{ChainSpec, EthChainSpec as _};
 use reth_evm::{ConfigureEvm, EvmEnv, EvmEnvFor, ExecutionCtxFor};
 use reth_evm_ethereum::RethReceiptBuilder;
@@ -53,7 +58,7 @@ use reth_revm::{
 };
 use std::sync::Arc;
 use tn_types::{
-    gas_accumulator::GasAccumulator, BlockHeader as _, SealedBlock, SealedHeader, B256, U256,
+    gas_accumulator::GasAccumulator, BlockHeader, SealedBlock, SealedHeader, B256, U256,
 };
 
 /// The blob gas values every TN block environment carries: no excess blob gas and a blob gas
@@ -206,21 +211,7 @@ impl ConfigureEvm for TnEvmConfig {
         &self,
         block: &'a SealedBlock<BlockTy<Self::Primitives>>,
     ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
-        // `extra_data` is empty for a normal block; an epoch-closing block carries the 32-byte
-        // epoch seed chain value as of the closing commit (see
-        // `TNBlockAssembler::assemble_block`).
-        // Any other length is a malformed header — error instead of panicking in `from_slice`.
-        let close_epoch = match block.extra_data.len() {
-            0 => None,
-            32 => Some(B256::from_slice(block.extra_data.as_ref())),
-            len => {
-                return Err(TnRethError::EVMCustom(format!(
-                    "invalid extra_data length {len} in block {}: expected empty or a 32-byte \
-                     closing-epoch digest",
-                    block.hash(),
-                )))
-            }
-        };
+        let close_epoch = epoch_close_seed(block.sealed_header())?;
 
         Ok(TNBlockExecutionCtx {
             parent_hash: block.header().parent_hash,
@@ -255,6 +246,32 @@ impl ConfigureEvm for TnEvmConfig {
             #[cfg(test)]
             epoch_boundary_slashes: payload.epoch_boundary_slashes,
         })
+    }
+}
+
+/// The epoch-close seed a sealed block carries in its header's `extra_data`, read the way
+/// re-execution reads it (`context_for_block`).
+///
+/// `None` for an ordinary block. `Some` for a block that closes an epoch: its `extra_data` is the
+/// 32-byte epoch seed chain value as of the closing commit (see
+/// `TNBlockAssembler::assemble_block`), and re-executing it runs the epoch-closing system calls.
+/// Any other length is a malformed header and an error, instead of a panic in `from_slice`.
+///
+/// On `adiri`, some epochs up to `ADIRI_DUP_BATCH_EPOCH` (160) ended on an output whose close
+/// flag reached no block (see `tn-engine`'s payload builder). Their last blocks carry no seed and
+/// ran no epoch-closing calls, so `None` is still right for re-executing them.
+pub(crate) fn epoch_close_seed<H: BlockHeader + Sealable>(
+    header: &SealedHeader<H>,
+) -> Result<Option<B256>, TnRethError> {
+    let extra_data = header.extra_data();
+    match extra_data.len() {
+        0 => Ok(None),
+        32 => Ok(Some(B256::from_slice(extra_data.as_ref()))),
+        len => Err(TnRethError::EVMCustom(format!(
+            "invalid extra_data length {len} in block {}: expected empty or a 32-byte \
+             closing-epoch digest",
+            header.hash(),
+        ))),
     }
 }
 

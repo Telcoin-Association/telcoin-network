@@ -3503,3 +3503,34 @@ cleanly; if it conflicts, take upstream's side for the files listed here.
   read answered). Mutation-checked: with either handler's read put back inline, its test fails
   after the holder's 10 s and the other handler's test passes.
   *Upstream*: no; upstream has the same shape, where those reads are short.
+
+- **TN-0211** — `trace_callMany` and `trace_rawTransaction` can run in an environment their
+  caller resolved. *Kind*: feature.
+  *Files*: `crates/rpc/rpc/src/trace.rs` (`TraceApi::trace_call_many_with_env`,
+  `TraceApi::trace_raw_transaction_with_env`, which takes the recovered transaction, and
+  `TraceApi::decode_raw_transaction`; `trace_call_many` and `trace_raw_transaction` now resolve the
+  environment with `evm_env_at` and call them); TN's `crates/tn-reth/src/rpc_trace.rs` (the
+  caller).
+  *Why*: TN prices simulated calls at `latest` and `pending` with the worker's epoch base fee,
+  not the header's (issue #1587). `trace_call` takes block overrides, so TN's handler passes the
+  fee as one, but `trace_callMany` and `trace_rawTransaction` take none, and each looked its
+  environment up itself. With the lookup split out, TN's handlers resolve the environment and
+  call the `_with_env` methods, which keep everything else in reth's code: the tracing permit
+  taken inside and held by the blocking task (TN-0038), the call-count check and shared gas
+  budget (TN-0057), and the shared recorded-bytes cap (TN-0079). The environment is now resolved
+  before the permit is taken rather than after, so a request for an unknown block fails without
+  waiting for a permit, and a `trace_callMany` request that fails both the call-count check and
+  the block lookup reports the missing block. `trace_rawTransaction` keeps upstream's error order:
+  it decodes the transaction and recovers its signer (`decode_raw_transaction`, which TN's handler
+  calls first too) before it resolves the environment, so malformed bytes at an unknown block
+  still get the decode error; both now happen before the permit is taken. *Can reach execution or
+  storage*: no. RPC only.
+  *Tests*: reth's `trace_permit_tests` and `tests` in the file still pass through the original
+  methods, and `trace_raw_transaction_decodes_before_resolving_the_block` pins the decode-first
+  order; TN's `test_rpc_simulation_trace_methods_follow_eth_call`
+  (`crates/tn-reth/src/env/rpc/tests/simulation.rs`) covers the new methods through the
+  production registration, and `test_rpc_simulation_trace_raw_transaction_decodes_first` TN's
+  handler's order. Mutation-checked: with TN's `trace_callMany` or `trace_rawTransaction` handler
+  calling the original method instead, that test fails on the method changed; with either
+  `trace_rawTransaction` resolving the block first, its order test fails on `block not found`.
+  *Upstream*: no; upstream has no epoch base fee.

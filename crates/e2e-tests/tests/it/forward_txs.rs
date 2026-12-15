@@ -1,4 +1,5 @@
-//! E2e tests for observer submission forwarding (`--forward-txs`, `--sanitize-txs`).
+//! E2e tests for observer submission forwarding (`--forward-txs`, `--sanitize-txs`,
+//! `--forward-txs-mirror`).
 //!
 //! The validators never advertise a worker RPC endpoint, so the node-record path an observer
 //! otherwise uses to hand transactions to the committee has nowhere to send them. A transaction
@@ -7,7 +8,7 @@
 use crate::common::{
     acquire_test_permit, address_from_word, call_rpc, get_balance, get_balance_above_with_retry,
     get_key, get_node_info, get_node_mode, network_advancing, scrape_metrics, send_tel,
-    start_observer_with_args, start_validator, ProcessGuard, WEI_PER_TEL,
+    start_observer_with_args, start_validator, ProcessGuard, TEST_GAS_PRICE, WEI_PER_TEL,
 };
 use alloy::{
     consensus::{
@@ -36,8 +37,6 @@ use tracing::info;
 
 /// The chain id of the harness genesis, the one `send_tel` signs for.
 const TEST_CHAIN_ID: u64 = 0xde7e1;
-/// Legacy gas price, in wei, of every transfer these tests sign.
-const GAS_PRICE: u128 = 250;
 /// Gas limit of a plain value transfer.
 const TRANSFER_GAS: u128 = 21_000;
 /// Value of each funded transfer.
@@ -221,7 +220,7 @@ fn test_restarts_observer_forward_txs() -> eyre::Result<()> {
     let start_balance = get_balance(&net.obs_url, &to.to_string(), 5)?;
 
     // the first submission meets the dead target first, so it can only land through failover
-    let hash = send_tel(&net.obs_url, &key, to, TRANSFER_AMOUNT, GAS_PRICE, TRANSFER_GAS, 0)?;
+    let hash = send_tel(&net.obs_url, &key, to, TRANSFER_AMOUNT, TEST_GAS_PRICE, TRANSFER_GAS, 0)?;
     wait_for_receipt(validator, &hash)?;
     get_balance_above_with_retry(&net.obs_url, &to.to_string(), start_balance)?;
 
@@ -354,7 +353,7 @@ fn test_restarts_observer_forward_txs_sanitized() -> eyre::Result<()> {
     );
 
     let start_balance = get_balance(&net.obs_url, &to.to_string(), 5)?;
-    let hash = send_tel(&net.obs_url, &key, to, TRANSFER_AMOUNT, GAS_PRICE, TRANSFER_GAS, 0)?;
+    let hash = send_tel(&net.obs_url, &key, to, TRANSFER_AMOUNT, TEST_GAS_PRICE, TRANSFER_GAS, 0)?;
     wait_for_receipt(&net.client_urls[0], &hash)?;
     get_balance_above_with_retry(&net.obs_url, &to.to_string(), start_balance)?;
     eyre::ensure!(
@@ -365,6 +364,91 @@ fn test_restarts_observer_forward_txs_sanitized() -> eyre::Result<()> {
     net.assert_targets_not_exposed()?;
     net.finish();
     Ok(())
+}
+
+/// With `--forward-txs-mirror` the observer reports a forwarded transaction before it executes:
+/// `eth_getTransactionByHash` returns it with no block, and the `pending` nonce counts it.
+///
+/// The first transfer leaves a nonce gap, so no validator can execute it until the second one
+/// arrives, and the observer's answer for it can only come from its own pool. The second transfer
+/// closes the gap; the observer's `pending` nonce counts both a few milliseconds after the
+/// submission returns, long before either transfer can execute, which needs a batch, a commit
+/// and execution.
+#[test]
+#[ignore = "should not run with a default cargo test, run restart tests as seperate step"]
+fn test_restarts_observer_forward_txs_mirror() -> eyre::Result<()> {
+    let _permit = acquire_test_permit();
+    info!(target: "e2e-test", "test_restarts_observer_forward_txs_mirror");
+    let net = ForwardingNetwork::start("forward_txs_mirror", &["--forward-txs-mirror"])?;
+    let key = get_key("test-source");
+    let sender = PrivateKeySigner::from_slice(&const_hex::decode(&key)?)?.address();
+    let to = address_from_word("forward-txs-mirror");
+    let nonce = nonce_at(&net.obs_url, sender, "latest")?;
+
+    let gapped = signed_transfer(&key, to, u128::from(nonce) + 1)?;
+    let gapped_hash = format!("{:#x}", keccak256(&gapped));
+    let accepted =
+        rpc_once::<String>(&net.obs_url, "eth_sendRawTransaction", gapped, SUBMIT_TIMEOUT)?
+            .map_err(|e| eyre!("the validator refused the gapped transfer: {e}"))?;
+    eyre::ensure!(accepted.to_lowercase() == gapped_hash, "unexpected hash {accepted}");
+    let pooled = wait_for_transaction(&net.obs_url, &gapped_hash)?;
+    eyre::ensure!(
+        pooled.get("blockNumber") == Some(&Value::Null),
+        "a gapped transfer cannot have executed: {pooled:?}"
+    );
+    eyre::ensure!(
+        nonce_at(&net.obs_url, sender, "pending")? == nonce,
+        "a gapped transfer must not raise the pending nonce"
+    );
+
+    let first = signed_transfer(&key, to, u128::from(nonce))?;
+    let first_hash = format!("{:#x}", keccak256(&first));
+    rpc_once::<String>(&net.obs_url, "eth_sendRawTransaction", first, SUBMIT_TIMEOUT)?
+        .map_err(|e| eyre!("the validator refused the transfer that closes the gap: {e}"))?;
+    // Each poll looks for a receipt before it reads the pending nonce. A receipt means the
+    // transfers executed while the pending nonce had not counted them yet, which the mirror
+    // prevents, so the test fails. An execution that lands between the two reads of one poll
+    // cannot fail it, only let that poll pass on executed state; the gapped lookup above is
+    // what proves the copies come from the mirror.
+    wait_until_blocking(Duration::from_secs(5), "the pending nonce counts both transfers", || {
+        eyre::ensure!(
+            !has_receipt(&net.obs_url, &first_hash),
+            "the transfers executed before the pending nonce counted them"
+        );
+        Ok(nonce_at(&net.obs_url, sender, "pending")? == nonce + 2)
+    })?;
+
+    // both execute, and the observer then serves them from its chain
+    wait_for_receipt(&net.obs_url, &first_hash)?;
+    wait_for_receipt(&net.obs_url, &gapped_hash)?;
+    eyre::ensure!(nonce_at(&net.obs_url, sender, "latest")? == nonce + 2);
+    eyre::ensure!(
+        net.forwarded("accepted")? >= 2,
+        "both transfers must have been forwarded, not only mirrored"
+    );
+    net.finish();
+    Ok(())
+}
+
+/// `address`'s transaction count on `node` at block tag `tag`.
+fn nonce_at(node: &str, address: Address, tag: &str) -> eyre::Result<u64> {
+    let count: String =
+        call_rpc(node, "eth_getTransactionCount", rpc_params![address, tag], 3, "nonce")?;
+    Ok(u64::from_str_radix(count.trim_start_matches("0x"), 16)?)
+}
+
+/// Wait for `node` to return `tx_hash` from `eth_getTransactionByHash`, pending or mined.
+fn wait_for_transaction(node: &str, tx_hash: &str) -> eyre::Result<Value> {
+    let found = std::cell::RefCell::new(None);
+    wait_until_blocking(Duration::from_secs(5), &format!("{tx_hash} on {node}"), || {
+        let tx: Option<Value> =
+            call_rpc(node, "eth_getTransactionByHash", rpc_params!(tx_hash), 0, tx_hash)
+                .unwrap_or(None);
+        let present = tx.is_some();
+        *found.borrow_mut() = tx;
+        Ok(present)
+    })?;
+    found.into_inner().ok_or_else(|| eyre!("{tx_hash} vanished"))
 }
 
 /// Allocate a localhost TCP port no other port this test process allocates will collide with.
@@ -386,13 +470,16 @@ fn wait_for_receipt(node: &str, tx_hash: &str) -> eyre::Result<()> {
     wait_until_blocking(
         Duration::from_secs(60),
         &format!("receipt for {tx_hash} on {node}"),
-        || {
-            let receipt: Option<Value> =
-                call_rpc(node, "eth_getTransactionReceipt", rpc_params!(tx_hash), 0, tx_hash)
-                    .unwrap_or(None);
-            Ok(receipt.is_some())
-        },
+        || Ok(has_receipt(node, tx_hash)),
     )
+}
+
+/// Whether `node` serves a receipt for `tx_hash` now; a failed request counts as none.
+fn has_receipt(node: &str, tx_hash: &str) -> bool {
+    let receipt: Option<Value> =
+        call_rpc(node, "eth_getTransactionReceipt", rpc_params!(tx_hash), 0, tx_hash)
+            .unwrap_or(None);
+    receipt.is_some()
 }
 
 /// The test-source transfer `send_tel` signs for these arguments, as raw bytes.
@@ -402,7 +489,7 @@ fn signed_transfer(key: &str, to: Address, nonce: u128) -> eyre::Result<Vec<u8>>
         nonce,
         to: Some(to.into_array()),
         value: TRANSFER_AMOUNT,
-        gas_price: GAS_PRICE,
+        gas_price: TEST_GAS_PRICE,
         gas: TRANSFER_GAS,
         data: vec![],
     };
@@ -416,7 +503,7 @@ fn eip1559_transfer(chain_id: u64, to: Address) -> TxEip1559 {
         chain_id,
         nonce: 0,
         gas_limit: 21_000,
-        max_fee_per_gas: GAS_PRICE,
+        max_fee_per_gas: TEST_GAS_PRICE,
         max_priority_fee_per_gas: 0,
         to: TxKind::Call(to),
         value: U256::from(1),

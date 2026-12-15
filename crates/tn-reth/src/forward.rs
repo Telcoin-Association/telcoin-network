@@ -26,13 +26,18 @@
 //!   advisory, and a later delivery both overrides it and is surfaced as a byzantine signal
 //!   ([`ForwarderMetrics::record_rejection_overridden`]). Endpoint-local failures (timeout,
 //!   transport error, full pool, internal error, a refusal tied to one validator's own pool
-//!   contents or admission config) fall through to the next advertised validator, and "already
-//!   known" counts as accepted. The first acceptance ends this walk. The observer retains the
-//!   signed transaction and watches canonical inclusion: after three newer consensus outputs omit
-//!   it, the pool makes a retry to a different validator eligible (issue #1366). Accepting
-//!   validators are remembered across retries. Retention uses the pool's count and byte limits and
-//!   expires after [`FORWARD_PENDING_LIFETIME`]. Inclusion still depends on a reachable honest
-//!   validator and protocol progress; an acknowledgement alone cannot establish it.
+//!   contents or admission config, an inactive worker) fall through to the next advertised
+//!   validator, and "already known" counts as accepted. A lone rejection is no verdict when another
+//!   validator answered that it could not judge the transaction (a full pool, an internal error, an
+//!   inactive worker): that validator might have accepted, so the transaction returns to the pool,
+//!   up to [`MAX_UNCONFIRMED_REQUEUES`] times before the rejection is final. A node-local refusal
+//!   is a judgment its validator would repeat, so it leaves a lone rejection standing. The first
+//!   acceptance ends this walk. The observer retains the signed transaction and watches canonical
+//!   inclusion: after three newer consensus outputs omit it, the pool makes a retry to a different
+//!   validator eligible (issue #1366). Accepting validators are remembered across retries.
+//!   Retention uses the pool's count and byte limits and expires after
+//!   [`FORWARD_PENDING_LIFETIME`]. Inclusion still depends on a reachable honest validator and
+//!   protocol progress; an acknowledgement alone cannot establish it.
 //! - The dial target is chosen by a committee member, not by this node. The endpoint arrives inside
 //!   a BLS-signed node record, so an arbitrary network peer cannot inject one, but a committee
 //!   member can still advertise any host it likes and every observer will dial it unattended.
@@ -52,7 +57,9 @@
 
 use crate::{
     metrics::{ForwardDropReason, ForwarderMetrics},
-    recover_raw_transaction, WorkerTxPool,
+    recover_raw_transaction,
+    txn_pool::Requeued,
+    WorkerTxPool,
 };
 use alloy::{
     primitives::keccak256,
@@ -152,14 +159,35 @@ const MAX_FORWARD_RESPONSE_BYTES: usize = 64 * 1024;
 /// rejection message intact.
 const MAX_REASON_BYTES: usize = 256;
 
-/// JSON-RPC error codes reth reserves for conditions that are validator-local or indeterminate,
-/// never cleanly a verdict on the transaction: `-32003` is a full pool (`TxPoolOverflow`) plus
-/// reth's catch-all for invalid-transaction variants with no explicit code of their own (for
-/// example insufficient funds), and `-32603` is an internal/IO error. The forward falls through
-/// to the next advertised validator on these: retrying a deterministic verdict caught in the
-/// `-32003` mix costs at most one bounded pass over the committee, while stopping on a full pool
-/// would drop a transaction another validator may still accept.
-const TRANSIENT_RPC_CODES: [i64; 2] = [-32003, -32603];
+/// The JSON-RPC code reth answers a full pool with (`RpcPoolError::TxPoolOverflow`, with
+/// [`POOL_FULL_MESSAGE`]). Reth also uses it as its catch-all for invalid-transaction variants
+/// with no code of their own (for example insufficient funds). The forward falls through to the
+/// next advertised validator on any answer under this code: retrying a deterministic verdict
+/// caught in the mix costs at most one bounded pass over the committee, while stopping on a full
+/// pool would drop a transaction another validator may still accept.
+const POOL_FULL_RPC_CODE: i64 = -32003;
+
+/// The message of reth's full-pool answer under [`POOL_FULL_RPC_CODE`]. Only this `-32003`
+/// answer says the validator had no room to judge the transaction; the catch-all verdicts under
+/// the same code are judgments every validator repeats.
+const POOL_FULL_MESSAGE: &str = "txpool is full";
+
+/// The JSON-RPC code of an internal or IO error. The validator could not judge the transaction,
+/// so the forward falls through to the next advertised validator.
+const INTERNAL_ERROR_RPC_CODE: i64 = -32603;
+
+/// How many walks of one transaction may end on an unconfirmed lone rejection
+/// ([`ForwardOutcome::Unconfirmed`]) and return it to the pool. The next such walk makes the
+/// rejection final, so a validator that keeps rejecting while the others keep answering that
+/// they could not judge the transaction does not cycle it through the pool without end. The
+/// count lives on
+/// the transaction's retained entry ([`PendingForwards`]), whose lifetime and count bounds cap
+/// its memory. An entry that expires first takes its count with it, so a loop slower than this
+/// many walks per [`FORWARD_PENDING_LIFETIME`] (one walk per 30 s) is only held to that rate; a
+/// pass costs about one batch delay plus [`REQUEUE_GRACE`], far less.
+///
+/// [`PendingForwards`]: crate::forward_pending::PendingForwards
+const MAX_UNCONFIRMED_REQUEUES: u8 = 8;
 
 /// Substring of reth's `eth_sendRawTransaction` error message when the transaction is already in a
 /// validator's pool (`code -32000`). Treated as a successful delivery, not a failure to retry.
@@ -196,12 +224,13 @@ pub(crate) const REQUEUE_GRACE: Duration = Duration::from_secs(1);
 /// to this code so a matching substring under any other code keeps its terminal meaning.
 const INVALID_INPUT_RPC_CODE: i64 = -32000;
 
-/// Substrings of reth `eth_sendRawTransaction` error messages (code `-32000`) that describe one
+/// Substrings of `eth_sendRawTransaction` error messages (code `-32000`) that describe one
 /// validator's pool contents or one operator's admission config rather than a verdict on the
-/// transaction itself. Reth maps almost every pool refusal to `-32000`, the same code it uses
-/// for chain-wide verdicts, so the code axis cannot make this split; the message can. The
-/// forward tries the next advertised validator on these, since a validator with different pool
-/// contents or config may accept the same bytes.
+/// transaction itself. Reth maps almost every pool refusal to `-32000`, the same code it uses for
+/// chain-wide verdicts, so the code axis cannot make this split; the message can. The forward
+/// tries the next advertised validator on these, since a validator with different pool contents
+/// or config may accept the same bytes. The refusing validator did judge the transaction, and
+/// would refuse it again, so its answer leaves a lone rejection standing.
 const NODE_LOCAL_MESSAGES: [&str; 4] = [
     // `RpcPoolError::Underpriced`: priced below that operator's `--txpool.minimal-protocol-fee`.
     "transaction underpriced",
@@ -215,6 +244,18 @@ const NODE_LOCAL_MESSAGES: [&str; 4] = [
     // `RpcPoolError::AddressAlreadyReserved`: blob-vs-regular sender exclusivity against that
     // validator's current pool contents.
     "address already reserved",
+];
+
+/// Substrings of the `-32000` refusals TN's worker admission answers while the worker lane
+/// serving the endpoint is inactive. The validator could not judge the transaction, and another
+/// validator's lane may accept it, so the forward tries the next advertised validator.
+const INACTIVE_WORKER_MESSAGES: [&str; 2] = [
+    // `WorkerRpcAdmission::ensure_active`: that validator removed the worker lane serving this
+    // endpoint, so the lane takes no submissions while another validator's lane may.
+    "worker is inactive",
+    // `rpc_fee_cap::inactive_worker_error`: the same lane state, seen through the epoch's
+    // worker slot before the lane's admission gate closes.
+    "worker is no longer active",
 ];
 
 /// Whether the forwarder may dial an advertised endpoint whose host is not a public internet
@@ -719,13 +760,14 @@ impl WorkerRpcForwarder {
             let queued = transactions.len();
             let mut delivered = 0_usize;
             let mut rejected = 0_usize;
+            let mut unconfirmed = 0_usize;
             let mut unreached = 0_usize;
-            // Transactions that got no verdict, and how many of those the worker's own pool
-            // accepted back (issue #1145). Requeueing happens per transaction, as each verdict
-            // lands, so an epoch-boundary abort of this task loses at most the transactions it
-            // had not walked yet rather than the whole batch.
+            // Transactions that got no verdict, and how the worker's own pool took them back
+            // (issue #1145). Requeueing happens per transaction, as each verdict lands, so an
+            // epoch-boundary abort of this task loses at most the transactions it had not
+            // walked yet rather than the whole batch.
             let mut no_verdict = 0_usize;
-            let mut requeued = 0_usize;
+            let mut requeue = RequeueTally::default();
             // Endpoints this task proved unreachable. Each demotion is published to the shared
             // cache at the failure itself, so admission for batches sealed while this task is
             // still walking stops counting the endpoint at once, and the set doubles as the
@@ -796,7 +838,9 @@ impl WorkerRpcForwarder {
                             pool.pending_forwards().accepted(&hash, *validator);
                         });
                     }
-                    ForwardOutcome::Rejected(_) | ForwardOutcome::NoEndpointReached
+                    ForwardOutcome::Rejected(_)
+                    | ForwardOutcome::Unconfirmed(_)
+                    | ForwardOutcome::NoEndpointReached
                         if had_acceptance =>
                     {
                         // Earlier acknowledgements remain pending until inclusion or expiry.
@@ -816,6 +860,43 @@ impl WorkerRpcForwarder {
                             "the forwarded transaction was rejected; no validator accepted it"
                         )
                     }
+                    // One rejection among validators that could not judge the transaction is no
+                    // verdict (see [`walk_fallback_chain`]), until it has gone unconfirmed on
+                    // [`MAX_UNCONFIRMED_REQUEUES`] walks: the next one makes it final, so a
+                    // lasting split cannot cycle the transaction through the pool forever.
+                    ForwardOutcome::Unconfirmed(reason) => {
+                        let may_requeue = requeue_pool.as_ref().is_none_or(|pool| {
+                            pool.pending_forwards().unconfirmed(&hash, MAX_UNCONFIRMED_REQUEUES)
+                        });
+                        if may_requeue {
+                            unconfirmed += 1;
+                            no_verdict += 1;
+                            requeue = requeue.add(
+                                requeue_one(requeue_pool.as_ref(), requeue_ready, tx.clone()).await,
+                            );
+                            // debug: with every honest pool full this repeats for each
+                            // transaction on every pass, and the batch summary below already
+                            // reports the requeue
+                            debug!(
+                                target: "worker::forward",
+                                reason = %reason,
+                                "one validator rejected the forwarded transaction and the others \
+                                 could not judge it; returning it to the pool"
+                            )
+                        } else {
+                            requeue_pool.as_ref().into_iter().for_each(|pool| {
+                                pool.pending_forwards().remove(&hash);
+                            });
+                            rejected += 1;
+                            warn!(
+                                target: "worker::forward",
+                                reason = %reason,
+                                walks = u32::from(MAX_UNCONFIRMED_REQUEUES) + 1,
+                                "a lone rejection of the forwarded transaction stayed unconfirmed \
+                                 on every walk; dropping it as rejected"
+                            )
+                        }
+                    }
                     // A deadline-clamped budget expired mid-chain: the batch budget, not
                     // endpoint behavior, is what cut this transaction short, so it belongs to
                     // the abandoned remainder below, not to `unreached`. Both conditions
@@ -824,8 +905,8 @@ impl WorkerRpcForwarder {
                     // is a real verdict; each of those counts as `unreached` in the arm below.
                     ForwardOutcome::NoEndpointReached if budget_expired && deadline_clamped => {
                         no_verdict += 1;
-                        requeued +=
-                            requeue_one(requeue_pool.as_ref(), requeue_ready, tx.clone()).await;
+                        requeue = requeue
+                            .add(requeue_one(requeue_pool.as_ref(), requeue_ready, tx.clone()).await);
                         warn!(
                             target: "worker::forward",
                             "batch budget expired before this transaction could reach a validator RPC"
@@ -834,8 +915,8 @@ impl WorkerRpcForwarder {
                     ForwardOutcome::NoEndpointReached => {
                         unreached += 1;
                         no_verdict += 1;
-                        requeued +=
-                            requeue_one(requeue_pool.as_ref(), requeue_ready, tx.clone()).await;
+                        requeue = requeue
+                            .add(requeue_one(requeue_pool.as_ref(), requeue_ready, tx.clone()).await);
                         warn!(
                             target: "worker::forward",
                             "could not forward transaction to any advertised validator RPC"
@@ -845,22 +926,24 @@ impl WorkerRpcForwarder {
             }
 
             // The per-transaction losses, counted per batch rather than per event. A rejection
-            // is a considered verdict a validator saw; an unreached transaction exhausted its
-            // whole fallback chain. Both are transactions this node accepted and never
-            // delivered, so both subtract from the queued denominator - see
-            // [`ForwardDropReason`] for which of the two is alertable.
-            if rejected > 0 {
+            // is a considered verdict a validator saw; an unconfirmed rejection met validators
+            // that could not judge the transaction; an unreached transaction exhausted its whole
+            // fallback chain. All are transactions this node accepted and this attempt did not
+            // deliver, so all subtract from the queued denominator - see [`ForwardDropReason`]
+            // for which are alertable and which went back to the pool.
+            [
+                (ForwardDropReason::Rejected, rejected),
+                (ForwardDropReason::Unconfirmed, unconfirmed),
+                (ForwardDropReason::Unreached, unreached),
+            ]
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .for_each(|(reason, count)| {
                 ForwarderMetrics::record_txns_dropped(
-                    ForwardDropReason::Rejected,
-                    u64::try_from(rejected).unwrap_or(u64::MAX),
+                    reason,
+                    u64::try_from(count).unwrap_or(u64::MAX),
                 );
-            }
-            if unreached > 0 {
-                ForwarderMetrics::record_txns_dropped(
-                    ForwardDropReason::Unreached,
-                    u64::try_from(unreached).unwrap_or(u64::MAX),
-                );
-            }
+            });
 
             // Everything the batch deadline cut off: whatever `map_while` stopped short of,
             // plus any transaction whose deadline-clamped budget expired mid-chain. Derived
@@ -868,13 +951,14 @@ impl WorkerRpcForwarder {
             // so a sliver-budget transaction counts as abandoned instead of passing as a
             // full-budget attempt. Counted as well as logged: a batch the node accepted and
             // then gave up on is an absorbed failure, invisible otherwise.
-            let abandoned = queued.saturating_sub(delivered + rejected + unreached);
+            let abandoned = queued.saturating_sub(delivered + rejected + unconfirmed + unreached);
             if abandoned > 0 {
                 warn!(
                     target: "worker::forward",
                     abandoned,
                     delivered,
                     rejected,
+                    unconfirmed,
                     unreached,
                     budget_secs = FORWARD_BATCH_BUDGET.as_secs(),
                     "batch forward budget elapsed; abandoning the rest of the batch"
@@ -910,15 +994,26 @@ impl WorkerRpcForwarder {
             // dropped by the destination pool as a duplicate on the next forward
             // ("already known").
             no_verdict += queued.saturating_sub(pulled);
-            requeued += futures::stream::iter(transactions.into_iter().skip(pulled))
+            requeue = futures::stream::iter(transactions.into_iter().skip(pulled))
                 .then(|tx| requeue_one(requeue_pool.as_ref(), requeue_ready, tx))
-                .fold(0_usize, |acc, added| async move { acc + added })
+                .fold(requeue, |tally, outcome| async move { tally.add(outcome) })
                 .await;
-            if no_verdict > 0 {
+            // One line per batch, not per transaction: with every honest pool full this path
+            // runs on every pass. A refusal is a loss this node accepted and cannot recover,
+            // so it is a warning; each one is also counted with its reason.
+            if requeue.refused > 0 {
+                warn!(
+                    target: "worker::forward",
+                    undelivered = no_verdict,
+                    requeued = requeue.requeued,
+                    refused = requeue.refused,
+                    "the worker's pool refused undelivered forwarded transactions; they are dropped"
+                );
+            } else if no_verdict > 0 {
                 info!(
                     target: "worker::forward",
                     undelivered = no_verdict,
-                    requeued,
+                    requeued = requeue.requeued,
                     "returned undelivered forwarded transactions to the worker's pool"
                 );
             }
@@ -927,35 +1022,49 @@ impl WorkerRpcForwarder {
     }
 }
 
+/// How the undelivered transactions of one forward task fared on their way back to the pool.
+#[derive(Clone, Copy, Debug, Default)]
+struct RequeueTally {
+    /// Transactions the pool took back.
+    requeued: usize,
+    /// Transactions the pool refused, now in no pool and no table.
+    refused: usize,
+}
+
+impl RequeueTally {
+    /// Count one [`requeue_one`] outcome; `None` (no pool to return to) counts nowhere.
+    fn add(self, outcome: Option<Requeued>) -> Self {
+        match outcome {
+            Some(Requeued::Added) => Self { requeued: self.requeued + 1, ..self },
+            Some(Requeued::Refused(_)) => Self { refused: self.refused + 1, ..self },
+            Some(Requeued::Present) | None => self,
+        }
+    }
+}
+
 /// Return one undelivered transaction to the worker's own pool, no earlier than `ready_at`.
 ///
 /// The wait orders the requeue after the batch builder's prune of this batch (the ack+prune
 /// path this task races; see [`REQUEUE_GRACE`]). It is a point in time, not a per-call delay,
-/// so only a task's first requeue can actually sleep. Returns 1 when the pool accepted the
-/// transaction back, 0 otherwise: with no pool to return to (tests), or bytes that no longer
-/// recover, or a pool refusal (full, replaced, already executed), the transaction is dropped
-/// exactly as the whole path dropped it before issue #1145. The metric moves per transaction,
-/// so an epoch-boundary abort of the task cannot erase requeues that already happened.
-async fn requeue_one(pool: Option<&WorkerTxPool>, ready_at: Instant, tx: Vec<u8>) -> usize {
+/// so only a task's first requeue can actually sleep. Returns `None` with no pool to return to
+/// (tests). A pool refusal (full, replaced, already executed, or bytes that no longer recover)
+/// drops the transaction; [`WorkerTxPool::requeue_forwarded`] counts it by reason and it is
+/// not retried. The metrics move per transaction, so an epoch-boundary abort of the task cannot
+/// erase requeues that already happened.
+async fn requeue_one(
+    pool: Option<&WorkerTxPool>,
+    ready_at: Instant,
+    tx: Vec<u8>,
+) -> Option<Requeued> {
     tokio::time::sleep_until(ready_at).await;
     let hash = keccak256(&tx);
-    pool.into_iter()
-        .for_each(|pool| pool.pending_forwards().reinserting(&hash, std::time::Instant::now()));
-    let added = OptionFuture::from(pool.and_then(|pool| {
-        recover_raw_transaction(&tx)
-            .ok()
-            .map(|recovered| pool.add_recovered_transaction_external(recovered))
+    OptionFuture::from(pool.map(|pool| async move {
+        pool.pending_forwards().reinserting(&hash, std::time::Instant::now());
+        let requeued = pool.requeue_forwarded(&hash, &tx).await;
+        pool.pending_forwards().reinserted(&hash, requeued.present());
+        requeued
     }))
     .await
-    .is_some_and(|outcome| outcome.is_ok());
-    if added {
-        ForwarderMetrics::record_txns_requeued(1);
-    }
-    pool.into_iter().for_each(|pool| {
-        let present = added || pool.get(&hash).is_some();
-        pool.pending_forwards().reinserted(&hash, present);
-    });
-    usize::from(added)
 }
 
 impl TxnForwarder for WorkerRpcForwarder {
@@ -1106,7 +1215,7 @@ fn owning_validator(
     committee_slots.get(slot).cloned()
 }
 
-/// Walk one transaction across the `ordered` validators until two accept it, or two reject it
+/// Walk one transaction across the `ordered` validators until one accepts it, or two reject it
 /// without an acceptance.
 ///
 /// The advisory-until-confirmed rejection is byzantine hardening (issue #1167). Sender routing
@@ -1117,13 +1226,28 @@ fn owning_validator(
 /// walk goes on until a second validator either rejects too - an honest rejection repeats
 /// everywhere, because validators share consensus state - or delivers the transaction, which
 /// overrides the held rejection and is counted and logged as a byzantine signal
-/// ([`ForwarderMetrics::record_rejection_overridden`]). A rejection that reaches the end of the
-/// chain unconfirmed stands: no other validator was reachable to consult, so the one verdict
-/// there is decides. The same rule survives the caller's per-transaction budget cancelling the
-/// walk mid-chain: the held verdict is mirrored into `held`, and [`expired_walk_outcome`] reads
-/// it back rather than letting cancellation erase it. Confirmation raises the collusion a
-/// censoring rejection needs from one validator to two; it is hardening against a single liar,
-/// not a quorum guarantee.
+/// ([`ForwarderMetrics::record_rejection_overridden`]).
+///
+/// A rejection that reaches the end of the chain unconfirmed stands only when no other
+/// validator answered that it could not judge the transaction ([`Disposition::Unjudged`]): then
+/// no other validator was able to confirm or contradict it, and the one verdict there is
+/// decides. A validator whose pool was full, that failed internally or whose worker lane is
+/// inactive was reachable and might have accepted the transaction with room or an active lane,
+/// so its answer leaves the lone rejection without a verdict: the walk reports
+/// [`ForwardOutcome::Unconfirmed`] and the caller returns the transaction to the pool, at most
+/// [`MAX_UNCONFIRMED_REQUEUES`] times. Without this, every honest validator's pool being full
+/// handed the decision back to whichever single validator answered `-32000`, byzantine or merely
+/// serving from an inactive worker. Two answers do not have this effect. A node-local refusal
+/// ([`Disposition::TryNext`], such as "transaction underpriced" under that operator's minimum
+/// fee) is a judgment its validator would repeat on every walk, so returning the transaction
+/// would only loop it. An unreachable validator's endpoint is demoted at the failure, so the
+/// next walk would not dial it either and would end on the same lone rejection.
+///
+/// The same rule survives the caller's per-transaction budget cancelling the walk mid-chain: the
+/// held verdict is mirrored into `held`, with what the walk heard before the cut, and
+/// [`expired_walk_outcome`] reads it back rather than letting cancellation erase it.
+/// Confirmation raises the collusion a censoring rejection needs from one validator to two; it
+/// is hardening against a single liar, not a quorum guarantee.
 ///
 /// A first acceptance ends the walk, including "already known". The pool retains the transaction
 /// and permits a different validator's submission only after its inclusion window elapses. The
@@ -1160,13 +1284,14 @@ async fn walk_fallback_chain(
         .filter(|(_, endpoint, _)| {
             !unreachable.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(*endpoint)
         });
-    // A short-circuiting fold: `Ok` carries the first verdict between attempts, and `Err`
-    // carries a terminal verdict out of the walk. A delivery dominates any rejection.
+    // A short-circuiting fold: `Ok` carries the first verdict between attempts, with whether any
+    // validator answered that it could not judge the transaction so far, and `Err` carries a
+    // terminal verdict out of the walk. A delivery dominates any rejection.
     futures::stream::iter(targets)
         .map(Ok)
         .try_fold(
-            None::<HeldVerdict>,
-            |pending_verdict, (key, endpoint, provider)| async move {
+            (None::<HeldVerdict>, false),
+            |(pending_verdict, unjudged_seen), (key, endpoint, provider)| async move {
                 // Bound each validator's round-trip: an endpoint that accepts the connection but
                 // never answers must not stall the whole fallback chain.
                 let disposition = timeout(FORWARD_SEND_TIMEOUT, provider.send_raw_transaction(tx))
@@ -1193,7 +1318,7 @@ async fn walk_fallback_chain(
                                 .recover_endpoint(endpoint);
                         }
                         pending_verdict.iter().for_each(|verdict| match verdict {
-                            HeldVerdict::Rejected { validator, reason } => {
+                            HeldVerdict::Rejected { validator, reason, .. } => {
                                 ForwarderMetrics::record_rejection_overridden();
                                 warn!(
                                     target: "worker::forward",
@@ -1228,23 +1353,44 @@ async fn walk_fallback_chain(
                             );
                             // Mirror the verdict into `held` so it survives the caller's budget
                             // cancelling this walk mid-chain (see [`expired_walk_outcome`]).
-                            let verdict =
-                                HeldVerdict::Rejected { validator: Box::new(key), reason };
+                            let verdict = HeldVerdict::Rejected {
+                                validator: Box::new(key),
+                                reason,
+                                unjudged_seen,
+                            };
                             *held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                                 Some(verdict.clone());
-                            Ok(Some(verdict))
+                            Ok((Some(verdict), unjudged_seen))
                         }
                     }
-                    // Endpoint-local, but the server answered (full pool, internal error, or a
-                    // node-local refusal): reachable, so not demoted, and the transaction's fate
-                    // is unknown here; try the next validator.
+                    // A node-local refusal: reachable, so not demoted, and another validator may
+                    // accept the transaction, so try the next one. This validator judged the
+                    // transaction, so a held rejection stays as it is.
                     Disposition::TryNext(reason) => {
                         debug!(
                             target: "worker::forward",
                             reason = %reason,
-                            "validator RPC did not accept the forwarded transaction; trying next"
+                            "validator RPC refused the forwarded transaction for a node-local \
+                             reason; trying next"
                         );
-                        Ok(pending_verdict)
+                        Ok((pending_verdict, unjudged_seen))
+                    }
+                    // Endpoint-local, but the server answered (full pool, internal error, inactive
+                    // worker): reachable, so not demoted, and the transaction's fate is unknown
+                    // here; try the next validator. A held rejection can no longer stand alone,
+                    // since this validator might have accepted the transaction.
+                    Disposition::Unjudged(reason) => {
+                        debug!(
+                            target: "worker::forward",
+                            reason = %reason,
+                            "validator RPC could not judge the forwarded transaction; trying next"
+                        );
+                        let pending_verdict = pending_verdict.map(HeldVerdict::after_unjudged);
+                        if let Some(verdict) = &pending_verdict {
+                            *held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some(verdict.clone());
+                        }
+                        Ok((pending_verdict, true))
                     }
                     // The endpoint gave no verdict: publish the demotion at the failure itself,
                     // not at task end, so batches sealed while this task is still walking already
@@ -1267,14 +1413,14 @@ async fn walk_fallback_chain(
                             reason = %reason,
                             "validator RPC endpoint was unreachable; trying next"
                         );
-                        Ok(pending_verdict)
+                        Ok((pending_verdict, unjudged_seen))
                     }
                 }
             },
         )
         .await
         // Preserve a lone verdict when there are no more validators to consult.
-        .map(|pending_verdict| {
+        .map(|(pending_verdict, _)| {
             pending_verdict.map_or(ForwardOutcome::NoEndpointReached, HeldVerdict::into_outcome)
         })
         .unwrap_or_else(|verdict| verdict)
@@ -1292,15 +1438,33 @@ enum HeldVerdict {
         validator: Box<BlsPublicKey>,
         /// The bounded rejection reason retained for reporting.
         reason: String,
+        /// Whether another validator in this walk, before or after the rejection, answered
+        /// that it could not judge the transaction. If so, the rejection is no verdict on its
+        /// own (see [`walk_fallback_chain`]).
+        unjudged_seen: bool,
     },
 }
 
 impl HeldVerdict {
+    /// Record that another validator answered that it could not judge the transaction after
+    /// this verdict was held.
+    fn after_unjudged(self) -> Self {
+        match self {
+            Self::Rejected { validator, reason, .. } => {
+                Self::Rejected { validator, reason, unjudged_seen: true }
+            }
+            delivered @ Self::Delivered(_) => delivered,
+        }
+    }
+
     /// Preserve the verdict when the walk exhausts its validators or its budget.
     fn into_outcome(self) -> ForwardOutcome {
         match self {
             Self::Delivered(validator) => ForwardOutcome::Delivered(validator),
-            Self::Rejected { reason, .. } => ForwardOutcome::Rejected(reason),
+            Self::Rejected { reason, unjudged_seen: false, .. } => ForwardOutcome::Rejected(reason),
+            Self::Rejected { reason, unjudged_seen: true, .. } => {
+                ForwardOutcome::Unconfirmed(reason)
+            }
         }
     }
 }
@@ -1337,10 +1501,16 @@ enum Disposition {
     /// holds a first rejection as advisory and walks on until a second validator confirms
     /// or contradicts it.
     Rejected(String),
-    /// This endpoint answered but gave no verdict (a transient full pool, an internal error,
-    /// or a refusal tied to this validator's own pool contents or admission config); the
-    /// transaction may still be accepted by another validator.
+    /// This endpoint answered with a refusal tied to this validator's own pool contents or
+    /// admission config, or with reth's `-32003` catch-all, or the request could not be built
+    /// here. The transaction may still be accepted by another validator, but this one judged
+    /// it and would answer the same again, so a lone rejection elsewhere still stands.
     TryNext(String),
+    /// This endpoint answered that it could not judge the transaction: its pool is full, it
+    /// failed internally, or its worker lane is inactive. The transaction may still be accepted
+    /// by another validator, and a lone rejection elsewhere in the walk is no verdict, since
+    /// this validator might have accepted the transaction with room or an active lane.
+    Unjudged(String),
     /// This endpoint produced no JSON-RPC verdict (send timeout, transport failure, or a
     /// response that carries none). The transaction may still be accepted by another
     /// validator, and the endpoint is demoted from admission for [`UNREACHABLE_COOLDOWN`]
@@ -1358,6 +1528,12 @@ enum ForwardOutcome {
     /// validator was reachable to confirm or contradict it - so the chain stopped without
     /// delivery.
     Rejected(String),
+    /// One validator rejected the transaction and no second validator confirmed or contradicted
+    /// it, but some validator answered that it could not judge the transaction
+    /// ([`Disposition::Unjudged`]: a full pool, an internal error, an inactive worker). That
+    /// validator might have accepted the transaction, so the walk ended without a verdict and
+    /// the transaction goes back to the pool, at most [`MAX_UNCONFIRMED_REQUEUES`] times.
+    Unconfirmed(String),
     /// No advertised validator gave a verdict (all timed out or were unreachable).
     NoEndpointReached,
 }
@@ -1526,19 +1702,28 @@ fn classify_error(err: RpcError<TransportErrorKind>) -> Disposition {
 fn classify_server_error(code: i64, message: String) -> Disposition {
     let message = clamp_reason(message);
     let lowered = message.to_ascii_lowercase();
+    let local_refusal = |needles: &[&str]| {
+        code == INVALID_INPUT_RPC_CODE && needles.iter().any(|needle| lowered.contains(needle))
+    };
     match () {
-        // A full pool or an internal error is validator-local; another validator may accept it.
-        () if TRANSIENT_RPC_CODES.contains(&code) => Disposition::TryNext(message),
+        // A full pool or an internal error: this validator could not judge the transaction, and
+        // another validator may accept it.
+        () if code == POOL_FULL_RPC_CODE && lowered.contains(POOL_FULL_MESSAGE) => {
+            Disposition::Unjudged(message)
+        }
+        () if code == INTERNAL_ERROR_RPC_CODE => Disposition::Unjudged(message),
+        // Reth's `-32003` catch-all for invalid-transaction variants: validator-local or not,
+        // the next validator is tried, but this one judged the transaction.
+        () if code == POOL_FULL_RPC_CODE => Disposition::TryNext(message),
         // Already in a validator's pool: the transaction is delivered.
         () if lowered.contains(ALREADY_KNOWN_MESSAGE) => Disposition::Delivered,
+        // The worker lane behind this endpoint is inactive, so it could not judge the
+        // transaction. Scoped to `-32000`, like the refusals below, so the substrings cannot
+        // hijack a verdict that arrives under any other code.
+        () if local_refusal(&INACTIVE_WORKER_MESSAGES) => Disposition::Unjudged(message),
         // A refusal tied to this validator's own pool contents or admission config, not a
-        // verdict: the next validator may accept the same bytes. Scoped to `-32000` so the
-        // substrings cannot hijack a verdict that arrives under any other code.
-        () if code == INVALID_INPUT_RPC_CODE
-            && NODE_LOCAL_MESSAGES.iter().any(|needle| lowered.contains(needle)) =>
-        {
-            Disposition::TryNext(message)
-        }
+        // verdict: the next validator may accept the same bytes.
+        () if local_refusal(&NODE_LOCAL_MESSAGES) => Disposition::TryNext(message),
         // Every validator shares consensus state, so a considered rejection repeats everywhere.
         () => Disposition::Rejected(format!("code {code}: {message}")),
     }
@@ -1678,9 +1863,10 @@ mod tests {
         let huge = "x".repeat(1024 * 1024);
         let reason = match classify_server_error(3, huge) {
             Disposition::Rejected(reason) => reason,
-            Disposition::Delivered | Disposition::TryNext(_) | Disposition::Unreachable(_) => {
-                String::new()
-            }
+            Disposition::Delivered
+            | Disposition::TryNext(_)
+            | Disposition::Unjudged(_)
+            | Disposition::Unreachable(_) => String::new(),
         };
         assert!(!reason.is_empty());
         assert!(reason.len() <= MAX_REASON_BYTES + 64, "reason kept {} bytes", reason.len());
@@ -1692,9 +1878,10 @@ mod tests {
         let err = TransportErrorKind::http_error(500, "x".repeat(1024 * 1024));
         let reason = match classify_error(err) {
             Disposition::Unreachable(reason) => reason,
-            Disposition::Delivered | Disposition::Rejected(_) | Disposition::TryNext(_) => {
-                String::new()
-            }
+            Disposition::Delivered
+            | Disposition::Rejected(_)
+            | Disposition::TryNext(_)
+            | Disposition::Unjudged(_) => String::new(),
         };
         assert!(!reason.is_empty());
         assert!(reason.len() <= MAX_REASON_BYTES + 64, "reason kept {} bytes", reason.len());
@@ -1829,10 +2016,14 @@ mod tests {
     const REJECTION_BODY: &str =
         r#"{"jsonrpc":"2.0","id":__ID__,"error":{"code":-32000,"message":"nonce too low"}}"#;
 
-    /// JSON-RPC transient-error payload: a full pool is validator-local, so
-    /// `classify_server_error` maps it to [`Disposition::TryNext`].
+    /// JSON-RPC full-pool payload: the validator could not judge the transaction, so
+    /// `classify_server_error` maps it to [`Disposition::Unjudged`].
     const TRANSIENT_BODY: &str =
         r#"{"jsonrpc":"2.0","id":__ID__,"error":{"code":-32003,"message":"txpool is full"}}"#;
+
+    /// JSON-RPC node-local refusal payload: the transaction is below that operator's minimum fee,
+    /// which `classify_server_error` maps to [`Disposition::TryNext`].
+    const UNDERPRICED_BODY: &str = r#"{"jsonrpc":"2.0","id":__ID__,"error":{"code":-32000,"message":"transaction underpriced"}}"#;
 
     /// The `content-length` a request's head promises, `None` when the header is absent.
     fn content_length(head: &str) -> Option<usize> {
@@ -2346,6 +2537,10 @@ mod tests {
 
     /// One rejection with nothing after it but an unreachable endpoint: the sole verdict
     /// stands, and the endpoint-local failure neither confirms nor erases it.
+    ///
+    /// An unreachable endpoint is demoted at the failure, so the next walk would not dial it
+    /// either; unlike a validator that could not judge the transaction, it does not leave the
+    /// rejection without a verdict (contrast [`a_rejection_among_full_pools_is_unconfirmed`]).
     #[tokio::test]
     async fn a_sole_unconfirmed_rejection_still_stands() -> eyre::Result<()> {
         // A port with nothing behind it: the fallback fails fast as an endpoint problem.
@@ -2377,8 +2572,125 @@ mod tests {
             Some(HeldVerdict::Rejected {
                 validator: Box::new(test_key(1)),
                 reason: "code -32000: nonce too low".to_string(),
+                unjudged_seen: false,
             })
         );
+        Ok(())
+    }
+
+    /// One validator rejects and every other validator answers that its pool is full: the
+    /// rejection is no verdict, wherever the full pools sit in the walk, and the held mirror a
+    /// budget cut would read says the same.
+    ///
+    /// This is the gap that let a single `-32000` decide while every honest pool was full: the
+    /// rejecting validator might be byzantine, or honest and serving from an inactive worker.
+    #[tokio::test]
+    async fn a_rejection_among_full_pools_is_unconfirmed() -> eyre::Result<()> {
+        let orders = [
+            [REJECTION_BODY, TRANSIENT_BODY, TRANSIENT_BODY],
+            [TRANSIENT_BODY, REJECTION_BODY, TRANSIENT_BODY],
+            [TRANSIENT_BODY, TRANSIENT_BODY, REJECTION_BODY],
+        ];
+        for bodies in orders {
+            let hits: [Arc<AtomicUsize>; 3] = Default::default();
+            let endpoints = bodies
+                .iter()
+                .zip(&hits)
+                .map(|(body, hits)| scripted_endpoint(*body, Arc::clone(hits)))
+                .collect::<eyre::Result<Vec<_>>>()?;
+            let (keys, providers) = scripted_chain(&endpoints)?;
+            let held = Mutex::new(None);
+
+            let outcome = walk_fallback_chain(
+                &[0_u8; 32],
+                keys.iter().copied(),
+                &providers,
+                &held,
+                &Mutex::new(BTreeSet::new()),
+                &Mutex::new(EndpointCache::default()),
+            )
+            .await;
+
+            assert_eq!(
+                outcome,
+                ForwardOutcome::Unconfirmed("code -32000: nonce too low".to_string()),
+                "walk order {bodies:?}"
+            );
+            assert!(hits.iter().all(|hits| hits.load(Ordering::SeqCst) == 1));
+            assert!(matches!(
+                *held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(HeldVerdict::Rejected { unjudged_seen: true, .. })
+            ));
+        }
+        Ok(())
+    }
+
+    /// One validator rejects and every other validator refuses the transaction for a node-local
+    /// reason: those validators judged it and would refuse it again, so the lone rejection
+    /// stands wherever it sits in the walk, and the held mirror says the same.
+    #[tokio::test]
+    async fn a_rejection_among_node_local_refusals_stands() -> eyre::Result<()> {
+        let orders = [
+            [REJECTION_BODY, UNDERPRICED_BODY, UNDERPRICED_BODY],
+            [UNDERPRICED_BODY, REJECTION_BODY, UNDERPRICED_BODY],
+            [UNDERPRICED_BODY, UNDERPRICED_BODY, REJECTION_BODY],
+        ];
+        for bodies in orders {
+            let hits: [Arc<AtomicUsize>; 3] = Default::default();
+            let endpoints = bodies
+                .iter()
+                .zip(&hits)
+                .map(|(body, hits)| scripted_endpoint(*body, Arc::clone(hits)))
+                .collect::<eyre::Result<Vec<_>>>()?;
+            let (keys, providers) = scripted_chain(&endpoints)?;
+            let held = Mutex::new(None);
+
+            let outcome = walk_fallback_chain(
+                &[0_u8; 32],
+                keys.iter().copied(),
+                &providers,
+                &held,
+                &Mutex::new(BTreeSet::new()),
+                &Mutex::new(EndpointCache::default()),
+            )
+            .await;
+
+            assert_eq!(
+                outcome,
+                ForwardOutcome::Rejected("code -32000: nonce too low".to_string()),
+                "walk order {bodies:?}"
+            );
+            assert!(hits.iter().all(|hits| hits.load(Ordering::SeqCst) == 1));
+            assert!(matches!(
+                *held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(HeldVerdict::Rejected { unjudged_seen: false, .. })
+            ));
+        }
+        Ok(())
+    }
+
+    /// A full pool between two rejections does not undo the confirmation: two validators gave
+    /// the same verdict, which a single byzantine validator cannot produce alone.
+    #[tokio::test]
+    async fn a_second_rejection_still_confirms_across_a_full_pool() -> eyre::Result<()> {
+        let endpoints = vec![
+            scripted_endpoint(REJECTION_BODY, Arc::new(AtomicUsize::new(0)))?,
+            scripted_endpoint(TRANSIENT_BODY, Arc::new(AtomicUsize::new(0)))?,
+            scripted_endpoint(REJECTION_BODY, Arc::new(AtomicUsize::new(0)))?,
+        ];
+        let (keys, providers) = scripted_chain(&endpoints)?;
+
+        let outcome = walk_fallback_chain(
+            &[0_u8; 32],
+            keys.iter().copied(),
+            &providers,
+            &Mutex::new(None),
+            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(EndpointCache::default()),
+        )
+        .await;
+
+        assert_eq!(outcome, ForwardOutcome::Rejected("code -32000: nonce too low".to_string()));
         Ok(())
     }
 
@@ -2387,10 +2699,12 @@ mod tests {
     /// unreached or abandoned, both of which claim no validator was ever handed it.
     #[tokio::test]
     async fn a_budget_cut_walk_still_reports_the_held_rejection() -> eyre::Result<()> {
-        let held = Mutex::new(Some(HeldVerdict::Rejected {
+        let rejection = |unjudged_seen| HeldVerdict::Rejected {
             validator: Box::new(test_key(1)),
             reason: "code -32000: nonce too low".to_string(),
-        }));
+            unjudged_seen,
+        };
+        let held = Mutex::new(Some(rejection(false)));
         let cut = timeout(Duration::from_millis(0), std::future::pending::<ForwardOutcome>()).await;
         eyre::ensure!(cut.is_err(), "a zero-budget timeout must elapse");
 
@@ -2402,6 +2716,15 @@ mod tests {
         let cut = timeout(Duration::from_millis(0), std::future::pending::<ForwardOutcome>()).await;
         eyre::ensure!(cut.is_err(), "a zero-budget timeout must elapse");
         assert_eq!(expired_walk_outcome(cut, &held), ForwardOutcome::NoEndpointReached);
+
+        // A cut after a validator could not judge the transaction reads back no verdict either.
+        let held = Mutex::new(Some(rejection(true)));
+        let cut = timeout(Duration::from_millis(0), std::future::pending::<ForwardOutcome>()).await;
+        eyre::ensure!(cut.is_err(), "a zero-budget timeout must elapse");
+        assert_eq!(
+            expired_walk_outcome(cut, &held),
+            ForwardOutcome::Unconfirmed("code -32000: nonce too low".to_string())
+        );
         Ok(())
     }
 
@@ -2658,11 +2981,290 @@ mod tests {
         Ok(())
     }
 
+    /// A worker pool without maintenance on a temp chain that funds `factory`'s sender, with the
+    /// directory and env that keep it alive and the chain to sign for.
+    fn funded_pool(
+        factory: &crate::test_utils::TransactionFactory,
+        manager: &TaskManager,
+    ) -> eyre::Result<(tempfile::TempDir, crate::RethEnv, Arc<crate::RethChainSpec>, WorkerTxPool)>
+    {
+        use tn_types::{gas_accumulator::BaseFeeContainer, test_genesis, GenesisAccount, U256};
+
+        let directory = tempfile::TempDir::new()?;
+        let genesis = test_genesis().extend_accounts([(
+            factory.address(),
+            GenesisAccount::default().with_balance(U256::MAX),
+        )]);
+        let chain: Arc<crate::RethChainSpec> = Arc::new(genesis.into());
+        let environment =
+            crate::RethEnv::new_for_temp_chain(chain.clone(), directory.path(), manager, None)?;
+        let pool = environment.init_txn_pool_without_maintenance(BaseFeeContainer::default())?;
+        Ok((directory, environment, chain, pool))
+    }
+
+    /// A signed transfer from `factory` with fee cap `max_fee_per_gas`, as raw bytes and hash.
+    fn signed_transfer(
+        factory: &mut crate::test_utils::TransactionFactory,
+        chain: Arc<crate::RethChainSpec>,
+        max_fee_per_gas: u128,
+    ) -> (Vec<u8>, alloy::primitives::B256) {
+        use tn_types::{Address, Bytes, Encodable2718 as _, U256};
+
+        let tx = factory.create_eip1559(
+            chain,
+            Some(21_000),
+            max_fee_per_gas,
+            Some(Address::ZERO),
+            U256::from(100),
+            Bytes::new(),
+        );
+        (tx.encoded_2718(), *tx.hash())
+    }
+
+    /// Wait until every forward task `forwarder` spawned has finished.
+    async fn forwards_finished(forwarder: &WorkerRpcForwarder) -> eyre::Result<()> {
+        let drained = timeout(
+            Duration::from_secs(20),
+            Arc::clone(&forwarder.forwards_in_flight).acquire_many_owned(max_permits()),
+        )
+        .await??;
+        drop(drained);
+        Ok(())
+    }
+
+    /// Every honest validator's pool is full and one validator answers `-32000`: the observer
+    /// returns the transaction to its pool instead of dropping a transaction it acknowledged.
+    ///
+    /// The fallback order is shuffled per forward, so the rejecting validator may be dialed
+    /// first, last or in between; the outcome must not depend on it.
+    #[tokio::test]
+    async fn a_lone_rejection_among_full_pools_is_requeued_not_dropped() -> eyre::Result<()> {
+        use tn_types::MIN_PROTOCOL_BASE_FEE;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        // the forward task runs on this current-thread runtime, so it records here too
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let manager = TaskManager::default();
+        let mut factory = crate::test_utils::TransactionFactory::new();
+        let (_directory, _environment, chain, pool) = funded_pool(&factory, &manager)?;
+        let (bytes, hash) = signed_transfer(&mut factory, chain, MIN_PROTOCOL_BASE_FEE.into());
+        let hits: [Arc<AtomicUsize>; 3] = Default::default();
+        let keys: Vec<BlsPublicKey> = (1..=3).map(test_key).collect();
+        let rpcs = [REJECTION_BODY, TRANSIENT_BODY, TRANSIENT_BODY]
+            .into_iter()
+            .zip(&hits)
+            .zip(&keys)
+            .map(|((body, hits), key)| {
+                scripted_endpoint(body, Arc::clone(hits))
+                    .and_then(|url| test_rpc(&url))
+                    .map(|rpc| (*key, rpc))
+            })
+            .collect::<eyre::Result<Vec<_>>>()?;
+        let forwarder = WorkerRpcForwarder::new(
+            manager.get_spawner(),
+            ForwardTargetPolicy::AllowPrivate,
+            Some(pool.clone()),
+        );
+
+        assert!(forwarder.forward_txns(vec![bytes], keys, rpcs));
+        forwards_finished(&forwarder).await?;
+
+        assert!(hits.iter().all(|hits| hits.load(Ordering::SeqCst) == 1));
+        assert!(pool.get(&hash).is_some(), "the transaction must be back in the worker's pool");
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(dropped_counter(&snapshot, "rejected"), Some(0));
+        assert_eq!(dropped_counter(&snapshot, "unconfirmed"), Some(1));
+        assert_eq!(counter(&snapshot, "tn_reth.forwarded_txns_requeued_total"), Some(1));
+        Ok(())
+    }
+
+    /// Three scripted validators answering `bodies`, keyed `test_key(1)` to `test_key(3)` in
+    /// order, as the committee slots and advertised endpoints `forward_txns` takes, with each
+    /// endpoint's hit counter.
+    #[allow(clippy::type_complexity)]
+    fn scripted_committee(
+        bodies: [&'static str; 3],
+    ) -> eyre::Result<(Vec<BlsPublicKey>, Vec<(BlsPublicKey, RpcInfo)>, [Arc<AtomicUsize>; 3])>
+    {
+        let hits: [Arc<AtomicUsize>; 3] = Default::default();
+        let keys: Vec<BlsPublicKey> = (1..=3).map(test_key).collect();
+        let rpcs = bodies
+            .into_iter()
+            .zip(&hits)
+            .zip(&keys)
+            .map(|((body, hits), key)| {
+                scripted_endpoint(body, Arc::clone(hits))
+                    .and_then(|url| test_rpc(&url))
+                    .map(|rpc| (*key, rpc))
+            })
+            .collect::<eyre::Result<Vec<_>>>()?;
+        Ok((keys, rpcs, hits))
+    }
+
+    /// One validator answers `-32000` and every other one refuses the transaction as underpriced
+    /// for its operator. Those validators judged the transaction and would refuse it on every
+    /// pass, so the lone rejection is final: the transaction is dropped as rejected, not
+    /// returned to the pool to loop.
+    #[tokio::test]
+    async fn a_lone_rejection_among_node_local_refusals_is_dropped() -> eyre::Result<()> {
+        use tn_types::MIN_PROTOCOL_BASE_FEE;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        // the forward task runs on this current-thread runtime, so it records here too
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let manager = TaskManager::default();
+        let mut factory = crate::test_utils::TransactionFactory::new();
+        let (_directory, _environment, chain, pool) = funded_pool(&factory, &manager)?;
+        let (bytes, hash) = signed_transfer(&mut factory, chain, MIN_PROTOCOL_BASE_FEE.into());
+        let (keys, rpcs, hits) =
+            scripted_committee([REJECTION_BODY, UNDERPRICED_BODY, UNDERPRICED_BODY])?;
+        let forwarder = WorkerRpcForwarder::new(
+            manager.get_spawner(),
+            ForwardTargetPolicy::AllowPrivate,
+            Some(pool.clone()),
+        );
+
+        assert!(forwarder.forward_txns(vec![bytes], keys, rpcs));
+        forwards_finished(&forwarder).await?;
+
+        assert!(hits.iter().all(|hits| hits.load(Ordering::SeqCst) == 1));
+        assert!(pool.get(&hash).is_none(), "the rejected transaction must not be requeued");
+        assert!(pool.pending_forwards().accepted_by(&hash).is_empty());
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(dropped_counter(&snapshot, "rejected"), Some(1));
+        assert_eq!(dropped_counter(&snapshot, "unconfirmed"), Some(0));
+        assert_eq!(counter(&snapshot, "tn_reth.forwarded_txns_requeued_total"), Some(0));
+        Ok(())
+    }
+
+    /// A lone rejection among full pools returns the transaction to the pool on each of
+    /// [`MAX_UNCONFIRMED_REQUEUES`] walks, and the next walk drops it as rejected, so a lasting
+    /// split cannot hold it in the pool forever. Between passes the test removes the requeued
+    /// transaction from the pool, as the batch builder's prune does when a batch is admitted.
+    #[tokio::test]
+    async fn a_lone_rejection_among_full_pools_is_dropped_after_the_requeue_cap() -> eyre::Result<()>
+    {
+        use crate::TxPool as _;
+        use tn_types::MIN_PROTOCOL_BASE_FEE;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let manager = TaskManager::default();
+        let mut factory = crate::test_utils::TransactionFactory::new();
+        let (_directory, _environment, chain, mut pool) = funded_pool(&factory, &manager)?;
+        let (bytes, hash) = signed_transfer(&mut factory, chain, MIN_PROTOCOL_BASE_FEE.into());
+        let (keys, rpcs, hits) =
+            scripted_committee([REJECTION_BODY, TRANSIENT_BODY, TRANSIENT_BODY])?;
+        let forwarder = WorkerRpcForwarder::new(
+            manager.get_spawner(),
+            ForwardTargetPolicy::AllowPrivate,
+            Some(pool.clone()),
+        );
+        let walks = usize::from(MAX_UNCONFIRMED_REQUEUES) + 1;
+
+        for walk in 1..=walks {
+            assert!(forwarder.forward_txns(vec![bytes.clone()], keys.clone(), rpcs.clone()));
+            forwards_finished(&forwarder).await?;
+            let requeued = pool.get(&hash).is_some();
+            assert_eq!(requeued, walk < walks, "walk {walk} of {walks}");
+            pool.remove_unsupported_txs(vec![hash]);
+        }
+
+        assert!(hits.iter().all(|hits| hits.load(Ordering::SeqCst) == walks));
+        assert!(pool.pending_forwards().accepted_by(&hash).is_empty());
+        let snapshot = snapshotter.snapshot().into_vec();
+        let cap = u64::from(MAX_UNCONFIRMED_REQUEUES);
+        assert_eq!(dropped_counter(&snapshot, "unconfirmed"), Some(cap));
+        assert_eq!(dropped_counter(&snapshot, "rejected"), Some(1));
+        assert_eq!(counter(&snapshot, "tn_reth.forwarded_txns_requeued_total"), Some(cap));
+        Ok(())
+    }
+
+    /// A transaction that got no verdict and that the worker's pool then refuses to take back is
+    /// counted by the refusal's reason instead of vanishing uncounted.
+    #[tokio::test]
+    async fn a_requeue_the_pool_refuses_is_counted() -> eyre::Result<()> {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let manager = TaskManager::default();
+        let mut factory = crate::test_utils::TransactionFactory::new();
+        let (_directory, _environment, chain, pool) = funded_pool(&factory, &manager)?;
+        // a fee cap of one wei is below every pool's protocol minimum, so the pool refuses it
+        let (bytes, hash) = signed_transfer(&mut factory, chain, 1);
+        // a port with nothing behind it: the walk reaches no validator
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = closed.local_addr()?;
+        drop(closed);
+        let forwarder = WorkerRpcForwarder::new(
+            manager.get_spawner(),
+            ForwardTargetPolicy::AllowPrivate,
+            Some(pool.clone()),
+        );
+
+        assert!(forwarder.forward_txns(
+            vec![bytes],
+            vec![test_key(1)],
+            vec![(test_key(1), test_rpc(&format!("http://{addr}"))?)],
+        ));
+        forwards_finished(&forwarder).await?;
+
+        assert!(pool.get(&hash).is_none());
+        assert!(pool.pending_forwards().accepted_by(&hash).is_empty());
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(dropped_counter(&snapshot, "unreached"), Some(1));
+        assert_eq!(counter(&snapshot, "tn_reth.forwarded_txns_requeued_total"), Some(0));
+        let refused = |reason: &str| {
+            snapshot.iter().find_map(|(key, _, _, value)| {
+                (key.key().name() == "tn_reth.forwarded_txns_requeue_refused_total"
+                    && key.key().labels().any(|l| l.key() == "reason" && l.value() == reason))
+                .then_some(value)
+                .and_then(|value| match value {
+                    DebugValue::Counter(count) => Some(*count),
+                    DebugValue::Gauge(_) | DebugValue::Histogram(_) => None,
+                })
+            })
+        };
+        assert_eq!(refused("fee_cap_below_minimum"), Some(1));
+        assert_eq!(refused("unrecoverable"), Some(0));
+        Ok(())
+    }
+
+    /// A validator whose worker lane is inactive answers `-32000`, the code of a considered
+    /// rejection. Its message says the lane could not judge the transaction, so the walk tries
+    /// the next validator instead of holding it as a verdict, and a lone rejection elsewhere is
+    /// no verdict either. Both production refusals are serialized here rather than copied, so a
+    /// rewording breaks this test instead of the classification.
+    #[test]
+    fn inactive_worker_refusals_try_the_next_validator() -> eyre::Result<()> {
+        let admission = crate::worker::WorkerRpcAdmission::default();
+        admission.set_state(crate::worker::WorkerRpcState::Inactive);
+        let lane_closed = admission
+            .ensure_active()
+            .err()
+            .ok_or_else(|| eyre::eyre!("an inactive lane must refuse submissions"))?;
+        for refusal in [lane_closed, crate::rpc_fee_cap::inactive_worker_error()] {
+            let code = i64::from(refusal.code());
+            assert_eq!(code, INVALID_INPUT_RPC_CODE);
+            assert_eq!(
+                classify_server_error(code, refusal.message().to_string()),
+                Disposition::Unjudged(refusal.message().to_string())
+            );
+        }
+        Ok(())
+    }
+
     /// Extract the successful validator while reporting unexpected RPC outcomes as test failures.
     fn delivery_validator(outcome: ForwardOutcome) -> eyre::Result<BlsPublicKey> {
         match outcome {
             ForwardOutcome::Delivered(validator) => Ok(*validator),
             ForwardOutcome::Rejected(reason) => Err(eyre::eyre!("unexpected rejection: {reason}")),
+            ForwardOutcome::Unconfirmed(reason) => {
+                Err(eyre::eyre!("unexpected unconfirmed rejection: {reason}"))
+            }
             ForwardOutcome::NoEndpointReached => Err(eyre::eyre!("no validator accepted")),
         }
     }
@@ -2945,15 +3547,22 @@ mod tests {
             classify_server_error(-32000, "already known".to_string()),
             Disposition::Delivered
         );
-        // A full pool (code -32003) is transient: fall through to the next validator.
+        // A full pool (code -32003) could not judge the transaction: fall through to the next
+        // validator, and a lone rejection elsewhere is no verdict.
         assert_eq!(
             classify_server_error(-32003, "txpool is full".to_string()),
-            Disposition::TryNext("txpool is full".to_string())
+            Disposition::Unjudged("txpool is full".to_string())
         );
-        // An internal error (code -32603) is also validator-local: try the next validator.
+        // An internal error (code -32603) could not judge it either.
         assert_eq!(
             classify_server_error(-32603, "database error".to_string()),
-            Disposition::TryNext("database error".to_string())
+            Disposition::Unjudged("database error".to_string())
+        );
+        // Reth's -32003 catch-all is a judgment every validator repeats: the next validator is
+        // still tried, but a lone rejection elsewhere stands.
+        assert_eq!(
+            classify_server_error(-32003, "insufficient funds for gas * price + value".to_string()),
+            Disposition::TryNext("insufficient funds for gas * price + value".to_string())
         );
         // A considered rejection (nonce too low, code -32000) stops the fallback chain.
         assert!(matches!(
@@ -2965,7 +3574,8 @@ mod tests {
 
     /// Reth answers `-32000` for refusals that depend on one validator's pool contents or one
     /// operator's admission config. These are not verdicts on the transaction: the forward tries
-    /// the next advertised validator instead of dropping the transaction as rejected.
+    /// the next advertised validator instead of dropping the transaction as rejected. They are
+    /// judgments the validator would repeat, though, not [`Disposition::Unjudged`].
     #[test]
     fn classify_server_error_tries_next_on_node_local_refusals() {
         [

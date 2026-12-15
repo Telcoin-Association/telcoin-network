@@ -1,0 +1,14 @@
+---
+name: node-UTKTobgPoeM
+bls_public_key: yYMEJtZcppdaJketcAbiFP2GUcPzTbLhWm2wGwcmadfT1eudf7YVnWRHx3d639cbXmw4jSzzkPL9u4NuUEPpb3cJQQwWDqNByuXLuPb7d6zeasX8ry5RUJD3zNtKRKVVH2U
+p2p_info:
+  primary:
+    network_address: /ip4/3.140.213.243/udp/49590/quic-v1/p2p/12D3KooWKZ7hZTyhvioJ1wbw82x8M3UakZxmftEKVtGXGQ4ayF8q
+    network_key: 4XTTMAsoMQcSnY5vx3c4MF4qxVe8FEExDo6qZE6gHJdg7w1uw
+    rpc: ~
+  workers:
+    - network_address: /ip4/3.140.213.243/udp/49594/quic-v1/p2p/12D3KooWNreKystGrBpmCm9PWL1FJZCpsSohMfFdLMD4hrEKjWJZ
+      network_key: 4XTTMEBKyq2MMTYxRERbodMu5T9rVM7o9Usrs4Zcpk5qrhH5f
+      rpc: ~
+execution_address: "0x000000000000000000000000000007a00005eed3"
+proof_of_possession: 5vEz35uqjsEpK3jw4eLsbXC2QvTD6Vp8q8uvthnb3LDQqFfD6d6K6q4r18StfVc1hd

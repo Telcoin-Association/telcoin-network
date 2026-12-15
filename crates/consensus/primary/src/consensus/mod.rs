@@ -6,7 +6,9 @@ mod liveness;
 mod state;
 mod utils;
 pub use crate::consensus::{
-    bullshark::Bullshark,
+    bullshark::{
+        leader_schedule_window, Bullshark, LEADER_SCHEDULE_WINDOW, LEGACY_LEADER_SCHEDULE_WINDOW,
+    },
     leader_schedule::{LeaderSchedule, LeaderSwapTable},
     state::{Consensus, ConsensusRound, ConsensusState, Dag},
     utils::gc_round,

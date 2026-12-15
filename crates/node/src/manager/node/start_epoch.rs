@@ -41,7 +41,8 @@ use std::{
     time::Duration,
 };
 use tn_config::{
-    Config, ConfigFmt, ConfigTrait as _, ConsensusConfig, NetworkConfig, PriorEpoch, TelcoinDirs,
+    Config, ConfigFmt, ConfigTrait as _, ConsensusConfig, KeyConfig, NetworkConfig, PriorEpoch,
+    TelcoinDirs,
 };
 use tn_network_libp2p::{error::NetworkError, types::NetworkHandle, EpochPosition, TNMessage};
 use tn_primary::{
@@ -531,6 +532,7 @@ where
             epoch,
             num_workers,
             self.builder.tn_config.node_info.p2p_info.num_workers(),
+            &self.key_config,
         )?;
 
         // the network must be live
@@ -637,7 +639,8 @@ where
     /// Refresh each active handle and initialize pools and RPC servers in id order to preserve the
     /// engine's contiguous worker indexing, then bring up the epoch networks concurrently.
     /// Extra configured swarms keep listening, so they get this epoch's admission window and its
-    /// renewal, but no worker node, until a future epoch activates their ids.
+    /// renewal, but no worker node and no batch-topic subscription, until a future epoch
+    /// activates their ids.
     /// Workers removed from the committee close transaction admission before the new epoch's
     /// workers start.
     #[allow(clippy::too_many_arguments)]
@@ -723,6 +726,11 @@ where
     /// admission falls back to Missing (startup) or Stale (after a shrink), and both map to Open
     /// under Closed. Each gets the same window as the active workers and its renewal on this
     /// epoch's spawner. No worker node, gossip subscription or dial starts for these ids.
+    ///
+    /// Each also drops its batch topic (#1459). A swarm subscribed while its id was active would
+    /// otherwise keep that epoch's publisher allowlist and relay batches from validators who have
+    /// since left the committee, with no worker node to deliver them to. A dropped topic is
+    /// logged at debug; dropping a topic the swarm never joined does nothing and logs nothing.
     async fn publish_inactive_worker_windows(
         &self,
         consensus_config: &ConsensusConfig<DB>,
@@ -742,7 +750,7 @@ where
                 .iter()
                 .skip(consensus_config.committee().number_of_workers())
                 .map(|handle| {
-                    Self::init_network_for_epoch(
+                    let window = Self::init_network_for_epoch(
                         handle.inner_handle(),
                         u64::from(consensus_config.committee().epoch()),
                         previous_committee_keys.clone(),
@@ -750,7 +758,23 @@ where
                         next_committee_keys.clone(),
                         epoch_task_spawner,
                         consensus_config.network_config().admission().refresh_interval(),
-                    )
+                    );
+                    let worker_id = handle.worker_id();
+                    let batch_topic = tn_config::LibP2pConfig::worker_batch_topic(
+                        consensus_config.chain_id(),
+                        worker_id,
+                    );
+                    async move {
+                        window.await?;
+                        if handle.inner_handle().unsubscribe(batch_topic).await? {
+                            debug!(
+                                target: "epoch-manager",
+                                worker_id,
+                                "dropped the batch topic of a worker outside the committee's worker range"
+                            );
+                        }
+                        Ok::<_, eyre::Report>(())
+                    }
                 }),
         )
         .await
@@ -894,15 +918,15 @@ where
                             worker_base_fee,
                         )
                         .await?;
+                    // The worker's one peer-count task lives as long as its swarm, on the node's
+                    // spawner, so later epoch entries start nothing (#1438).
+                    engine.spawn_worker_peer_count(network_handle.clone()).await?;
                 }
                 WorkerState::Stopped | WorkerState::Running => {
                     // Restore this epoch's fee before a removed worker starts accepting again.
                     engine.restart_worker_rpc(worker_id, base_fee).await?;
                 }
             }
-
-            // Each epoch owns one peer-count task, including for RPCs bound before startup sync.
-            engine.respawn_worker_network_tasks(worker_id, network_handle.clone()).await?;
         }
 
         // Ensure the worker's transaction pool charges the accumulator's base fee for this epoch.
@@ -1223,9 +1247,10 @@ where
     ///
     /// The worker analogue of [`spawn_primary_network_for_epoch`]: every epoch refreshes
     /// committee membership (via [`init_network_for_epoch`]) and the gossip subscriptions, while
-    /// the listener is already bound during process startup. The worker always dials this epoch's
-    /// committee peers (the peer manager drops dials to peers already connected) before spawning
-    /// the network on the epoch-scoped spawner. Reachability is observed independently.
+    /// the listener is already bound during process startup. Like the primary, the worker dials
+    /// this epoch's committee peers when the node is in the committee or its worker swarm has no
+    /// peer, before spawning the network on the epoch-scoped spawner. Reachability is observed
+    /// independently.
     ///
     /// The batch topic is subscribed only by committee validators, restricted to committee
     /// publishers, so they can prefetch batch bodies into `NodeBatchesCache` ahead of the vote
@@ -1278,20 +1303,29 @@ where
         network_handle.inner_handle().set_epoch_position(position).await?;
 
         let worker_address = consensus_config.worker_address(*worker_id);
-
-        // always attempt to dial peers for the new epoch
-        // the network's peer manager will intercept dial attempts for peers that are already
-        // connected
         debug!(target: "epoch-manager", ?worker_address, "spawning worker network for epoch");
-        for (_, peer) in consensus_config
-            .committee()
-            .others_primaries_by_id(consensus_config.authority().as_ref().map(|a| a.id()).as_ref())
+
+        // Dial the committee's workers on the primary's rule: a committee member always does (the
+        // peer manager drops a dial to a peer already connected), a node outside the committee
+        // only while its worker swarm has no peer. Otherwise every synced observer and public
+        // node would dial every validator at each epoch start, and validators that admit only
+        // their committee drop all of those dials (#1910). Any established connection counts, an
+        // inbound one included, as on the primary. That is intended: a public node with a peer
+        // reaches the committee's workers only through the peers it was configured with, since
+        // discovery leaves out the members it was not given, and its batch fetches go to the
+        // peers it is connected to.
+        if self.consensus_bus.is_cvv()
+            || !probe(network_handle.inner_handle().established_peer_count()).await.is_reachable()
         {
-            self.dial_peer_bls(
-                network_handle.inner_handle().clone(),
-                peer,
-                epoch_task_spawner.clone(),
-            );
+            for (_, peer) in consensus_config.committee().others_primaries_by_id(
+                consensus_config.authority().as_ref().map(|a| a.id()).as_ref(),
+            ) {
+                self.dial_peer_bls(
+                    network_handle.inner_handle().clone(),
+                    peer,
+                    epoch_task_spawner.clone(),
+                );
+            }
         }
 
         // Decide the batch-digest gossip subscription for this epoch (issue #960). Committee
@@ -1346,17 +1380,22 @@ where
     /// certified record for this epoch, proves it must catch up, and otherwise starts as
     /// `CvvActive`. `CvvActive` is optimistic: the node assumes it is caught up and is demoted to
     /// inactive later if that turns out to be false.
-    /// The chosen mode is written to the [`ConsensusBus`] before returning.
+    /// The chosen mode is written to the [`ConsensusBus`] before returning. Entering an epoch also
+    /// starts its record of this node's signatures (`SigningActivity`), which a mode change inside
+    /// the epoch keeps.
     async fn identify_node_mode(
         &self,
         consensus_config: &ConsensusConfig<DB>,
         consensus_bus: &ConsensusBus,
     ) -> eyre::Result<NodeMode> {
+        // `tn_signingStatus` reports only this epoch's signatures; re-entering the same epoch on a
+        // mode change keeps them
+        let epoch = consensus_config.committee().epoch();
+        self.consensus_bus.signing_activity().send_if_modified(|state| state.enter_epoch(epoch));
         if self.consensus_bus.is_cvv_inactive() {
             // If we have an inactive mode then it was set so keep it for now.
             // entering a new epoch inactive starts its rejoin count again; a restart inside the
             // epoch (a demotion) keeps it, so the per-epoch cap on failed promotions holds
-            let epoch = consensus_config.committee().epoch();
             self.consensus_bus.rejoin_state().send_if_modified(|state| state.enter_epoch(epoch));
             return Ok(NodeMode::CvvInactive);
         }
@@ -1552,14 +1591,16 @@ fn should_subscribe_batch_topic(mode: NodeMode) -> bool {
 /// Whether `epoch` may be entered with an on-chain worker count of `num_workers`.
 ///
 /// Governance may activate any prefix of the locally configured swarms. A shortfall fails
-/// before consensus starts, using the same fork and capacity checks as process startup.
-/// Operators can provision surplus swarms before an increase without activating them early.
+/// before consensus starts, using the same fork and capacity checks as process startup, and its
+/// error names the missing worker ids with the keys their entries need. Operators can provision
+/// surplus swarms before an increase without activating them early.
 fn check_committee_worker_count(
     epoch: Epoch,
     num_workers: NonZeroUsize,
     configured_workers: usize,
+    key_config: &KeyConfig,
 ) -> eyre::Result<()> {
-    super::check_configured_worker_count(epoch, num_workers.get(), configured_workers)
+    super::check_configured_worker_count(epoch, num_workers.get(), configured_workers, key_config)
 }
 
 /// Queue one swarm's tracked keys, waiting at most [`TRACKED_KEYS_SEND_TIMEOUT`] for room in its
@@ -1586,9 +1627,9 @@ mod tests {
     use super::{
         check_committee_worker_count, node_mode_is_syncing, should_subscribe_batch_topic, NodeMode,
     };
-    use crate::manager::node::tests::reth_config_and_db;
     #[cfg(not(feature = "adiri"))]
     use crate::manager::node::tests::reth_config_and_db_with_rpc_port;
+    use crate::manager::node::tests::{reth_config_and_db, worker_key_config};
     use std::num::NonZeroUsize;
 
     /// Observer epoch entry joins worker peer waits concurrently and reuses worker pools across
@@ -1633,6 +1674,11 @@ mod tests {
         };
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+        /// The workers' base fees count up from twice [`MIN_PROTOCOL_BASE_FEE`], the pool's
+        /// minimum fee cap, so a transaction priced at that minimum is admitted yet parked below
+        /// every worker's fee, and `eth_gasPrice` reports a fee its floor does not lift.
+        const FEE: u64 = 2 * MIN_PROTOCOL_BASE_FEE;
+
         /// The topic operation observed on one worker's network command channel.
         #[derive(Debug, PartialEq)]
         enum BatchTopicChange {
@@ -1640,6 +1686,23 @@ mod tests {
             Subscribe(WorkerId, String, Option<HashSet<BlsPublicKey>>),
             /// Remove a subscription when this node follows consensus as an observer.
             Unsubscribe(WorkerId, String),
+        }
+
+        /// How many of `tasks` dial a committee member.
+        fn dial_task_count(tasks: &TaskManager) -> usize {
+            tasks.to_string().lines().filter(|line| line.contains("DialPeer")).count()
+        }
+
+        /// The tasks of `tasks` that keep a worker's `net_peerCount` current, sorted.
+        fn peer_count_tasks(tasks: &TaskManager) -> Vec<String> {
+            let mut names = tasks
+                .to_string()
+                .lines()
+                .filter(|line| line.contains("Network Peers"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names
         }
 
         let temp = tempfile::TempDir::new()?;
@@ -1678,7 +1741,8 @@ mod tests {
         drop(base_port_reservation);
         drop(worker_port_reservation);
         let chain = Arc::new(config.chain_spec());
-        let network_tasks = TaskManager::default();
+        // the node's task manager: the reth env, and so the engine, spawn on it
+        let mut network_tasks = TaskManager::default();
         let accumulator = GasAccumulator::new(2);
         let reth_env =
             RethEnv::new(&node_config, &network_tasks, reth_db.clone(), None, accumulator.clone())?;
@@ -1712,7 +1776,7 @@ mod tests {
         let regrow_config = epoch_config(3, count)?;
         let mut manager = EpochManager::new(builder, datadir.clone(), db, keys, "test").await?;
 
-        accumulator.base_fee(DEFAULT_WORKER_ID).set_base_fee(100_000_000);
+        accumulator.base_fee(DEFAULT_WORKER_ID).set_base_fee(FEE);
         // The startup listener needs no worker network or epoch tasks. It must report syncing
         // even though the node-mode watch has not yet identified this node's role.
         engine
@@ -1737,7 +1801,7 @@ mod tests {
                 .await?
                 .block_info()
                 .pending_basefee,
-            100_000_000
+            FEE
         );
 
         // Identify the role before worker startup, as create_consensus does in production.
@@ -1746,7 +1810,16 @@ mod tests {
         if mode.is_cvv_inactive() {
             manager.consensus_bus.node_mode().send_replace(NodeMode::CvvInactive);
         }
+        // a signature left from another epoch, which entering this one must clear in every mode
+        let epoch = consensus_config.committee().epoch();
+        manager.consensus_bus.record_vote_signed(epoch + 1, 9);
         let identified = manager.identify_node_mode(&consensus_config, &consensus_bus).await?;
+        let signing = *manager.consensus_bus.signing_activity().borrow();
+        assert_eq!(
+            (signing.epoch(), signing.header_round(), signing.vote_round(), signing.signed_at()),
+            (epoch, None, None, None),
+            "entering the epoch starts its signing record empty"
+        );
         assert!(
             match mode {
                 NodeMode::Observer => identified.is_observer(),
@@ -1801,7 +1874,7 @@ mod tests {
                                 {
                                     let _ = window_sender.send((worker_id, update, epoch));
                                 } else if let NetworkCommand::ConnectedPeerIds { reply } = command {
-                                    let _ = reply.send(Default::default());
+                                    let _ = reply.send(vec![tn_network_libp2p::PeerId::random()]);
                                 }
                             }
                         })
@@ -1817,24 +1890,36 @@ mod tests {
                 )
             })
             .collect();
+        // Startup runs this as soon as the node networks exist: worker 0's RPC reports the
+        // swarm's peers before any epoch entry (#1438).
+        manager.spawn_worker_zero_peer_count(&engine).await?;
+        wait_until(Duration::from_secs(5), "startup net_peerCount reports a peer", || async {
+            let peers: String =
+                startup_client.request("net_peerCount", jsonrpsee::rpc_params![]).await?;
+            Ok(peers == "0x1")
+        })
+        .await?;
         let publishers = committee
             .authorities()
             .into_iter()
             .map(|authority| *authority.protocol_key())
             .collect::<HashSet<_>>();
         let chain_id = consensus_config.chain_id();
+        // the active workers subscribe as validators and unsubscribe as observers; every
+        // configured worker above them drops its topic in either mode (#1459)
+        let configured_workers = WorkerId::try_from(count.get())?;
         let mut assert_topics = |active_workers: WorkerId| -> eyre::Result<()> {
-            let expected = (0..active_workers)
+            let expected = (0..configured_workers)
                 .map(|worker_id| {
                     let topic = format!("tn-worker-{chain_id}-{worker_id}");
-                    if mode.is_observer() {
+                    if mode.is_observer() || worker_id >= active_workers {
                         BatchTopicChange::Unsubscribe(worker_id, topic)
                     } else {
                         BatchTopicChange::Subscribe(worker_id, topic, Some(publishers.clone()))
                     }
                 })
                 .collect::<Vec<_>>();
-            let actual = (0..active_workers)
+            let actual = (0..configured_workers)
                 .map(|_| topic_receiver.try_recv().map_err(Into::into))
                 .collect::<eyre::Result<Vec<_>>>()?;
             assert!(
@@ -1861,8 +1946,8 @@ mod tests {
                 .clone(),
             version: "test",
         };
-        accumulator.base_fee(0).set_base_fee(100_000_001);
-        accumulator.base_fee(1).set_base_fee(100_000_002);
+        accumulator.base_fee(0).set_base_fee(FEE + 1);
+        accumulator.base_fee(1).set_base_fee(FEE + 2);
         assert_eq!(engine.worker_state(1).await, WorkerState::Uninitialized);
         let mut epoch_tasks = TaskManager::default();
         let workers = manager
@@ -1900,7 +1985,7 @@ mod tests {
                 .await?
                 .block_info()
                 .pending_basefee,
-            100_000_001
+            FEE + 1
         );
         let rpc_one = engine.worker_http_local_address(&1).await?;
         let worker_one_address = rpc_one.ok_or_else(|| eyre!("worker one address"))?;
@@ -1909,7 +1994,7 @@ mod tests {
         let pending = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain.clone(),
             None,
-            200_000_000,
+            u128::from(FEE) * 2,
             Some(Address::ZERO),
             U256::ZERO,
             Bytes::new(),
@@ -1919,7 +2004,7 @@ mod tests {
         let parked = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain.clone(),
             None,
-            50_000_000,
+            u128::from(MIN_PROTOCOL_BASE_FEE),
             Some(Address::ZERO),
             U256::ZERO,
             Bytes::new(),
@@ -1940,16 +2025,25 @@ mod tests {
         );
         assert_eq!(
             engine.get_worker_transaction_pool(&1).await?.block_info().pending_basefee,
-            100_000_002
+            FEE + 2
         );
 
         drop(workers);
         epoch_tasks.update_tasks();
+        assert_eq!(peer_count_tasks(&epoch_tasks), Vec::<String>::new());
+        // a committee member dials the other members from each worker; a node outside the
+        // committee whose worker swarms have a peer dials no one (#1910)
+        let others = committee.size() - 1;
+        assert_eq!(
+            dial_task_count(&epoch_tasks),
+            if mode.is_cvv() { 2 * others } else { 0 },
+            "{mode:?}: worker dials at epoch entry",
+        );
         epoch_tasks.abort_all_tasks();
         epoch_tasks.wait_for_task_shutdown().await;
         drop(epoch_tasks);
 
-        accumulator.base_fee(1).set_base_fee(100_000_003);
+        accumulator.base_fee(1).set_base_fee(FEE + 3);
         let mut repeat_tasks = TaskManager::default();
         let repeated = manager
             .spawn_worker_node_components(
@@ -1965,9 +2059,10 @@ mod tests {
         assert_topics(2)?;
         assert_eq!(engine.worker_http_local_address(&0).await?, rpc_zero);
         assert_eq!(engine.worker_http_local_address(&1).await?, rpc_one);
-        assert_eq!(retained_pool.block_info().pending_basefee, 100_000_003);
+        assert_eq!(retained_pool.block_info().pending_basefee, FEE + 3);
         drop(repeated);
         repeat_tasks.update_tasks();
+        assert_eq!(peer_count_tasks(&repeat_tasks), Vec::<String>::new());
         repeat_tasks.abort_all_tasks();
         repeat_tasks.wait_for_task_shutdown().await;
         drop(repeat_tasks);
@@ -2050,7 +2145,7 @@ mod tests {
         let late = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain.clone(),
             None,
-            200_000_000,
+            u128::from(FEE) * 2,
             Some(Address::ZERO),
             U256::ZERO,
             Bytes::new(),
@@ -2082,13 +2177,14 @@ mod tests {
         );
         drop(shrunk);
         shrink_tasks.update_tasks();
+        assert_eq!(peer_count_tasks(&shrink_tasks), Vec::<String>::new());
         shrink_tasks.abort_all_tasks();
         shrink_tasks.wait_for_task_shutdown().await;
         drop(shrink_tasks);
 
         accumulator.set_num_workers(2);
         let mut next_tasks = TaskManager::default();
-        accumulator.base_fee(1).set_base_fee(100_000_004);
+        accumulator.base_fee(1).set_base_fee(FEE + 4);
         let restarted = manager
             .spawn_worker_node_components(
                 &regrow_config,
@@ -2115,13 +2211,13 @@ mod tests {
         assert_eq!(engine.worker_http_local_address(&1).await?, rpc_one);
         assert_eq!(engine.worker_http_local_address(&0).await?, rpc_zero);
         assert_eq!(engine.worker_state(1).await, WorkerState::Running);
-        assert_eq!(retained_pool.block_info().pending_basefee, 100_000_004);
+        assert_eq!(retained_pool.block_info().pending_basefee, FEE + 4);
         assert!(retained_pool.pending_transactions().is_empty());
         assert!(retained_pool.queued_transactions().is_empty());
         let fresh = recover_raw_transaction(&factory.create_eip1559_encoded(
             chain,
             None,
-            200_000_000,
+            u128::from(FEE) * 2,
             Some(Address::ZERO),
             U256::ZERO,
             Bytes::new(),
@@ -2149,9 +2245,20 @@ mod tests {
             next_tasks.to_string().contains("regrown worker 1 task"),
             "worker 1 must register tasks with the regrown epoch"
         );
+        // Four epoch entries started no peer-count task: each worker has the one it got at
+        // startup (worker 0) or at its first init (worker 1), on the node's task manager.
+        assert_eq!(peer_count_tasks(&next_tasks), Vec::<String>::new());
+        network_tasks.update_tasks();
+        assert_eq!(
+            peer_count_tasks(&network_tasks),
+            vec![
+                "Task: Worker 0 Network Peers (not critical)",
+                "Task: Worker 1 Network Peers (not critical)",
+            ],
+        );
         assert_eq!(
             engine.get_worker_transaction_pool(&1).await?.block_info().pending_basefee,
-            100_000_004
+            FEE + 4
         );
         let reactivated =
             engine.worker_http_client(&1).await?.ok_or_else(|| eyre!("reactivated worker RPC"))?;
@@ -2169,17 +2276,17 @@ mod tests {
                 .get("baseFeePerGas")
                 .and_then(serde_json::Value::as_array)
                 .and_then(|fees| fees.last()),
-            Some(&serde_json::Value::String(format!("0x{:x}", 100_000_004)))
+            Some(&serde_json::Value::String(format!("0x{:x}", FEE + 4)))
         );
         held_connection.write_all(request_body.as_bytes()).await?;
         let mut response = Vec::new();
         tokio::time::timeout(Duration::from_secs(5), held_connection.read_to_end(&mut response))
             .await??;
-        assert!(String::from_utf8(response)?.contains(&format!("0x{:x}", 100_000_004)));
+        assert!(String::from_utf8(response)?.contains(&format!("0x{:x}", FEE + 4)));
         // Simulate adjust_base_fees at close without the next entry's set_worker_base_fee.
-        accumulator.base_fee(1).set_base_fee(100_000_005);
+        accumulator.base_fee(1).set_base_fee(FEE + 5);
         retained_pool.update_canonical_state(&tip_header, Some(u128::MAX), vec![], vec![]).await?;
-        assert_eq!(retained_pool.block_info().pending_basefee, 100_000_005);
+        assert_eq!(retained_pool.block_info().pending_basefee, FEE + 5);
         regrow_config.shutdown().notify();
         assert_eq!(
             engine.worker_readiness(tn_types::NodeMode::CvvActive).await,
@@ -2209,10 +2316,16 @@ mod tests {
                 signed_authorities: Default::default(),
             };
             manager.consensus_chain.epochs().save(record, certificate).await?;
+            manager.consensus_bus.record_vote_signed(epoch, 9);
             let identified = manager.identify_node_mode(&consensus_config, &consensus_bus).await?;
             assert!(
                 identified.is_cvv_inactive(),
                 "a certified record for the local epoch must demote the validator: {identified:?}",
+            );
+            assert_eq!(
+                manager.consensus_bus.signing_activity().borrow().vote_round(),
+                Some(9),
+                "re-entering the same epoch on a mode change keeps its signing record"
             );
         }
         Ok(())
@@ -2566,9 +2679,9 @@ mod tests {
     /// One worker is representable in both committee layouts, so entry never blocks on it.
     #[test]
     fn single_worker_epoch_entry_is_always_allowed() -> eyre::Result<()> {
-        [0, 1, 407, u32::MAX]
-            .into_iter()
-            .try_for_each(|epoch| check_committee_worker_count(epoch, NonZeroUsize::MIN, 1))
+        [0, 1, 407, u32::MAX].into_iter().try_for_each(|epoch| {
+            check_committee_worker_count(epoch, NonZeroUsize::MIN, 1, &worker_key_config())
+        })
     }
 
     /// Pre-fork the legacy committee layout cannot carry a worker count, so entry halts rather than
@@ -2584,13 +2697,18 @@ mod tests {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
         [(count, 2), (count, 1), (NonZeroUsize::MIN, 2)].into_iter().try_for_each(
             |(on_chain, configured)| -> eyre::Result<()> {
-                let err = check_committee_worker_count(0, on_chain, configured)
+                let keys = worker_key_config();
+                let err = check_committee_worker_count(0, on_chain, configured, &keys)
                     .err()
                     .ok_or_else(|| eyre::eyre!("expected pre-fork multi-worker rejection"))?;
-                let startup_err =
-                    super::super::check_configured_worker_count(0, on_chain.get(), configured)
-                        .err()
-                        .ok_or_else(|| eyre::eyre!("expected pre-fork startup rejection"))?;
+                let startup_err = super::super::check_configured_worker_count(
+                    0,
+                    on_chain.get(),
+                    configured,
+                    &keys,
+                )
+                .err()
+                .ok_or_else(|| eyre::eyre!("expected pre-fork startup rejection"))?;
                 assert!(err.to_string().contains("multi-workers fork is not active"), "{err}");
                 assert_eq!(err.to_string(), startup_err.to_string());
                 Ok(())
@@ -2604,38 +2722,43 @@ mod tests {
     #[test]
     fn post_fork_epoch_entry_allows_multiple_workers() -> eyre::Result<()> {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
-        check_committee_worker_count(0, count, 2)
+        check_committee_worker_count(0, count, 2, &worker_key_config())
     }
 
     /// A governance decrease to one worker leaves surplus swarms without blocking epoch entry.
     #[test]
     fn single_worker_epoch_entry_allows_extra_configured_workers() -> eyre::Result<()> {
-        check_committee_worker_count(u32::MAX, NonZeroUsize::MIN, 3)
+        check_committee_worker_count(u32::MAX, NonZeroUsize::MIN, 3, &worker_key_config())
     }
 
     /// Post-fork governance can activate any configured prefix without restarting the process.
     #[test]
     fn epoch_entry_allows_changed_worker_count() -> eyre::Result<()> {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
-        [2, 3]
-            .into_iter()
-            .try_for_each(|configured| check_committee_worker_count(u32::MAX, count, configured))
+        let keys = worker_key_config();
+        [2, 3].into_iter().try_for_each(|configured| {
+            check_committee_worker_count(u32::MAX, count, configured, &keys)
+        })
     }
 
     /// A chain count above local capacity must fail before starting partial consensus machinery.
     #[test]
     fn epoch_entry_rejects_worker_capacity_shortfall() -> eyre::Result<()> {
         let count = NonZeroUsize::new(2).ok_or_else(|| eyre::eyre!("nonzero worker count"))?;
-        let error = check_committee_worker_count(u32::MAX, count, 1)
+        let keys = worker_key_config();
+        let error = check_committee_worker_count(u32::MAX, count, 1, &keys)
             .err()
             .ok_or_else(|| eyre::eyre!("two active workers require two configured swarms"))?;
-        assert!(error.to_string().contains("configure at least the worker count"));
+        let entry = format!("worker 1 `network_key: {}`", keys.worker_network_public_key(1));
+        assert!(error.to_string().contains(&entry), "{error}");
         Ok(())
     }
 
     /// Epoch entry never permits an empty local worker configuration.
     #[test]
     fn epoch_entry_rejects_missing_worker_zero() {
-        assert!(check_committee_worker_count(0, NonZeroUsize::MIN, 0).is_err());
+        assert!(
+            check_committee_worker_count(0, NonZeroUsize::MIN, 0, &worker_key_config()).is_err()
+        );
     }
 }

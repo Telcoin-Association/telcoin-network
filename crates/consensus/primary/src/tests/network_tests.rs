@@ -221,6 +221,34 @@ fn test_get_bounds_rejects_decompression_bomb() {
 
 #[test]
 // for primary::network::message
+fn test_get_bounds_rejects_run_encoded_skip_rounds() {
+    // GHSA-2x6m-43m8-h548: roaring 0.10 expands each run into an array or bitmap store, so a
+    // run-encoded bitmap is rejected even when its container count and cardinality are in bounds.
+    // Honest nodes write the same rounds with the no-run cookie, which is accepted.
+    let request = |serialized: Vec<u8>| MissingCertificatesRequest {
+        exclusive_lower_bound: 0,
+        skip_rounds: vec![(AuthorityIdentifier::dummy_for_test(0), serialized)],
+        max_response_size: 10,
+    };
+
+    let mut honest = Vec::new();
+    (0..10_u32).collect::<RoaringBitmap>().serialize_into(&mut honest).expect("serialize");
+    assert!(request(honest).get_bounds(1_000, 4).is_ok());
+
+    // 1 container, flagged as a run container, holding 1 run of the rounds 0..=9.
+    const RUN_COOKIE: u32 = 12347;
+    let mut run_encoded = RUN_COOKIE.to_le_bytes().to_vec();
+    run_encoded.push(0b1);
+    run_encoded.extend_from_slice(&[0, 0, 9, 0]);
+    run_encoded.extend_from_slice(&[1, 0, 0, 0, 9, 0]);
+    assert_matches!(
+        request(run_encoded).get_bounds(1_000, 4),
+        Err(PrimaryNetworkError::InvalidRequest(_))
+    );
+}
+
+#[test]
+// for primary::network::message
 fn test_get_bounds_rejects_oversized_cardinality() {
     // A well-formed bitmap whose cardinality exceeds the limit is rejected before the
     // `O(cardinality)` collect, even though it occupies a single cheap container.
@@ -3334,6 +3362,56 @@ async fn test_behind_consensus_genuinely_behind() {
     assert!(result, "genuinely behind node should be detected");
 }
 
+/// A member still executing the previous epoch when the committee runs the next one (a slow
+/// executor late to a close under load, #1806) stays active past the activity window, up to the
+/// rebuild window it can still rebuild the next epoch's DAG from, and is demoted past that, with
+/// `epoch_behind`.
+#[tokio::test]
+async fn test_behind_consensus_late_member_kept_up_to_the_rebuild_window() {
+    let temp_dir = TempDir::new().unwrap();
+    let TestTypes { committee, handler, consensus_bus, .. } =
+        create_test_types(temp_dir.path()).await;
+    let gc_depth = committee.first_authority().consensus_config().parameters().gc_depth;
+    let activity_window = tn_types::gc_activity_window(gc_depth);
+    let entry_window = tn_types::dag_rebuild_window(gc_depth);
+    assert!(activity_window < entry_window, "the fixture separates the two windows");
+
+    // nothing is executed, so epoch 1 is the epoch after the executed one
+    assert!(
+        !handler.behind_consensus(1, activity_window + 1, None).await,
+        "past the activity window, inside the rebuild window: still active"
+    );
+    assert!(!handler.behind_consensus(1, entry_window, None).await, "the window's last round");
+    assert!(consensus_bus.is_active_cvv());
+    assert!(handler.behind_consensus(1, entry_window + 1, None).await, "past the rebuild window");
+    assert!(consensus_bus.is_cvv_inactive(), "demoted past the rebuild window");
+}
+
+/// The rebuild window covers a member late to a close only until it executes an output of the
+/// epoch it entered (#1806 review). From then on the activity window applies, measured from the
+/// member's own commits, so a member whose commits still trail by more than that window is demoted
+/// at a round inside the rebuild window. Nothing is executed here, so the executed epoch reads 0:
+/// epoch 1 stands for the entered epoch before the first execution, epoch 0 for it after.
+#[tokio::test]
+async fn test_behind_consensus_first_execution_hands_off_to_the_activity_window() {
+    let temp_dir = TempDir::new().unwrap();
+    let TestTypes { committee, handler, consensus_bus, .. } =
+        create_test_types(temp_dir.path()).await;
+    let gc_depth = committee.first_authority().consensus_config().parameters().gc_depth;
+    let activity_window = tn_types::gc_activity_window(gc_depth);
+    let entry_window = tn_types::dag_rebuild_window(gc_depth);
+    // the member's commits near the start of the dag it rebuilt
+    let committed = 5;
+    consensus_bus.committed_round_updates().send_replace(committed);
+    let round = committed + activity_window + 1;
+    assert!(round <= entry_window, "the round is inside the rebuild window");
+
+    assert!(!handler.behind_consensus(1, round, None).await, "kept before the first execution");
+    assert!(consensus_bus.is_active_cvv());
+    assert!(handler.behind_consensus(0, round, None).await, "demoted after it");
+    assert!(consensus_bus.is_cvv_inactive());
+}
+
 /// Serving a partial prefix over the sync protocol (`EpochPackPartial`, item 9)
 /// writes `Ack` then streams exactly the verifiable prefix bytes as `Data` frames:
 /// the bytes reassembled from the frames must equal the data file truncated at
@@ -3660,10 +3738,10 @@ fn signed_consensus_gossip(
     GossipMessage { source: None, data, sequence_number: None, topic }
 }
 
-/// A quorum (`1/3 + 1`) of distinct validators signing the same consensus result must cause
-/// the handler to publish it, and not before. This also pins the entry-creation path: the
-/// very first signature must be recorded (a regression here would mean a quorum is never
-/// reached and the result is never published).
+/// The validity threshold (`f + 1`) of distinct validators signing the same consensus result
+/// must cause the handler to publish it, and not before. This also pins the entry-creation
+/// path: the very first signature must be recorded (a regression here would mean the threshold
+/// is never reached and the result is never published).
 #[tokio::test]
 async fn test_consensus_result_publishes_on_quorum() -> eyre::Result<()> {
     let temp_dir = TempDir::new().unwrap();
@@ -3672,7 +3750,7 @@ async fn test_consensus_result_publishes_on_quorum() -> eyre::Result<()> {
 
     let (epoch, round, number) = (0u32, 1u32, 1u64);
     let hash = ConsensusHeaderDigest::from(B256::random());
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let authorities: Vec<_> = committee.authorities().collect();
     assert!(authorities.len() >= quorum, "need at least a quorum of authorities");
 
@@ -3699,8 +3777,60 @@ async fn test_consensus_result_publishes_on_quorum() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Feed a quorum (`1/3 + 1`) of distinct fixture signers of one consensus result through the
-/// handler, in committee order.
+/// The distinct signers a gossiped [`ConsensusResult`] needs before the handler publishes it:
+/// `f + 1` with `f = (n - 1) / 3`, so at least one signer is honest. Written as `f + 1` rather
+/// than as the handler's `n.div_ceil(3)` so these tests state the value instead of repeating the
+/// code.
+fn f_plus_one(committee: &CommitteeFixture<MemDatabase>) -> usize {
+    (committee.committee().size() - 1) / 3 + 1
+}
+
+/// Regression for issue #646: on committees whose size is a multiple of 3 the threshold is
+/// `f + 1`, not `n / 3 + 1` (which is `f + 2` there). The default four-member committee cannot
+/// tell the two apart, so this runs six- and nine-member committees: `f` signers must not publish,
+/// and the `f + 1`-th must.
+#[tokio::test]
+async fn test_consensus_result_publishes_at_f_plus_one_when_size_is_multiple_of_three(
+) -> eyre::Result<()> {
+    // (committee size, f + 1); `n / 3 + 1` would be 3 and 4
+    for (size, threshold) in [(6, 2), (9, 3)] {
+        let temp_dir = TempDir::new()?;
+        let TestTypes { committee, handler, consensus_bus, task_manager: _task_manager, .. } =
+            create_test_types_with_committee_size(
+                temp_dir.path(),
+                NonZeroUsize::new(size).expect("non-zero size"),
+            )
+            .await;
+        assert_eq!(f_plus_one(&committee), threshold, "f + 1 of a {size}-member committee");
+
+        let (epoch, round, number) = (0u32, 1u32, 1u64);
+        let hash = ConsensusHeaderDigest::from(B256::random());
+        let authorities: Vec<_> = committee.authorities().collect();
+        for auth in &authorities[..threshold - 1] {
+            handler
+                .process_gossip(&signed_consensus_gossip(auth, epoch, round, number, hash))
+                .await?;
+        }
+        assert_eq!(
+            consensus_bus.published_consensus_num_hash(),
+            (0, 0, ConsensusHeaderDigest::default()),
+            "{size} members: f = {} signers must not publish",
+            threshold - 1,
+        );
+
+        let last = &authorities[threshold - 1];
+        handler.process_gossip(&signed_consensus_gossip(last, epoch, round, number, hash)).await?;
+        assert_eq!(
+            consensus_bus.published_consensus_num_hash(),
+            (epoch, number, hash),
+            "{size} members: f + 1 = {threshold} signers must publish",
+        );
+    }
+    Ok(())
+}
+
+/// Feed the validity threshold (`f + 1`) of distinct fixture signers of one consensus result
+/// through the handler, in committee order.
 async fn gossip_consensus_result_quorum(
     handler: &RequestHandler<MemDatabase>,
     committee: &CommitteeFixture<MemDatabase>,
@@ -3709,7 +3839,7 @@ async fn gossip_consensus_result_quorum(
     number: u64,
     hash: ConsensusHeaderDigest,
 ) -> eyre::Result<()> {
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(committee);
     futures::stream::iter(committee.authorities().take(quorum))
         .then(|auth| async move {
             handler.process_gossip(&signed_consensus_gossip(auth, epoch, round, number, hash)).await
@@ -3862,7 +3992,7 @@ async fn test_consensus_result_duplicate_signature_counted_once() -> eyre::Resul
 
     let (epoch, round, number) = (0u32, 1u32, 1u64);
     let hash = ConsensusHeaderDigest::from(B256::random());
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let authorities: Vec<_> = committee.authorities().collect();
     assert!(authorities.len() >= quorum, "need at least a quorum of authorities");
 
@@ -3904,7 +4034,7 @@ async fn test_consensus_certs_same_number_flood_bounded() -> eyre::Result<()> {
         create_test_types(temp_dir.path()).await;
 
     let (epoch, round) = (0u32, 1u32);
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let authorities: Vec<_> = committee.authorities().collect();
     assert!(authorities.len() >= quorum, "need at least a quorum of authorities");
 
@@ -3960,7 +4090,7 @@ async fn test_consensus_certs_bounded_under_collusion() -> eyre::Result<()> {
         create_test_types_with_committee_size(temp_dir.path(), NonZeroUsize::new(7).unwrap()).await;
 
     let (epoch, round) = (0u32, 1u32);
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     assert!(quorum > 2, "collusion test needs quorum > 2 so two co-signers stay sub-quorum");
     let authorities: Vec<_> = committee.authorities().collect();
 
@@ -4014,7 +4144,7 @@ async fn test_consensus_certs_publisher_flood_cannot_evict_honest_tally() -> eyr
         create_test_types_with_committee_size(temp_dir.path(), NonZeroUsize::new(7).unwrap()).await;
 
     let (epoch, round) = (0u32, 1u32);
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let authorities: Vec<_> = committee.authorities().collect();
     assert!(authorities.len() > quorum, "need a flooder plus a distinct honest quorum");
 
@@ -4057,7 +4187,7 @@ async fn test_consensus_certs_honest_creator_across_numbers_not_dropped() -> eyr
     let TestTypes { committee, handler, consensus_bus, task_manager: _task_manager, .. } =
         create_test_types_with_committee_size(temp_dir.path(), NonZeroUsize::new(7).unwrap()).await;
     let (epoch, round) = (0u32, 1u32);
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let authorities: Vec<_> = committee.authorities().collect();
     let h = authorities[0];
 
@@ -4103,7 +4233,7 @@ async fn test_consensus_certs_large_committee_flood_survives() -> eyre::Result<(
             .await;
 
     let (epoch, round) = (0u32, 1u32);
-    let quorum = committee.committee().size() / 3 + 1;
+    let quorum = f_plus_one(&committee);
     let f = (committee.committee().size() - 1) / 3;
     assert!(
         2 * f >= MAX_CONSENSUS_CERTS,
@@ -5417,14 +5547,16 @@ async fn rejoin_grace_does_not_hold_epoch_behind() {
     let temp_dir = TempDir::new().unwrap();
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
-    let TestTypes { handler, consensus_bus, .. } =
+    let TestTypes { committee, handler, consensus_bus, .. } =
         create_test_types_outside_gc_window(temp_dir.path(), &recorder).await;
     consensus_bus
         .rejoin_state()
         .send_modify(|state| state.record_promotion(0, tokio::time::Instant::now(), false));
+    let gc_depth = committee.first_authority().consensus_config().parameters().gc_depth;
+    let past_entry = tn_types::dag_rebuild_window(gc_depth) + 1;
 
-    // a certificate past the early rounds of the next epoch: epoch_behind, not the gc window
-    assert!(handler.behind_consensus(1, 60, None).await, "an epoch behind is never held");
+    // a certificate of the next epoch past the rebuild window: epoch_behind, not the gc window
+    assert!(handler.behind_consensus(1, past_entry, None).await, "an epoch behind is never held");
     assert!(consensus_bus.is_cvv_inactive(), "demoted inside the grace");
     assert_eq!(rejoin_grace_holds(&snapshotter), 0);
     assert_eq!(consensus_bus.rejoin_state().borrow().attempts(0), 1, "a failed rejoin");
@@ -5582,7 +5714,7 @@ async fn vote_below_restore_floor_is_refused_without_penalty() -> eyre::Result<(
 
 /// `tn_primary_epoch_entry_rounds_behind` holds the highest round of a certificate from the epoch
 /// after the one this node last executed, without changing the decision: the node stays active up
-/// to the activity window and is demoted past it, as before. A certificate of the executed epoch
+/// to the rebuild window and is demoted past it. A certificate of the executed epoch
 /// does not move it. Handlers built on the same bus keep it while they serve the epoch it was
 /// recorded for or an earlier one (a mode change, or the first handler of the lagging epoch), and
 /// a handler of a later epoch starts it at zero.
@@ -5626,10 +5758,11 @@ async fn epoch_entry_gauge_records_rounds_behind() -> eyre::Result<()> {
     assert_eq!(gauge(), Some(5.0), "a lower round leaves the highest");
     assert!(!handler.behind_consensus(0, window, None).await, "inside the executed epoch's window");
     assert_eq!(gauge(), Some(5.0), "a certificate of the executed epoch does not move it");
-    assert!(!handler.behind_consensus(1, window, None).await, "the window's last round is kept");
-    assert_eq!(gauge(), Some(f64::from(window)));
-    assert!(handler.behind_consensus(1, window + 1, None).await, "past the window is behind");
-    assert_eq!(gauge(), Some(f64::from(window + 1)));
+    let entry_window = tn_types::dag_rebuild_window(config.parameters().gc_depth);
+    assert!(!handler.behind_consensus(1, entry_window, None).await, "the window's last round");
+    assert_eq!(gauge(), Some(f64::from(entry_window)));
+    assert!(handler.behind_consensus(1, entry_window + 1, None).await, "past the window is behind");
+    assert_eq!(gauge(), Some(f64::from(entry_window + 1)));
     assert!(cb.app().is_cvv_inactive(), "the demotion is unchanged");
 
     // the demotion's mode change rebuilds the handler for the same epoch
@@ -5639,10 +5772,10 @@ async fn epoch_entry_gauge_records_rounds_behind() -> eyre::Result<()> {
         synchronizer.clone(),
         consensus_chain.clone(),
     );
-    assert_eq!(gauge(), Some(f64::from(window + 1)), "a mode change keeps the epoch's value");
+    assert_eq!(gauge(), Some(f64::from(entry_window + 1)), "a mode change keeps the epoch's value");
 
     // a handler of the epoch the rounds belong to keeps them; one of a later epoch starts at zero
-    for (epoch, expected) in [(1, f64::from(window + 1)), (2, 0.0)] {
+    for (epoch, expected) in [(1, f64::from(entry_window + 1)), (2, 0.0)] {
         let fixture = CommitteeFixture::builder(MemDatabase::default)
             .randomize_ports(true)
             .epoch(epoch)
@@ -7572,4 +7705,129 @@ async fn test_inactive_cvv_cert_gossip_ok_no_store_write_notifies_exex() {
         .expect("ExEx must be notified within 1s on inactive CVV")
         .expect("ExEx broadcast must deliver the certificate");
     assert_eq!(notified.digest(), digest, "ExEx notification must carry the gossiped certificate");
+}
+
+// ============================================================================
+// #1877 Vote requests for an epoch this node has closed
+// ============================================================================
+
+/// Store a round-1 certificate of every authority in the voter's store, a minute old so the drift
+/// check plays no part, and return their digests with a creation time just after all of them.
+fn seed_old_round_one_parents(
+    committee: &CommitteeFixture<MemDatabase>,
+) -> eyre::Result<(BTreeSet<HeaderDigest>, TimestampMs)> {
+    let store = committee.first_authority().consensus_config().node_storage().clone();
+    let oldest = TimestampMs::from_parts(now() - 60, 0);
+    let created_at: Vec<_> =
+        committee.authorities().zip(0..).map(|(_, i)| oldest.saturating_add_millis(i)).collect();
+    let parents = seed_round_one_parents_at(committee, &store, &created_at)?;
+    Ok((parents, oldest.saturating_add_millis(10)))
+}
+
+/// A round-2 header by `author` citing `parents`, created at `created_at` and built on `parent`.
+fn round_two_header(
+    committee: &CommitteeFixture<MemDatabase>,
+    author: &AuthorityFixture<MemDatabase>,
+    parents: &BTreeSet<HeaderDigest>,
+    created_at: TimestampMs,
+    parent: &SealedHeader,
+) -> Header {
+    author
+        .header_builder_at_round(&committee.committee(), 2)
+        .parents(parents.clone())
+        .latest_execution_block(BlockNumHash::new(parent.number(), parent.hash()))
+        .created_at_ms(created_at)
+        .build()
+}
+
+/// #1877: a node closing an epoch stops the epoch's certificate manager as soon as the boundary
+/// output is identified, but its vote handler keeps taking the epoch's requests until the epoch's
+/// tasks are aborted. A header of that epoch from a validator that reached the close later used to
+/// get the internal error of the dropped certificate-manager reply (`PendingCertificateOneshot`).
+/// It must get the final `EpochConsensusStopped` refusal, without a penalty, and with parents
+/// attached too.
+#[tokio::test]
+async fn test_vote_after_epoch_close_is_refused_as_consensus_stopped() -> eyre::Result<()> {
+    pin_subsecond_fork(true);
+    let temp_dir = TempDir::new().unwrap();
+    let TestTypes { committee, handler, parent, mut task_manager, .. } =
+        create_test_types(temp_dir.path()).await;
+    let (parents, created_at) = seed_old_round_one_parents(&committee)?;
+
+    // while the epoch runs, such a header earns a vote
+    let early = committee.authority_fixture_by_idx(1).expect("4 authorities in fixture");
+    let header = round_two_header(&committee, early, &parents, created_at, &parent);
+    assert_matches!(
+        handler.vote(*early.authority().protocol_key(), header, vec![]).await?,
+        PrimaryResponse::Vote(_)
+    );
+
+    // close the epoch as `close_epoch` starts it: the consensus shutdown stops the certificate
+    // manager, and the handler stays up
+    committee.first_authority().consensus_config().shutdown().notify();
+    assert!(
+        task_manager.wait_for_exit(Duration::from_secs(5)).await,
+        "the certificate manager must stop at the epoch's close"
+    );
+
+    // a different author, so the per-author vote cache plays no part
+    let late = committee.last_authority();
+    let header = round_two_header(&committee, late, &parents, created_at, &parent);
+    let epoch = header.epoch();
+    let Err(err) = handler.vote(*late.authority().protocol_key(), header, vec![]).await else {
+        panic!("a header of a closed epoch must not earn a vote");
+    };
+    assert_matches!(
+        err,
+        PrimaryNetworkError::InvalidHeader(HeaderError::EpochConsensusStopped(stopped))
+            if stopped == epoch,
+        "a header of the closed epoch must get the consensus-stopped refusal"
+    );
+    assert_eq!(Option::<Penalty>::from(&err), None, "a late proposer must not be penalized");
+
+    // the same refusal when the proposer attaches parents, which asks the certificate manager too
+    let parent_certs: Vec<_> = committee
+        .authorities()
+        .map(|a| {
+            let created_at = created_at.saturating_add_millis(1);
+            committee.certificate(&round_two_header(&committee, a, &parents, created_at, &parent))
+        })
+        .collect();
+    let third = committee.authority_fixture_by_idx(2).expect("4 authorities in fixture");
+    let header = third
+        .header_builder_at_round(&committee.committee(), 3)
+        .parents(parent_certs.iter().map(|c| c.digest()).collect())
+        .latest_execution_block(BlockNumHash::new(parent.number(), parent.hash()))
+        .created_at_ms(created_at.saturating_add_millis(2))
+        .build();
+    let res = handler.vote(*third.authority().protocol_key(), header, parent_certs).await;
+    assert_matches!(
+        res,
+        Err(PrimaryNetworkError::InvalidHeader(HeaderError::EpochConsensusStopped(stopped)))
+            if stopped == epoch,
+        "attached parents must not turn the refusal into an internal error"
+    );
+    Ok(())
+}
+
+/// #1877: while the epoch runs, a certificate manager that does not answer is an internal
+/// failure, not a closed epoch, so the vote request still fails with `PendingCertificateOneshot`.
+#[tokio::test]
+async fn test_vote_without_certificate_manager_in_running_epoch_is_an_internal_error(
+) -> eyre::Result<()> {
+    pin_subsecond_fork(true);
+    let temp_dir = TempDir::new().unwrap();
+    let TestTypes { committee, handler, parent, task_manager: _task_manager, .. } =
+        create_test_types_without_cert_manager(temp_dir.path()).await;
+    let (parents, created_at) = seed_old_round_one_parents(&committee)?;
+    assert!(!committee.first_authority().consensus_config().shutdown().is_notified());
+
+    let author = committee.last_authority();
+    let header = round_two_header(&committee, author, &parents, created_at, &parent);
+    assert_matches!(
+        handler.vote(*author.authority().protocol_key(), header, vec![]).await,
+        Err(PrimaryNetworkError::InvalidHeader(HeaderError::PendingCertificateOneshot)),
+        "a running epoch's certificate manager failing must stay an internal error"
+    );
+    Ok(())
 }

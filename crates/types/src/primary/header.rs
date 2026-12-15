@@ -96,6 +96,31 @@ pub struct Header {
     inner: Arc<HeaderInner>,
 }
 
+/// Every field of a new [`Header`], by name, for [`Header::new`].
+///
+/// There is no `Default`, so a struct literal must name every field: a dropped field fails to
+/// compile instead of signing a header with a defaulted value, and `round` and `epoch` (both
+/// `u32`) cannot be swapped by position. Construction only; never serialized.
+#[derive(Debug)]
+pub struct HeaderParams {
+    /// Primary that created the header.
+    pub author: AuthorityIdentifier,
+    /// The round for this header.
+    pub round: Round,
+    /// The epoch this header was created in.
+    pub epoch: Epoch,
+    /// Batch digests and the worker each came from.
+    pub payload: IndexMap<BlockHash, WorkerId>,
+    /// Parent certificates for this header.
+    pub parents: BTreeSet<HeaderDigest>,
+    /// Hash and number of the latest known execution block.
+    pub latest_execution_block: BlockNumHash,
+    /// The author's BLS signature over the per-`(author, round)` seed message.
+    pub seed_signature: BlsSignature,
+    /// When the header was created.
+    pub created_at: TimestampMs,
+}
+
 impl Header {
     /// Initialize a new instance of [Header].
     ///
@@ -104,17 +129,19 @@ impl Header {
     /// [`subsecond_timestamp_active`] holds for `epoch`: earlier epochs have no millisecond
     /// field on the wire, so for them it is dropped and the header records only
     /// `created_at.secs()`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        author: AuthorityIdentifier,
-        round: Round,
-        epoch: Epoch,
-        payload: IndexMap<BlockHash, WorkerId>,
-        parents: BTreeSet<HeaderDigest>,
-        latest_execution_block: BlockNumHash,
-        seed_signature: BlsSignature,
-        created_at: TimestampMs,
-    ) -> Self {
+    pub fn new(params: HeaderParams) -> Self {
+        // destructured rather than read as `params.x`, so a field added to `HeaderParams` and
+        // not handled here fails to compile
+        let HeaderParams {
+            author,
+            round,
+            epoch,
+            payload,
+            parents,
+            latest_execution_block,
+            seed_signature,
+            created_at,
+        } = params;
         let created_at_millis =
             if subsecond_timestamp_active(epoch) { created_at.subsec_millis() } else { 0 };
         let mut inner = HeaderInner {
@@ -666,7 +693,7 @@ mod test {
     use rand::SeedableRng as _;
     use serde::{Deserialize, Serialize};
 
-    use super::HeaderBuilder;
+    use super::{HeaderBuilder, HeaderParams};
     #[cfg(feature = "adiri")]
     use crate::forks::SEED_SIGNATURE_FORK_EPOCH;
     use crate::{
@@ -838,16 +865,16 @@ mod test {
 
     /// A [`Header::new`] with empty contents at `epoch`, created at `created_at`.
     fn header_new_at(epoch: Epoch, created_at: TimestampMs) -> Header {
-        Header::new(
-            AuthorityIdentifier::default(),
-            1,
+        Header::new(HeaderParams {
+            author: AuthorityIdentifier::default(),
+            round: 1,
             epoch,
-            IndexMap::new(),
-            BTreeSet::new(),
-            BlockNumHash::default(),
-            BlsSignature::default(),
+            payload: IndexMap::new(),
+            parents: BTreeSet::new(),
+            latest_execution_block: BlockNumHash::default(),
+            seed_signature: BlsSignature::default(),
             created_at,
-        )
+        })
     }
 
     /// Epoch of the frozen shadow-only V1 golden vector. `u32::MAX` is seed-signature-active

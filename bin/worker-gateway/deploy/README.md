@@ -22,12 +22,12 @@ A Grafana dashboard for the metrics these expose lives at
 
 ## Placeholders to replace
 
-- **Image ref** (`deployment.yaml`): `telcoin-worker-gateway:<tag>` is a
-  placeholder for a local build tag. Point it at your registry with a versioned
-  tag, e.g. `registry.example.com/telcoin/worker-gateway:<tag>`, and pin it by
-  digest (`...:<tag>@sha256:<digest>`) so every replica runs the same build;
-  `docker buildx imagetools inspect <ref>:<tag>` prints the digest after a push.
-  Do not deploy `:latest`.
+- **Image ref** (`deployment.yaml`): `telcoin-worker-gateway:<tag>` is a placeholder.
+  Replace it with the signed release image pinned by digest: the full content of the release's `IMAGE_DIGEST-worker-gateway`, `ghcr.io/telcoin-association/tn-worker-gateway@sha256:<64 hex>`, taken once `SHA256SUMS-edge` and its signatures have verified, as the "Edge images" and "Check the edge images" steps of [Installing a release](../../../docs/src/getting-started/installing-a-release.md#edge-services-worker-gateway-and-node-record-api) show.
+  The digest keeps every replica on the one image the release's signed manifest covers; a tag, `:latest` and `:adiri` above all, can move to another image, so do not deploy one.
+  At a new release, run the same steps for its tag, put the new file's content in `image:` and apply the Deployment, which replaces one pod at a time (`maxSurge: 0`, `maxUnavailable: 1`).
+  The release images are `linux/amd64` only, so on a cluster with nodes of other architectures add a `nodeSelector` on `kubernetes.io/arch: amd64`.
+  For an image you build yourself (see the README's "Deployment" section), push it to your registry and pin it by digest the same way (`<ref>@sha256:<digest>`); `docker buildx imagetools inspect <ref>:<tag>` prints the digest after a push.
 - **Upstream worker endpoints** (`deployment.yaml`):
   `WORKER_GATEWAY_UPSTREAM_RPC_URL` and `WORKER_GATEWAY_UPSTREAM_READINESS_URL`
   are placeholders pointing at an in-cluster worker Service DNS name. Replace
@@ -36,19 +36,17 @@ A Grafana dashboard for the metrics these expose lives at
   `WORKER_GATEWAY_CONFIG` (equivalently `--config`) to a path backed by a
   ConfigMap volume. The gateway requires at least one upstream and will refuse
   to start without one.
-- **Healthcheck port** (`deployment.yaml`): the readiness URL is not on the
-  worker RPC. It is the `/health/workers` route of the node's healthcheck
-  listener, which the node opens only when started with `--healthcheck <port>`
-  (`HEALTHCHECK_TCP_PORT`); there is no default port. Replace
-  `<HEALTHCHECK_TCP_PORT>` in
-  `http://<node>:<HEALTHCHECK_TCP_PORT>/health/workers` with that port and make
-  sure the node's Service exposes it to the gateway pods. Until you do, the URL
-  does not parse and the gateway exits at startup. The listener is
-  unauthenticated and serves one connection at a time, so admit only the
-  gateways to it.
+- **Healthcheck port** (`deployment.yaml`): the readiness URL is not on the worker RPC.
+  It is the `/health/workers` route of the node's healthcheck listener, which the node opens only when started with `--healthcheck` (`HEALTHCHECK_TCP_PORT`); there is no default.
+  A bare port (`--healthcheck 8080`) binds `127.0.0.1` only, so a gateway in another pod never reaches it and never turns ready: give the node an address instead, `--healthcheck 0.0.0.0:<port>` in a pod, whose own address is not known in advance (`etc/compose.yaml` gives each validator its bridge address, `--healthcheck 10.10.0.21:8080`).
+  Replace `<HEALTHCHECK_TCP_PORT>` in `http://<node>:<HEALTHCHECK_TCP_PORT>/health/workers` with that port and make sure the node's Service exposes it to the gateway pods.
+  Until you do, the URL does not parse and the gateway exits at startup.
+  The listener is unauthenticated and serves at most 64 connections at a time, so admit only the gateways to it, with a NetworkPolicy on the node's pods since `0.0.0.0` lets every pod in the cluster reach it.
 - **Query upstream** (`deployment.yaml`): `WORKER_GATEWAY_REDIRECT_QUERIES` (equivalently `--redirect-queries`) sends every call except `eth_sendRawTransaction` and `eth_sendRawTransactionSync` to a public JSON-RPC endpoint for the same chain, so the validator's worker receives only submissions (see the README's "Query redirect" section).
   Replace `<PUBLIC_RPC_HOST>` with that endpoint, preferably over `https`; until you do, the URL does not parse and the gateway exits at startup.
   Remove the variable only for a gateway that should send every call to its worker, never in front of a validator.
+  With it set, the submission budget (`WORKER_GATEWAY_RATE_LIMIT_SUBMISSIONS`, equivalently `--rate-limit-submissions`) is on by default at the global rate limit's rate and burst (3000/s, burst 6000), so reads that empty the global bucket cannot get every submission refused with `429` (WG-09); the manifest leaves it unset so it follows `WORKER_GATEWAY_RATE_LIMIT_GLOBAL`, and removing the redirect turns it off with it (see the README's "Rate limiting" section).
+  With the budget on, the global limit's `429` comes after a request's body is read, so a flood from many clients each within the per-IP limit costs body reads, bounded by the connection caps and the per-IP limit.
 - **Client identity** (`deployment.yaml`): the Service is a `ClusterIP`, so clients arrive through a front, and until `WORKER_GATEWAY_TRUSTED_PROXIES` (equivalently `--trusted-proxies`) or PROXY protocol is set the gateway sees the front as every client: all of them share one `--max-connections-per-ip` (32) and `--rate-limit-per-ip` (100/s) budget per front address.
   Behind an ingress controller or another HTTP proxy, replace `<FRONT_CIDRS>` with the narrowest ranges that cover the proxy pods (not the whole pod network), and have the proxy append the address it received the connection from to `X-Forwarded-For` (see the README's "Client identity behind a front" section).
   Behind an L4 load balancer that terminates TCP, enable PROXY protocol v2 on it and replace the variable with `WORKER_GATEWAY_PROXY_PROTOCOL` and `WORKER_GATEWAY_PROXY_PROTOCOL_FROM` (equivalently `--proxy-protocol` and `--proxy-protocol-from`) set to the addresses the balancer connects from.
@@ -79,7 +77,7 @@ After SIGTERM the gateway keeps accepting and serving for those 5s while `/ready
 The 5s covers the endpoint controller dropping the terminating pod from the Service, which happens when the pod is deleted whatever the readiness probe says, and that change reaching kube-proxy and any load balancer fed from the endpoints.
 An external load balancer or DNS health check that probes `/ready` or `/ready/any` stops routing here within those 5s only if its interval times its unhealthy threshold (plus the record TTL for DNS) fits in them; for a slower front, raise the delay and the grace period below with it.
 The container has no `preStop` sleep: a sleep only postpones SIGTERM, and fronts outside Kubernetes never learn from it that the pod is going away.
-The Deployment also sets `WORKER_GATEWAY_GRACEFUL_SHUTDOWN_TIMEOUT` (equivalently `--graceful-shutdown-timeout`, default: the whole-request deadline, 45s at the defaults) to `45s`, the gateway's whole-request deadline at the defaults (`--upstream-request-timeout` 35s plus `--header-read-timeout` 10s), so a request whose headers have arrived before the listener closes, such as an `eth_sendRawTransactionSync` waiting for its receipt, can still finish (a connection still sending its headers then can be cut up to `--header-read-timeout` before its own deadline, twice that with `--proxy-protocol`); the drain ends as soon as the last request does.
+The Deployment also sets `WORKER_GATEWAY_GRACEFUL_SHUTDOWN_TIMEOUT` (equivalently `--graceful-shutdown-timeout`, default: the whole-request deadline, 45s at the defaults) to `45s`, the gateway's whole-request deadline at the defaults (`--upstream-request-timeout` 35s plus `--header-read-timeout` 10s), so a request whose headers have arrived before the listener closes, such as an `eth_sendRawTransactionSync` waiting for its receipt, can still finish (a connection still sending its headers then can be cut up to `--header-read-timeout` before its own deadline, 2s more with `--proxy-protocol`); the drain ends as soon as the last request does.
 The `terminationGracePeriodSeconds: 55` in the Deployment covers the 5s delay plus the 45s drain, the gateway's 1s join margin and its 1s runtime shutdown, 52s in total, so the process has room to drain in-flight proxied requests before the kubelet escalates to SIGKILL.
 If you raise the delay, the drain timeout or `--upstream-request-timeout`, raise this and `minReadySeconds` with it: a rollout deletes the next old pod once its replacement has been Ready for `minReadySeconds`, so it must exceed the delay plus the drain plus 2s, or two old pods drain at once and more than `maxReplicas` + 1 gateways hold worker requests, beyond the 11 × 45 sizing of `WORKER_GATEWAY_MAX_UPSTREAM_INFLIGHT` (see the README's "Sizing for N gateways").
 
@@ -112,7 +110,7 @@ In a test process that also ran the client and the upstream, 128 parallel 1 MiB 
 Each extra connection adds at most `--http1-max-buf-size`.
 Raising `--max-request-bytes` does not raise the memory bound, but it makes the budget cheaper to exhaust: a request reserves its declared length (or the whole cap when chunked) from its head and holds it until the request deadline (`--upstream-request-timeout` + `--header-read-timeout`, 45 s by default) even if no body byte arrives.
 About `--max-inflight-request-bytes` / `--max-request-bytes` such idle requests (512 at the defaults, 35 at a 15 MiB cap) make every other body-carrying request fail with `-32010`.
-On an internet-facing gateway keep that quotient at or above `--max-connections` (the gateway warns at startup otherwise); the per-client connection cap (`--max-connections-per-ip`) bounds how many of them one client can hold.
+On an internet-facing gateway keep that quotient at or above `--max-connections` (the gateway warns at startup otherwise); the per-client connection cap (`--max-connections-per-ip`) bounds how many of them one client can hold, except behind a front listed in `WORKER_GATEWAY_TRUSTED_PROXIES`, whose connections it does not count, so there the front has to bound how long a request may take to arrive (see the README's "Behind a reverse proxy" section).
 If the limit has to stay lower, lower the budget (`--max-inflight-request-bytes 268435456`, 256 MiB, needs about 352 MiB); a 256 MiB budget is exhausted by 256 idle requests, so on an internet-facing gateway lower `--max-connections` to 256 with it (about 336 MiB).
 The probe port is not counted in the formula: each open probe connection holds up to about 24 KiB of buffers for at most `--header-read-timeout`, and nothing caps how many are open, which is why it must stay unreachable from clients.
 

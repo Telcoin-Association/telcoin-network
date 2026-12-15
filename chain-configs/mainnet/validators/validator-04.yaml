@@ -1,0 +1,14 @@
+---
+name: node-UBbv4BK5cjH
+bls_public_key: xyyv5pm6sfuKVgJT3VBVBCRBgzJwt2KfHrYoau7jrW96w4vJnE7ZjmPNXcNWXjRSdMKrpsqQ3fjMg9Gk8jb2GaMxSnxfoNnrkYm9DRaYNmeH1S6s4KnLKwXwtKtvNRDxFtU
+p2p_info:
+  primary:
+    network_address: /ip4/15.156.178.190/udp/49590/quic-v1/p2p/12D3KooWHqUKYzwvCPHE48rmHxFG1syWp3SefMbocyKPTHSEiWXZ
+    network_key: 4XTTM9A9yQ9QzokQt5oKBQz96AUdBHiS6naD3MBj9VX3mgHJf
+    rpc: ~
+  workers:
+    - network_address: /ip4/15.156.178.190/udp/49594/quic-v1/p2p/12D3KooWNJh3HCHH3c79qBvKLcvqwbWYLvHahDXaKKdNd6rwS7BH
+      network_key: 4XTTMDdNh8LkMeyEorrNjTepg6CACpbH2pS8p3Y38fLUUPsxP
+      rpc: ~
+execution_address: "0x000000000000000000000000000007a00005eed4"
+proof_of_possession: 68GEzPqKnVegVrLscvhYGgmksycjrs4LsAu1pFibt1rk8uTGaiaiL8TJd4Gf7FaS4m

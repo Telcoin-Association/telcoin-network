@@ -10,8 +10,9 @@
 //! guard (`crate::rpc_fee_cap`) does on a non-forwarding node, and takes that guard's place:
 //!
 //! - `eth_sendRawTransaction`: run the local precheck, then forward the client's bytes. The local
-//!   pool is never touched, so the observer's batch builder cannot send the transaction a second
-//!   time over the node-record path (`crate::forward`).
+//!   pool is never touched except by the opt-in mirror below, whose private copy the observer's
+//!   batch builder skips, so the transaction is never sent a second time over the node-record path
+//!   (`crate::forward`).
 //! - `eth_sendRawTransactionSync`: run the precheck, subscribe to this node's canonical stream,
 //!   forward a plain `eth_sendRawTransaction`, then wait for the receipt locally, as reth's default
 //!   implementation does. The validator only ever receives `eth_sendRawTransaction`, so a public
@@ -27,11 +28,20 @@
 //! never reaches a target. For a transaction with a single defect, each refusal is the error
 //! object reth's own submission path returns for the same bytes ([`SanitizeRules`]).
 //!
-//! Known limitation: a forwarded transaction is not in this node's pool, so
-//! `eth_getTransactionByHash` and the `pending` nonce on this node reflect it only once it is
-//! executed.
+//! A forwarded transaction is not in this node's pool, so `eth_getTransactionByHash` and the
+//! `pending` nonce on this node reflect it only once it is executed, unless
+//! `--forward-txs-mirror` is set. Then, after a target accepts the transaction, [`ForwardMirror`]
+//! inserts it into this worker's pool as a private transaction, in a spawned task so the
+//! client's answer does not wait for it. A transaction a target refused never reaches the pool.
+//! An accepted transaction replaces an older copy at the same sender and nonce.
+//! The batch builder of a forwarding node never packs a private transaction, so the copy is
+//! never sent a second time, and the pool expires it after `--txpool.lifetime` if it never
+//! executes (`crate::txn_pool`).
 
 use std::sync::Arc;
+
+use parking_lot::Mutex;
+use tokio::sync::mpsc;
 
 use async_trait::async_trait;
 use futures::StreamExt as _;
@@ -46,13 +56,14 @@ use reth_rpc_eth_types::{
     block::convert_transaction_receipt, EthApiError, RpcInvalidTransactionError,
 };
 use tn_types::{
-    batch_allowlisted_tx_type, Bytes, Decodable2718 as _, PooledTransaction, TransactionTrait as _,
-    B256,
+    batch_allowlisted_tx_type, Bytes, Decodable2718 as _, PooledTransaction, TaskSpawner,
+    TransactionTrait as _, B256,
 };
 
 use crate::{
     metrics::{RpcTxForwardMetrics, RpcTxForwardOutcome},
     rpc_fee_cap::TxFeeCapWei,
+    WorkerTxPool,
 };
 
 mod client;
@@ -90,12 +101,32 @@ pub(crate) struct EthSubmitForwarded<Api> {
     forwarder: Arc<TxForwarder>,
     /// The `--rpc.txfeecap` value, enforced before forwarding.
     cap: TxFeeCapWei,
+    /// The `--forward-txs-mirror` copy into this worker's pool, `None` when the flag is off.
+    mirror: Option<ForwardMirror>,
 }
 
 impl<Api> EthSubmitForwarded<Api> {
-    /// Create the handler from the built `EthApi`, the shared forwarder and the fee cap.
-    pub(crate) const fn new(eth_api: Api, forwarder: Arc<TxForwarder>, cap: TxFeeCapWei) -> Self {
-        Self { eth_api, forwarder, cap }
+    /// Create the handler from the built `EthApi`, the shared forwarder, the fee cap and, with
+    /// `--forward-txs-mirror`, this worker's pool copy.
+    pub(crate) const fn new(
+        eth_api: Api,
+        forwarder: Arc<TxForwarder>,
+        cap: TxFeeCapWei,
+        mirror: Option<ForwardMirror>,
+    ) -> Self {
+        Self { eth_api, forwarder, cap, mirror }
+    }
+
+    /// Forward `bytes` and, once a target accepted them, start the mirror copy.
+    ///
+    /// The copy starts only on `Ok`: a target's error (including `already known`) or the
+    /// unavailable error leaves the pool untouched, so nothing a target refused enters it.
+    async fn forward(&self, bytes: &Bytes) -> RpcResult<B256> {
+        let hash = self.forwarder.submit(bytes).await?;
+        if let Some(mirror) = &self.mirror {
+            mirror.insert_accepted(bytes.clone());
+        }
+        Ok(hash)
     }
 
     /// Run [`Self::precheck`] and count a refusal as `rejected_locally`.
@@ -135,7 +166,7 @@ where
         // keep reth's request-trace parity on the node's submission path
         tracing::trace!(target: "rpc::eth", ?bytes, "Serving eth_sendRawTransaction");
         self.local_check(&bytes)?;
-        self.forwarder.submit(&bytes).await
+        self.forward(&bytes).await
     }
 
     async fn send_raw_transaction_sync(
@@ -146,7 +177,7 @@ where
         self.local_check(&bytes)?;
         // subscribe before forwarding so a block executed before the forward returns is seen
         let mut stream = self.eth_api.provider().canonical_state_stream();
-        let hash = self.forwarder.submit(&bytes).await?;
+        let hash = self.forward(&bytes).await?;
         let duration = self.eth_api.send_raw_transaction_sync_timeout();
         let found = tokio::time::timeout(duration, async {
             while let Some(notification) = stream.next().await {
@@ -177,6 +208,90 @@ where
             Ok(None) | Err(_) => {
                 Err(EthApiError::TransactionConfirmationTimeout { hash, duration }.into())
             }
+        }
+    }
+}
+
+/// How many accepted transactions may wait for their `--forward-txs-mirror` copy. The copy is
+/// best effort: one that finds the queue full is not mirrored, and its target still holds it.
+const MIRROR_QUEUE_CAPACITY: usize = 1024;
+
+/// The `--forward-txs-mirror` copy: puts each transaction a target accepted into one worker's
+/// pool as a private transaction.
+///
+/// The copies go in one at a time, in the order the targets accepted them: they wait in one
+/// queue that a single task drains. [`WorkerTxPool::add_forwarded_private`] relies on that order
+/// when it replaces a private copy at the same sender and nonce, since the copy already pooled is
+/// then the older one. A task per copy ran them in no set order, so a replacement's copy could go
+/// in first and then be removed for the transaction it replaced.
+#[derive(Debug, Clone)]
+pub(crate) struct ForwardMirror {
+    /// The copies waiting to go in, in acceptance order. Shared by every clone of the handler.
+    queue: mpsc::Sender<Bytes>,
+    /// What the draining task needs, until the first copy starts it. The task starts from a
+    /// request rather than at construction, so building the server needs no runtime.
+    drain: Arc<Mutex<Option<MirrorDrain>>>,
+}
+
+/// The receiving end of a [`ForwardMirror`]'s queue, with the pool it inserts into and the
+/// spawner that runs it.
+#[derive(Debug)]
+struct MirrorDrain {
+    /// The queue's receiver.
+    copies: mpsc::Receiver<Bytes>,
+    /// The pool of the worker whose RPC server took the submissions.
+    pool: WorkerTxPool,
+    /// Runs the draining task, on the env's task manager.
+    spawner: TaskSpawner,
+}
+
+impl MirrorDrain {
+    /// Start the task that inserts each queued copy in turn, until every sender is dropped.
+    ///
+    /// A failed insert changes nothing the client sees, since the target already holds the
+    /// transaction, so it is logged at debug and dropped: this node's pool may be full, or may
+    /// lag the target's state.
+    fn start(self) {
+        let Self { mut copies, pool, spawner } = self;
+        spawner.spawn_task("forward-txs-mirror", async move {
+            while let Some(bytes) = copies.recv().await {
+                if let Err(error) = pool.add_forwarded_private(&bytes).await {
+                    tracing::debug!(
+                        target: "tn::rpc::forward",
+                        %error,
+                        "accepted transaction not mirrored into the local pool"
+                    );
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+impl ForwardMirror {
+    /// A mirror into `pool` whose queue is drained by a task on `spawner`.
+    pub(crate) fn new(pool: WorkerTxPool, spawner: TaskSpawner) -> Self {
+        let (queue, copies) = mpsc::channel(MIRROR_QUEUE_CAPACITY);
+        let drain = MirrorDrain { copies, pool, spawner };
+        Self { queue, drain: Arc::new(Mutex::new(Some(drain))) }
+    }
+
+    /// Queue `bytes`, which a target just accepted, for its copy into the pool.
+    ///
+    /// The client's answer does not wait for the decode, signer recovery and pool validation
+    /// the insert costs. An older copy at the same sender and nonce is replaced
+    /// ([`WorkerTxPool::add_forwarded_private`]). A copy that finds
+    /// [`MIRROR_QUEUE_CAPACITY`] copies waiting is skipped and logged at debug.
+    pub(crate) fn insert_accepted(&self, bytes: Bytes) {
+        if let Some(drain) = self.drain.lock().take() {
+            drain.start();
+        }
+        if let Err(error) = self.queue.try_send(bytes) {
+            tracing::debug!(
+                target: "tn::rpc::forward",
+                %error,
+                "accepted transaction not queued for the local pool"
+            );
         }
     }
 }
