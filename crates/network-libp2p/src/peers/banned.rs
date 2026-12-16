@@ -98,6 +98,12 @@ impl BannedPeers {
         }
     }
 
+    /// Test-only: the number of banned peers counted against `ip`.
+    #[cfg(test)]
+    pub(super) fn count(&self, ip: &IpAddr) -> usize {
+        self.banned_peers_by_ip.get(ip).copied().unwrap_or_default()
+    }
+
     /// Return the number of banned peers.
     pub(super) fn total(&self) -> usize {
         self.total

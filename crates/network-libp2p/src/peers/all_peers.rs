@@ -365,22 +365,27 @@ impl AllPeers {
     /// false }`) is switched to banning on close. A record with no connection (`Disconnected` or
     /// `Unknown`) is banned at once. A record already banned or banning is left as is.
     pub(super) fn ban_carried_reputation(&mut self, peer_id: &PeerId) -> PeerAction {
-        let ban_missing = self.get_peer(peer_id).is_some_and(|peer| {
-            peer.reputation().banned()
-                && matches!(
-                    peer.connection_status(),
-                    ConnectionStatus::Connected { .. }
-                        | ConnectionStatus::Dialing { .. }
-                        | ConnectionStatus::Disconnecting { banned: false }
-                        | ConnectionStatus::Disconnected { .. }
-                        | ConnectionStatus::Unknown
-                )
-        });
-        if ban_missing {
-            self.update_connection_status(peer_id, NewConnectionStatus::Banned)
-        } else {
-            PeerAction::NoAction
-        }
+        let missing = self
+            .get_peer(peer_id)
+            .filter(|peer| {
+                peer.reputation().banned()
+                    && matches!(
+                        peer.connection_status(),
+                        ConnectionStatus::Connected { .. }
+                            | ConnectionStatus::Dialing { .. }
+                            | ConnectionStatus::Disconnecting { banned: false }
+                            | ConnectionStatus::Disconnected { .. }
+                            | ConnectionStatus::Unknown
+                    )
+            })
+            .map(|peer| *peer.connection_status());
+        // the record exists and its score is banned, so `update_connection_status` would only add
+        // `ensure_peer_exists`, which changes nothing here. the transition is entered directly so
+        // that the warning for a record that never connected (`Unknown`) names its cause.
+        missing.map_or(PeerAction::NoAction, |status| {
+            debug!(target: "peer-manager", ?peer_id, ?status, "starting the ban a merged record carried");
+            self.handle_banned_transition(peer_id, status, true)
+        })
     }
 
     /// Handle reported action.
@@ -685,7 +690,9 @@ impl AllPeers {
             NewConnectionStatus::Disconnecting { banned } => {
                 self.handle_disconnecting_transition(peer_id, current_status, banned)
             }
-            NewConnectionStatus::Banned => self.handle_banned_transition(peer_id, current_status),
+            NewConnectionStatus::Banned => {
+                self.handle_banned_transition(peer_id, current_status, false)
+            }
             NewConnectionStatus::Unbanned => {
                 self.handle_unbanned_transition(peer_id, current_status)
             }
@@ -882,10 +889,17 @@ impl AllPeers {
     }
 
     /// Handle transition to Banned state
+    ///
+    /// `carried` marks a ban that a merged record carried in ([`Self::ban_carried_reputation`]).
+    /// A promoted record is `Unknown` only when it was bound under another BLS key that holds
+    /// the same network key and never connected. That needs both keys' holders to sign, and no
+    /// node's own key derivation produces it, so it still warns, with a message that names the
+    /// cause instead of an unknown peer.
     fn handle_banned_transition(
         &mut self,
         peer_id: &PeerId,
         current_state: ConnectionStatus,
+        carried: bool,
     ) -> PeerAction {
         let id = self.identity_for(peer_id);
         if let Some(peer) = self.peers.get_mut(&id) {
@@ -920,7 +934,11 @@ impl AllPeers {
                     PeerAction::Disconnect
                 }
                 ConnectionStatus::Unknown => {
-                    bounded_warn!(PeerState, target: "peer-manager", ?peer_id, "banning an unknown peer");
+                    if carried {
+                        bounded_warn!(PeerState, target: "peer-manager", ?peer_id, "banning a never-connected record a merge carried a ban onto: a second BLS key's record holds its network key");
+                    } else {
+                        bounded_warn!(PeerState, target: "peer-manager", ?peer_id, "banning an unknown peer");
+                    }
                     self.banned_peers.add_banned_peer(peer);
                     peer.set_connection_status(ConnectionStatus::Banned {
                         instant: Instant::now(),
@@ -1490,6 +1508,12 @@ impl AllPeers {
         if let Some(peer) = self.peers.get_mut(&id) {
             peer.update_routability(routable)
         }
+    }
+
+    /// Test-only: the number of banned peers counted against `ip`.
+    #[cfg(test)]
+    pub(super) fn banned_ip_count(&self, ip: &IpAddr) -> usize {
+        self.banned_peers.count(ip)
     }
 
     /// Test-only: mutable access to a peer resolved by its libp2p [PeerId].

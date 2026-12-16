@@ -1048,7 +1048,7 @@ impl PeerManager {
         if let Some(peer) = self.peers.get_peer(&peer_id) {
             match peer.connection_status() {
                 ConnectionStatus::Banned { .. } => {
-                    Self::refuse_banned_dial(peer_id, reply);
+                    Self::refuse_banned_dial(peer_id, reply, false);
                     return;
                 }
                 ConnectionStatus::Dialing { .. } => {
@@ -1115,9 +1115,20 @@ impl PeerManager {
     }
 
     /// Report to the caller that a dial to a banned peer is refused.
-    fn refuse_banned_dial(peer_id: PeerId, reply: Option<oneshot::Sender<NetworkResult<()>>>) {
+    ///
+    /// `queued` marks a request that was valid when it was queued and whose peer was banned
+    /// while it waited. That is an ordinary race, not a caller error, so it is logged at debug.
+    fn refuse_banned_dial(
+        peer_id: PeerId,
+        reply: Option<oneshot::Sender<NetworkResult<()>>>,
+        queued: bool,
+    ) {
         let error = NetworkError::DialBannedPeer(format!("Peer {peer_id} is banned"));
-        bounded_warn!(PeerState, target: "peer-manager", ?error, "invalid dial request");
+        if queued {
+            debug!(target: "peer-manager", ?error, "refusing a queued dial to a peer banned while it waited");
+        } else {
+            bounded_warn!(PeerState, target: "peer-manager", ?error, "invalid dial request");
+        }
         if let Some(reply) = reply {
             send_or_log_error!(reply, Err(error), "DialPeer- Peer Banned", peer = peer_id);
         }
@@ -1137,7 +1148,7 @@ impl PeerManager {
             if !banned {
                 return Some(request);
             }
-            Self::refuse_banned_dial(request.peer_id, request.reply);
+            Self::refuse_banned_dial(request.peer_id, request.reply, true);
         }
         None
     }
@@ -2391,7 +2402,9 @@ impl PeerManager {
     /// confirmed identity for its own connection, so this is bounded by the live connection count
     /// and keeps the issue #827 bound against unbounded record injection intact. A relayed record
     /// (`source` != the advertised identity) cannot confirm an identity the sender does not
-    /// control and is dropped, so this never lets a peer displace another peer's identity.
+    /// control and is dropped, so this never lets a peer displace another peer's identity. An own
+    /// record that would move a committee member's network key to this key is refused with a
+    /// warning, as on the cache path ([`Self::member_binding_kept`]).
     ///
     /// For a tracked key outside the committee cache, the record, own or relayed, is also offered
     /// to [`Self::retain_tracked`]. That retention binds nothing, so the identity handling above
@@ -2407,6 +2420,9 @@ impl PeerManager {
         let advertised: PeerId = info.pubkey.clone().into();
         let cacheable =
             self.peers.is_committee_member(&bls_key) || self.pinned_peers.contains(&bls_key);
+        let own_record = source == advertised
+            && self.trusted_binding_matches(bls_key, &info)
+            && !self.committee_peers.values().any(|peer| peer.network_key == info.pubkey);
         if !cacheable
             && self.is_tracked_key(&bls_key)
             && self.retain_tracked(bls_key, info.clone(), timestamp, observed)
@@ -2424,11 +2440,10 @@ impl PeerManager {
                 self.rebind_from_cache(bls_key, source);
             }
             () if cacheable => self.cache_known_peer_with_timestamp(bls_key, info, timestamp),
-            () if source == advertised
-                && self.trusted_binding_matches(bls_key, &info)
-                && !self.committee_peers.values().any(|peer| peer.network_key == info.pubkey)
-                && self.member_binding_kept(bls_key, &info) =>
-            {
+            () if own_record && !self.member_binding_kept(bls_key, &info) => {
+                bounded_warn!(PeerRecord, target: "peer-manager", ?bls_key, ?source, "rejecting self-advertised record that moves a committee member's network key");
+            }
+            () if own_record => {
                 trace!(
                     target: "peer-manager",
                     ?bls_key,
