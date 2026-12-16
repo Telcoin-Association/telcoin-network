@@ -69,9 +69,14 @@ The request that saw the failure is answered with its own error (`502` or `504`)
 Forwards to the `--redirect-queries` URL are not counted.
 Neither is a forward the gateway's own DNS lookup cap refused (see [DNS and the DDoS front](#dns-and-the-ddos-front)): that refusal says nothing about the worker, so a burst of it cannot mark a healthy worker not-ready.
 Nor is a forward that failed because the gateway itself is out of file descriptors (`EMFILE`, `ENFILE`): that says nothing about the worker either, and counting it would let fd exhaustion mark every worker not-ready.
-`--upstream-failure-threshold 0` turns passive health off.
+`--upstream-failure-threshold 0` turns passive health off, and the gateway warns about it at startup: a worker whose healthcheck answers then stays ready while every forward to its RPC port fails.
 
 While the health listener answers and the RPC port stays down, the upstream cycles: the poller turns it ready after its run of successful polls, and the next `--upstream-failure-threshold` worker requests fail before it is marked again.
+A firewall that lets the gateway reach the node's healthcheck port but not its RPC port is enough to cause it.
+If that firewall drops the packets rather than refusing them, each worker request sent in a ready window waits out `--upstream-connect-timeout` (2 s by default) before it fails, and holds its in-flight slot for that time.
+Under light traffic the upstream stays ready between the few requests that fail and is not-ready for only one to two poll intervals after each run of them, so a scrape usually reads the readiness gauge as `1` while nearly every submission fails.
+The `WorkerGatewayWorkerForwardsFailing` alert in `deploy/k8s/prometheusrule.yaml` watches the failed forwards instead (see `deploy/README.md`).
+A worker behind a proxy or TLS terminator that answers the gateway with a `502` of its own stays ready, since any answer resets the count; the `WorkerGatewayWorkerErrorAnswers` alert watches for that.
 
 ### Readiness logs
 
@@ -1161,7 +1166,7 @@ The testnet turns the rate limits and `--max-connections-per-ip` off, because ev
 Reference Kubernetes manifests live under `deploy/k8s/` (a Deployment, a
 client Service carrying only the `rpc` port, a cluster-internal
 `worker-gateway-metrics` Service for `/metrics`, a ServiceMonitor, a
-HorizontalPodAutoscaler keyed on the `tn_worker_gateway_inflight_requests`
+PrometheusRule with readiness and forward-failure alerts, a HorizontalPodAutoscaler keyed on the `tn_worker_gateway_inflight_requests`
 and `tn_worker_gateway_upstream_inflight` gauges, and a PodDisruptionBudget).
 They are a starting point, not a turnkey install: see `deploy/README.md` for
 the placeholders to replace and the prometheus-adapter rule the autoscaler
