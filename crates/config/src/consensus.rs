@@ -231,6 +231,10 @@ where
         // peer penalty routes the config through the running swarm.
         network_config.peer_config().score_config.validate()?;
 
+        // Reject an outbound-floor factor outside 0.0..=1.0, which would stop the prune from
+        // removing peers this node dialed or silently turn the floor off (issue #1939).
+        network_config.peer_config().validate()?;
+
         // Reject kad cadences that would panic the network task or let stored records expire
         // before replication or publication can refresh them.
         network_config.libp2p_config().validate()?;

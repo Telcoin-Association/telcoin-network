@@ -129,6 +129,8 @@ proptest = { workspace = true }
 rand = { workspace = true }
 # the format-freeze tests' digests (src/env/format_freeze_tests.rs)
 sha2 = "0.10.8"
+# the IPC probe's full-backlog test listens with a backlog of one (src/env/rpc.rs)
+socket2 = { workspace = true }
 tn-reth = { workspace = true, features = ["test-utils"] }
 # `rt` and `test-util` back the forwarder's bound tests: they drive spawned forwards and run
 # them on a paused clock so a two-minute budget costs no wall time. `net` and `io-util` back
