@@ -110,15 +110,24 @@ impl Connecting {
         Ok(p2p_cert.peer_id())
     }
 
-    /// Log the completed handshake with the peer and the key exchange group
-    /// it negotiated. Kept out of `poll` so that the tracing expansion stays
-    /// in one small function.
+    /// Log the completed handshake with the peer and the key exchange group it
+    /// negotiated: the required hybrid at `debug`, any other outcome at `warn`,
+    /// so the `warn` lines list the peers that downgraded. Kept out of `poll`
+    /// so that the tracing expansion stays in one small function.
     fn report_key_exchange(peer_id: &PeerId, group: Option<NamedGroup>) {
-        tracing::info!(
-            peer = %peer_id,
-            key_exchange_group = ?group,
-            "QUIC handshake complete"
-        );
+        if group == Some(REQUIRED_KEY_EXCHANGE_GROUP) {
+            tracing::debug!(
+                peer = %peer_id,
+                key_exchange_group = ?group,
+                "QUIC handshake complete"
+            );
+        } else {
+            tracing::warn!(
+                peer = %peer_id,
+                key_exchange_group = ?group,
+                "QUIC handshake negotiated a non post-quantum key exchange group"
+            );
+        }
     }
 
     /// The key exchange group the TLS handshake negotiated, read from quinn's
@@ -164,10 +173,10 @@ impl Future for Connecting {
         let peer_id = Self::remote_peer_id(&connection)?;
         let group = Self::negotiated_key_exchange_group(&connection);
         self.key_exchange.observe(&peer_id, group);
+        Self::report_key_exchange(&peer_id, group);
         if self.key_exchange.require_post_quantum {
             Self::enforce_post_quantum_key_exchange(&connection, group)?;
         }
-        Self::report_key_exchange(&peer_id, group);
         let muxer = Connection::new(connection);
         Poll::Ready(Ok((peer_id, muxer)))
     }

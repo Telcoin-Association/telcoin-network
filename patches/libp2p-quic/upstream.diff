@@ -314,7 +314,7 @@ index 0d514db57516b19062e9b1f35781b6c95841be4a..6a73953375ca90fca748c7cac1fb05b9
              endpoint_config.supported_versions(vec![1]);
          }
 diff --git upstream/src/connection/connecting.rs patched/src/connection/connecting.rs
-index b0e52410e1e338905f0aa156523191d8849d8d64..023c3da83d2156bf752da143e3422b5fe30c90bc 100644
+index b0e52410e1e338905f0aa156523191d8849d8d64..9948b5e73e42f00bc9068c934da307d23532f500 100644
 --- upstream/src/connection/connecting.rs
 +++ patched/src/connection/connecting.rs
 @@ -32,23 +32,56 @@ use futures::{
@@ -377,20 +377,29 @@ index b0e52410e1e338905f0aa156523191d8849d8d64..023c3da83d2156bf752da143e3422b5f
  }
  
  impl Connecting {
-@@ -76,18 +109,65 @@ impl Connecting {
+@@ -76,18 +109,74 @@ impl Connecting {
              .map_err(|_| transport_err("Could not parse certificate"))?;
          Ok(p2p_cert.peer_id())
      }
 +
-+    /// Log the completed handshake with the peer and the key exchange group
-+    /// it negotiated. Kept out of `poll` so that the tracing expansion stays
-+    /// in one small function.
++    /// Log the completed handshake with the peer and the key exchange group it
++    /// negotiated: the required hybrid at `debug`, any other outcome at `warn`,
++    /// so the `warn` lines list the peers that downgraded. Kept out of `poll`
++    /// so that the tracing expansion stays in one small function.
 +    fn report_key_exchange(peer_id: &PeerId, group: Option<NamedGroup>) {
-+        tracing::info!(
-+            peer = %peer_id,
-+            key_exchange_group = ?group,
-+            "QUIC handshake complete"
-+        );
++        if group == Some(REQUIRED_KEY_EXCHANGE_GROUP) {
++            tracing::debug!(
++                peer = %peer_id,
++                key_exchange_group = ?group,
++                "QUIC handshake complete"
++            );
++        } else {
++            tracing::warn!(
++                peer = %peer_id,
++                key_exchange_group = ?group,
++                "QUIC handshake negotiated a non post-quantum key exchange group"
++            );
++        }
 +    }
 +
 +    /// The key exchange group the TLS handshake negotiated, read from quinn's
@@ -437,10 +446,10 @@ index b0e52410e1e338905f0aa156523191d8849d8d64..023c3da83d2156bf752da143e3422b5f
          let peer_id = Self::remote_peer_id(&connection)?;
 +        let group = Self::negotiated_key_exchange_group(&connection);
 +        self.key_exchange.observe(&peer_id, group);
++        Self::report_key_exchange(&peer_id, group);
 +        if self.key_exchange.require_post_quantum {
 +            Self::enforce_post_quantum_key_exchange(&connection, group)?;
 +        }
-+        Self::report_key_exchange(&peer_id, group);
          let muxer = Connection::new(connection);
          Poll::Ready(Ok((peer_id, muxer)))
      }

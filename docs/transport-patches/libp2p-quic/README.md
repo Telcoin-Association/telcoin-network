@@ -223,10 +223,16 @@ The node reads the key exchange group of every completed QUIC handshake, inbound
 and outbound, from the rustls handshake data that the carried `quinn-proto`
 patch exposes as `negotiated_key_exchange_group`. The transport reports the
 group on the `tn_network.key_exchange_negotiated_total{network, group}` counter
-and in its `QUIC handshake complete` log line. The expected value is
-`X25519MLKEM768`. `X25519`, `secp256r1`, `secp384r1` or `none` mean that the
-peer negotiated a classical group, which a harvest-now, decrypt-later attacker
-can break later.
+and in its log line: `QUIC handshake complete` at `debug` for the hybrid group,
+`QUIC handshake negotiated a non post-quantum key exchange group` at `warn` for
+any other outcome, so the `warn` lines list the peers that downgraded. The
+expected value is `X25519MLKEM768`. `X25519`, `secp256r1` and `secp384r1` are
+classical groups, which a harvest-now, decrypt-later attacker can break later.
+`other` means a group outside those four. `none` means that quinn exposed no
+rustls handshake data for the connection; the transport always uses rustls, so
+a `none` count points at a transport bug, not at a peer. The six series
+register at zero when the node starts, so a dashboard shows every group from
+the first scrape.
 
 The `require_post_quantum_key_exchange` key of the node's QUIC config refuses
 every connection whose handshake negotiated another group. The transport sends
@@ -234,14 +240,17 @@ every connection whose handshake negotiated another group. The transport sends
 `post-quantum key exchange required`, and the handshake fails with
 `KeyExchangeDowngrade`. The key defaults to `false`. Rollout: deploy with the
 default, watch the counter until every peer reports `X25519MLKEM768`, then set
-the key to `true` on every node. A peer on an older release still offers the
-hybrid group first, so it keeps connecting under the strict policy. Only a peer
-whose TLS stack has no ML-KEM is refused.
+the key to `true` on every node. A peer on `v0.15.0-adiri` or a later release
+offers the hybrid group first, so it keeps connecting under the strict policy.
+Only a peer whose TLS stack has no ML-KEM is refused.
 
 The check runs after the TLS handshake. A classical-only peer spends one
 handshake before the node refuses it, and it cannot read or write application
-data. rustls resumes sessions in `psk_dhe_ke` mode only, so a resumed
-connection reports the group of its own fresh key share. The libp2p TLS client
+data. rustls resumes sessions in `psk_dhe_ke` mode only: the client offers
+`PSK_DHE_KE` and nothing else (`rustls` 0.23.46 `src/client/hs.rs:324-327`,
+encoded at `src/msgs/handshake.rs:655-656`) and the server declines resumption
+without it (`src/server/tls13.rs:342-351`), so a resumed connection reports
+the group of its own fresh key share. The libp2p TLS client
 config still offers the classical groups after the hybrid group. Removing them
 from the offer is the follow-up of issue #1941 (option a).
 

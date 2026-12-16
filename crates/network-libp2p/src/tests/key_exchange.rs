@@ -4,6 +4,7 @@
 //! whose TLS stack offers X25519 alone is refused under the strict policy, with the
 //! application close code `0x4b58`, and is recorded as a downgrade under the default policy.
 
+use crate::{consensus::key_exchange_wiring, metrics::SwarmMetrics, types::NetworkType};
 use assert_matches::assert_matches;
 use futures::{future::poll_fn, StreamExt as _};
 use libp2p::{
@@ -16,6 +17,7 @@ use libp2p::{
     quic::{tokio::Transport as QuicTransport, Config as QuicTransportConfig, Error as QuicError},
     Multiaddr, PeerId,
 };
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use parking_lot::Mutex;
 use rustls::{
     client::{
@@ -26,6 +28,7 @@ use rustls::{
     DigitallySignedStruct, NamedGroup, SignatureScheme,
 };
 use std::{net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use tn_config::QuicConfig;
 
 /// Upper bound on the time one test waits to converge.
 const WAIT: Duration = Duration::from_secs(20);
@@ -265,5 +268,35 @@ async fn lenient_mode_records_classical_only_downgrade() -> eyre::Result<()> {
         [(client_key.public().to_peer_id(), Some(NamedGroup::X25519))]
     );
     server.abort();
+    Ok(())
+}
+
+/// The node copies the strict switch into the transport config and installs the observer that
+/// counts every handshake. Losing either line would make strict mode a silent no-op.
+#[test]
+fn node_wiring_copies_strict_switch_and_installs_observer() -> eyre::Result<()> {
+    let quic_config =
+        QuicConfig { require_post_quantum_key_exchange: true, ..QuicConfig::default() };
+    let recorder = DebuggingRecorder::new();
+    let config = metrics::with_local_recorder(&recorder, || {
+        let metrics = SwarmMetrics::new_for(&NetworkType::Worker(2));
+        let transport = QuicTransportConfig::new(&Keypair::generate_ed25519());
+        key_exchange_wiring(&quic_config, metrics, transport)
+    });
+    assert!(config.require_post_quantum_key_exchange);
+    let observer = config
+        .key_exchange_observer
+        .ok_or_else(|| eyre::eyre!("no key exchange observer installed"))?;
+    observer(&PeerId::random(), Some(NamedGroup::X25519));
+    let counted =
+        recorder.snapshotter().snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
+            let x25519_series = key.key().name() == "tn_network.key_exchange_negotiated_total"
+                && key
+                    .key()
+                    .labels()
+                    .any(|label| label.key() == "group" && label.value() == "X25519");
+            x25519_series.then_some(value)
+        });
+    assert!(matches!(counted, Some(DebugValue::Counter(1))), "{counted:?}");
     Ok(())
 }

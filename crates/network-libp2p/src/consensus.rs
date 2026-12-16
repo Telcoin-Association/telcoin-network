@@ -10,7 +10,7 @@ use crate::{
     kad::{identical_refresh, node_record_key, KadStore},
     metrics::{
         ConnectionLimitReason, HandshakeDirection, InboundFailureOutcome, InboundRejection,
-        OutboundRequestOutcome, PeerManagerMetrics, SwarmMetrics,
+        KeyExchangeGroup, OutboundRequestOutcome, PeerManagerMetrics, SwarmMetrics,
     },
     peers::{self, LoadPenalty, LookupClass, PeerEvent, PeerManager, Penalty, PutRecordRate},
     quic_incoming::QuicIncomingLimits,
@@ -431,23 +431,27 @@ fn established_connection_bounds(budget: Option<SwarmNetworkBudget>) -> (u32, u3
 /// The transport reports every handshake, inbound and outbound, before its post-quantum
 /// policy decides whether the connection stays open. A classical group that strict mode then
 /// refuses still counts, so the metric shows what peers offer, not only what the node keeps.
-/// `None` means quinn exposed no handshake data for the connection.
-fn observe_key_exchange(metrics: &SwarmMetrics, peer: &PeerId, group: Option<rustls::NamedGroup>) {
-    let label = key_exchange_label(group);
-    trace_key_exchange(peer, &label);
-    metrics.record_key_exchange_group(&label);
+/// The label comes from [`KeyExchangeGroup`]: `none` means quinn exposed no handshake data,
+/// `other` means a group outside the four named ones. The transport logs the peer itself.
+fn observe_key_exchange(metrics: &SwarmMetrics, group: Option<rustls::NamedGroup>) {
+    metrics.record_key_exchange_group(KeyExchangeGroup::from(group));
 }
 
-/// The metric label of a negotiated key exchange group: the rustls `NamedGroup` debug name,
-/// or `none` when quinn exposed no handshake data.
-fn key_exchange_label(group: Option<rustls::NamedGroup>) -> String {
-    group.map_or_else(|| "none".to_owned(), |group| format!("{group:?}"))
-}
-
-/// Trace one recorded key exchange. Kept out of [`observe_key_exchange`] so that the tracing
-/// expansion stays in one small function.
-fn trace_key_exchange(peer: &PeerId, label: &str) {
-    trace!(peer = %peer, group = %label, "QUIC key exchange recorded");
+/// Apply the node's key exchange policy to the QUIC transport config: copy the strict switch
+/// from `quic_config` and install the observer that counts every handshake in `metrics`. The
+/// wiring test in `tests/key_exchange.rs` pins both lines, because losing either one would
+/// make strict mode a silent no-op.
+pub(crate) fn key_exchange_wiring(
+    quic_config: &tn_config::QuicConfig,
+    metrics: SwarmMetrics,
+    mut config: libp2p::quic::Config,
+) -> libp2p::quic::Config {
+    config.require_post_quantum_key_exchange = quic_config.require_post_quantum_key_exchange;
+    config.key_exchange_observer =
+        Some(std::sync::Arc::new(move |_peer: &PeerId, group: Option<rustls::NamedGroup>| {
+            observe_key_exchange(&metrics, group)
+        }));
+    config
 }
 
 /// Custom network libp2p behaviour type for Telcoin Network.
@@ -983,19 +987,12 @@ where
             .with_quic_config(|config| {
                 let mut config = quic_config.apply_to(config);
                 config.inbound_accept_task = quic_config.inbound_accept_task.spawned_capacity();
-                config.require_post_quantum_key_exchange =
-                    quic_config.require_post_quantum_key_exchange;
                 quic_limits.apply(
                     &mut config,
                     network_config.quic_config().retry_unvalidated_incoming,
                     quic_stats,
                 );
-                config.key_exchange_observer = Some(std::sync::Arc::new(
-                    move |peer: &PeerId, group: Option<rustls::NamedGroup>| {
-                        observe_key_exchange(&key_exchange_metrics, peer, group)
-                    },
-                ));
-                config
+                key_exchange_wiring(&quic_config, key_exchange_metrics, config)
             })
             .with_behaviour(|_| behavior)
             .map_err(|_| NetworkError::BuildSwarm)?

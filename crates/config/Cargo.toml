@@ -24,7 +24,7 @@ serde_json = { workspace = true }
 # Use reth directly to avoid circular deps.
 reth-chainspec = { workspace = true }
 humantime-serde = { workspace = true }
-libp2p = { workspace = true, features = ["request-response", "kad", "quic", "tls"] }
+libp2p = { workspace = true, features = ["request-response", "kad", "quic"] }
 backoff = { workspace = true }
 bs58 = { workspace = true }
 
@@ -46,6 +46,8 @@ hex = { workspace = true }
 tempfile = { workspace = true }
 tn-types = { workspace = true, features = ["test-utils"] }
 # Pins the key exchange group order of the TLS client config the QUIC transport dials with.
+# `libp2p-tls` is a dev-dependency so that the runtime feature set of `libp2p` stays as it was.
+libp2p-tls = { workspace = true }
 rustls = { workspace = true }
 
 # `umask` for the key-permission tests, which run under a deliberately permissive umask so they fail
