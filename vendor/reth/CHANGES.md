@@ -3534,3 +3534,21 @@ cleanly; if it conflicts, take upstream's side for the files listed here.
   calling the original method instead, that test fails on the method changed; with either
   `trace_rawTransaction` resolving the block first, its order test fails on `block not found`.
   *Upstream*: no; upstream has no epoch base fee.
+
+- **TN-0212** — The mock pool simulator no longer rewinds a sender's nonce when it closes a nonce
+  gap. *Kind*: test.
+  *Files*: `crates/transaction-pool/src/test_utils/pool.rs` (`MockTransactionSimulator::next`, the
+  `FillNonceGap` arm).
+  *Why*: `test_random_scenarios` failed at random in `make attest` with `expected parked`. The
+  simulator records a gap `Q = N + 2` on `HigherNonce` and clears it only on `FillNonceGap`.
+  `OnchainNonce` steps for the same sender fill `N` and `N + 1`, so the pool promotes the queued
+  transaction at `Q`, and they keep advancing the tracked nonce past `Q`. When `FillNonceGap` then
+  picks that sender, its fill range is empty and the arm set the tracked nonce back to `Q + 1`,
+  below transactions the pool already holds as pending. The next `HigherNonce` inserted above
+  pending ancestors, the pool answered `Pending`, and the test panicked. The arm now keeps the
+  higher of the tracked nonce and `Q + 1`. *Can reach execution or storage*: no. Test utility
+  only.
+  *Tests*: `test_random_scenarios` run 300 times from the built test binary: 6 failures before
+  the change, 0 after; the crate's 236 lib tests pass. Mutation-checked: the unchanged arm is the
+  mutant, and the 300-run loop fails on it.
+  *Upstream*: no; upstream's copy has the same arm at the pin (not checked past the pin).
