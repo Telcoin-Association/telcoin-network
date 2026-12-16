@@ -70,26 +70,18 @@ impl<T> LockedBox<T> {
         Self { storage: Storage::Heap(Box::new(value)) }
     }
 
-    /// Drop the value and clear its pages, returning their bytes as they are just before the
-    /// pages are unmapped. Runs the same steps as [`Drop`], so a test can check them.
+    /// Drop the box, returning the bytes of its pages as [`Drop`] leaves them just before it
+    /// unmaps them.
     ///
     /// # Panics
     ///
     /// If the value is on the heap, since its memory cannot be read once it is dropped.
     #[cfg(all(test, unix))]
     pub(crate) fn into_cleared_bytes(self) -> Vec<u8> {
-        let Storage::Mapped { value, len } = self.storage else {
-            panic!("the value is on the heap, not on pages of its own");
-        };
-        std::mem::forget(self);
-        // SAFETY: `value` is the live value on `len` bytes of pages this box owned, and `forget`
-        // above means nothing else drops it or unmaps them.
-        unsafe {
-            clear(value, len);
-            let bytes = std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), len).to_vec();
-            unmap(value.cast(), len);
-            bytes
-        }
+        let start = self.pages().expect("the value is on pages of its own").start;
+        WATCHED.set(Some((start, None)));
+        drop(self);
+        WATCHED.take().and_then(|(_, bytes)| bytes).expect("dropping the box released its pages")
     }
 
     /// The address range of the value's pages, or `None` if the value is on the heap.
@@ -130,12 +122,17 @@ impl<T> Drop for LockedBox<T> {
         if let Storage::Mapped { value, len } = self.storage {
             // SAFETY: `value` is the live value on `len` bytes of pages this box owns, and the box
             // is never used again.
-            unsafe {
-                clear(value, len);
-                unmap(value.cast(), len);
-            }
+            unsafe { release(value, len) };
         }
     }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// The start of the pages a test is watching, and their bytes as [`release`] leaves them just
+    /// before it unmaps them. Set by [`LockedBox::into_cleared_bytes`].
+    static WATCHED: std::cell::RefCell<Option<(usize, Option<Vec<u8>>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Set once the mapping warning has been logged.
@@ -151,14 +148,19 @@ static DONTDUMP_WARNED: AtomicBool = AtomicBool::new(false);
 /// Log `message` as a warning the first time `warned` is clear, and at debug after that, so a
 /// process that holds several keys warns once.
 ///
-/// Node startup reads the BLS key before tracing is set up, so the warning also goes to stderr,
-/// as the key loader's other warnings do.
+/// Node startup reads the BLS key before tracing is set up, so while no subscriber is installed
+/// the warning goes to stderr as well. Once one is, the warning is written once, through it.
 #[cfg(unix)]
 fn warn_once(warned: &AtomicBool, message: &str) {
     if warned.swap(true, Ordering::Relaxed) {
         tracing::debug!(target: "tn::config", "{message}");
-    } else {
-        tracing::warn!(target: "tn::config", "{message}");
+        return;
+    }
+    tracing::warn!(target: "tn::config", "{message}");
+    let subscribed = tracing::dispatcher::get_default(|dispatch| {
+        !dispatch.is::<tracing::subscriber::NoSubscriber>()
+    });
+    if !subscribed {
         eprintln!("WARNING: {message}");
     }
 }
@@ -226,6 +228,30 @@ fn protect_pages(pages: NonNull<libc::c_void>, len: usize) {
             ),
         );
     }
+}
+
+/// Drop the value in place, clear every byte of its pages, and unmap them: what [`Drop`] does for
+/// a value on pages of its own.
+///
+/// # Safety
+///
+/// `value` must be a live value on `len` bytes of pages from [`map_pages`] that nothing uses
+/// afterwards.
+#[cfg(unix)]
+unsafe fn release<T>(value: NonNull<T>, len: usize) {
+    // SAFETY: the caller's guarantees are the ones `clear` needs.
+    unsafe { clear(value, len) };
+    #[cfg(test)]
+    WATCHED.with_borrow_mut(|watched| {
+        let start = value.as_ptr() as usize;
+        if let Some((_, bytes)) = watched.as_mut().filter(|(watched, _)| *watched == start) {
+            // SAFETY: the pages are still mapped, and `clear` wrote every byte of them.
+            let cleared = unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), len) };
+            *bytes = Some(cleared.to_vec());
+        }
+    });
+    // SAFETY: the caller guarantees the mapping is ours, and nothing uses it after this.
+    unsafe { unmap(value.cast(), len) };
 }
 
 /// Drop the value in place, then clear every byte of its pages.
@@ -299,12 +325,49 @@ mod tests {
         assert!(bytes.iter().all(|byte| *byte == 0), "every byte of the pages is cleared");
     }
 
-    /// Dropping the box drops the value exactly as `into_cleared_bytes` does.
+    /// Dropping the box runs the value's own `Drop`.
     #[test]
     fn dropping_the_box_drops_the_value() {
         let dropped = Arc::new(AtomicBool::new(false));
         drop(LockedBox::new(DropFlag { dropped: dropped.clone(), bytes: [1; 64] }));
         assert!(dropped.load(Ordering::Relaxed));
+    }
+
+    /// A value aligned beyond the page size cannot start a page of its own, so it is kept on the
+    /// heap: reachable through the box at its alignment, and dropped with it.
+    #[test]
+    fn value_aligned_beyond_a_page_falls_back_to_the_heap() {
+        static DROPPED: AtomicBool = AtomicBool::new(false);
+
+        /// Aligned beyond any page size. It is zero-sized, so it takes no room on the heap.
+        #[repr(align(1048576))]
+        struct Overaligned;
+
+        impl Drop for Overaligned {
+            fn drop(&mut self) {
+                DROPPED.store(true, Ordering::Relaxed);
+            }
+        }
+
+        // Each stack frame that holds the value is aligned to 1 MiB, which a few nested frames
+        // turn into more than a test thread's default 2 MiB stack.
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| {
+                let boxed = LockedBox::new(Overaligned);
+                assert!(boxed.pages().is_none(), "the value is on the heap");
+                let address = std::ptr::from_ref::<Overaligned>(&*boxed) as usize;
+                assert_eq!(
+                    address % std::mem::align_of::<Overaligned>(),
+                    0,
+                    "the value keeps its alignment"
+                );
+                drop(boxed);
+            })
+            .expect("spawn the test thread")
+            .join()
+            .expect("the test thread did not panic");
+        assert!(DROPPED.load(Ordering::Relaxed), "the value's own Drop ran");
     }
 
     /// Each value gets pages of its own, so locking one never covers another's data.
@@ -316,11 +379,42 @@ mod tests {
         assert!(first.end <= second.start || second.end <= first.start);
     }
 
-    /// On Linux the kernel reports the pages as locked (`lo`) and left out of core dumps (`dd`)
-    /// in `/proc/self/smaps`. Locking is checked only when `RLIMIT_MEMLOCK` leaves room for it.
+    /// On Linux the kernel reports the pages as left out of core dumps (`dd`) in
+    /// `/proc/self/smaps`, and as locked (`lo`) whenever the lock must have succeeded.
+    ///
+    /// `mlock` fails only for want of room under `RLIMIT_MEMLOCK`, and `CAP_IPC_LOCK` lifts that
+    /// limit. Root usually holds the capability, but a container may drop it, so the test reads
+    /// the process's effective set rather than its user id. Under nextest each test has a
+    /// process of its own, so the room read before the box is made is all the box's; under
+    /// `cargo test` other tests' boxes can use it up in the meantime, so the check then needs a
+    /// room of 1 MiB.
     #[cfg(target_os = "linux")]
     #[test]
     fn pages_are_locked_and_left_out_of_core_dumps() {
+        /// The capability that exempts `mlock` from `RLIMIT_MEMLOCK` (`linux/capability.h`).
+        const CAP_IPC_LOCK: u32 = 14;
+        // a field of `/proc/self/status`, such as `VmLck` or `CapEff`
+        let status_field = |name: &str| {
+            let status = std::fs::read_to_string("/proc/self/status").expect("read status");
+            status
+                .lines()
+                .find_map(|line| {
+                    Some(line.strip_prefix(name)?.strip_prefix(':')?.trim().to_owned())
+                })
+                .unwrap_or_else(|| panic!("/proc/self/status has a {name} line"))
+        };
+        let caps = u64::from_str_radix(&status_field("CapEff"), 16).expect("CapEff is hex");
+        let locked_kib: u64 = status_field("VmLck")
+            .strip_suffix(" kB")
+            .and_then(|kib| kib.parse().ok())
+            .expect("VmLck is in kB");
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `getrlimit` writes only to `limit`.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) }, 0);
+        let room = limit.rlim_cur.saturating_sub(locked_kib * 1024);
+        let process_per_test =
+            std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test");
+
         let locked = LockedBox::new([7_u8; 32]);
         let pages = locked.pages().unwrap();
 
@@ -344,10 +438,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(flags.contains(&"dd"), "left out of core dumps: {flags:?}");
 
-        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        // SAFETY: `getrlimit` writes only to `limit`.
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) }, 0);
-        if limit.rlim_cur == libc::RLIM_INFINITY || limit.rlim_cur >= 1 << 20 {
+        let needed = if process_per_test { pages.len() as u64 } else { 1 << 20 };
+        let must_lock = caps & (1 << CAP_IPC_LOCK) != 0
+            || limit.rlim_cur == libc::RLIM_INFINITY
+            || room >= needed;
+        if must_lock {
             assert!(flags.contains(&"lo"), "locked: {flags:?}");
         }
     }

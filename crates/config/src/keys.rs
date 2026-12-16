@@ -296,6 +296,14 @@ fn wrapped_keyfile_digest(contents: &str) -> [u8; 32] {
 /// Kept in a [`LockedBox`]: on pages of its own, locked into RAM and left out of core dumps, and
 /// cleared when the last [`KeyConfig`] drops (issue #1732). Both keypairs store their secrets
 /// inline (blst's scalar and ed25519-dalek's `SigningKey`), so the secrets are on those pages.
+///
+/// Only those two keys are. Other copies of key material are in ordinary memory, kept out of core
+/// dumps by the process-wide settings (`harden_process` in the CLI) but not out of swap:
+/// - the worker keypairs, which [`KeyConfig::worker_network_keypair`] derives on each call and
+///   returns by value;
+/// - the network layer's own copies of every network keypair: the swarm's identity, gossipsub's
+///   message signer and the keypair that co-signs the node record;
+/// - short-lived copies made while the key is read or a network key is derived.
 struct KeyConfigInner {
     /// DO NOT expose the private key to other code. Tests provide their own primary key.
     /// Use the BlsSigner trait for signing for the primary.
@@ -801,6 +809,9 @@ impl KeyConfig {
     /// keeps worker 0's PeerId stable for deployed nodes: that network identity is advertised
     /// on-chain and cached in peers' kad stores, so it must not change. Worker ids above 0
     /// append the id to the seed to get a distinct keypair per swarm.
+    ///
+    /// The keypair is derived on each call and returned in ordinary memory. Unlike the primary
+    /// network keypair, it is not kept on the key holder's locked pages.
     pub fn worker_network_keypair(&self, worker_id: WorkerId) -> NetworkKeypair {
         if worker_id == 0 {
             Self::generate_network_keypair(
@@ -839,12 +850,17 @@ impl KeyConfig {
     /// Derive a NetworkKeypair from a BLS signature, seed string and [DefaultHashFunction].
     /// This is deterministic for a given keypair and seed_str.
     ///
-    /// The signature over the seed determines the network secret, so the copies of it and of the
-    /// secret that this function owns are cleared before it returns (issue #1732).
+    /// The signature over the seed determines the network secret, so this function clears the
+    /// copies it holds before it returns (issue #1732): the signature, its serialized bytes, the
+    /// hasher and output reader that held them, and the secret. blst's signing code leaves its own
+    /// working copies on the stack, out of this function's reach. Like the rest of the stack they
+    /// are kept out of core dumps by the process-wide settings, but not out of swap.
     fn generate_network_keypair(primary_keypair: &BlsKeypair, seed_str: &str) -> NetworkKeypair {
-        let signature = Zeroizing::new(primary_keypair.sign(seed_str.as_bytes()).to_bytes());
+        let mut signature = primary_keypair.sign(seed_str.as_bytes());
+        let serialized = Zeroizing::new(signature.to_bytes());
+        signature.zeroize();
         let mut hasher = DefaultHashFunction::new();
-        hasher.update(signature.as_slice());
+        hasher.update(serialized.as_slice());
         // The first 32 bytes of the extended output are the hash `finalize` returns. Reading them
         // straight into a cleared buffer leaves no uncleared copy of the secret.
         let mut secret = Zeroizing::new([0_u8; 32]);
@@ -1408,31 +1424,82 @@ mod tests {
         );
     }
 
-    /// Pin the network key derivation to known answers, recorded from the derivation before it
-    /// cleared its intermediate copies (issue #1732). Network public keys are advertised peer
-    /// identities, so a change in the derivation would change every node's PeerIds.
+    /// Pin the network public keys a node advertises to known answers recorded on main (issue
+    /// #1732). They are read through `KeyConfig`'s own accessors, so a change to the derivation,
+    /// to the default seeds or to the worker seed format fails the test. Network public keys are
+    /// peer identities, so any such change would change every node's PeerIds.
+    ///
+    /// Each key is also derived as main derives it, from the first 32 bytes of blake3's
+    /// `finalize`, so the extended-output read the derivation now uses is checked against it
+    /// rather than assumed.
     #[test]
     fn network_keypair_derivation_known_answers() {
-        let keypair = BlsKeypair::from_bytes(&[0x2a_u8; 32]).expect("valid scalar");
-        for (seed, expected) in [
+        let bls = BlsKeypair::from_bytes(&[0x2a_u8; 32]).expect("valid scalar");
+        let derive_as_on_main = |seed: &str| -> NetworkPublicKey {
+            let mut hasher = DefaultHashFunction::new();
+            hasher.update(&bls.sign(seed.as_bytes()).to_bytes());
+            let hash = hasher.finalize();
+            NetworkKeypair::ed25519_from_bytes(hash.as_bytes()[0..32].to_vec())
+                .expect("valid ed25519 secret")
+                .public()
+                .into()
+        };
+        let ed25519_hex = |key: NetworkPublicKey| {
+            let key = libp2p::identity::PublicKey::from(key)
+                .try_into_ed25519()
+                .expect("network keys are ed25519");
+            hex::encode(key.to_bytes())
+        };
+
+        let config = KeyConfig::new_with_testing_key(bls.copy());
+        for (name, key, seed, expected) in [
             (
+                "primary",
+                config.primary_network_public_key(),
                 "primary network keypair",
                 "c05d3bf6a02e31d1d6b13fb45e31dbfe91b3aa3826e2b4ef04407b7ab2a08bbd",
             ),
             (
+                "worker 0",
+                config.worker_network_public_key(0),
                 "worker network keypair",
                 "1014dad17897bfb7de0d4f0f08fde72277ab2caa302dbf83cebc33415cc74553",
             ),
             (
+                "worker 1",
+                config.worker_network_public_key(1),
                 "worker network keypair 1",
                 "d81d165f3c95c5c37a825f45ff3b01643dc6f11bd7c1007e128d052f5521adc5",
             ),
         ] {
-            let network: libp2p::identity::ed25519::Keypair =
-                KeyConfig::generate_network_keypair(&keypair, seed)
-                    .try_into()
-                    .expect("network keypairs are ed25519");
-            assert_eq!(hex::encode(network.public().to_bytes()), expected, "seed {seed:?}");
+            assert_eq!(key, derive_as_on_main(seed), "the {name} key derives as on main");
+            assert_eq!(ed25519_hex(key), expected, "the {name} key");
+        }
+    }
+
+    /// The seeds `generate_and_save` writes to disk are the defaults that
+    /// `network_keypair_derivation_known_answers` pins: a generated key, as saved and as read
+    /// back, gets the same network keys as the testing constructor gives the same BLS key.
+    #[test]
+    fn saved_seeds_are_the_pinned_defaults() {
+        let tmp_dir = TempDir::new().expect("tmp dir");
+        let datadir = tmp_dir.path().to_path_buf();
+        let saved = KeyConfig::generate_and_save(&datadir, None).expect("generate the key");
+        let read = KeyConfig::read_config(&datadir, None).expect("read the key back");
+        let testing = KeyConfig::new_with_testing_key(read.inner.primary_keypair.copy());
+        for (name, config) in [("saved", &saved), ("read back", &read)] {
+            assert_eq!(
+                config.primary_network_public_key(),
+                testing.primary_network_public_key(),
+                "{name}: primary"
+            );
+            for worker in [0, 1] {
+                assert_eq!(
+                    config.worker_network_public_key(worker),
+                    testing.worker_network_public_key(worker),
+                    "{name}: worker {worker}"
+                );
+            }
         }
     }
 

@@ -47,7 +47,8 @@ mod tests {
     /// not dumpable. Hardening twice is harmless.
     ///
     /// This changes the test process itself. nextest runs each test in a process of its own, and
-    /// nothing else in this crate needs core dumps or ptrace.
+    /// nothing else in this crate needs core dumps or ptrace; the Makefile's `test-cargo` note
+    /// lists it for single-process runs.
     #[test]
     fn hardening_disables_core_dumps() {
         harden_process();
