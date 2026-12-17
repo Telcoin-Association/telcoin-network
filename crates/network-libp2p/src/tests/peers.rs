@@ -5,6 +5,7 @@ use crate::{
     common::{create_multiaddr, random_ip_addr},
     peers::PeerExchangeKey,
 };
+use assert_matches::assert_matches;
 use libp2p::PeerId;
 use rand::{rngs::StdRng, Rng as _, SeedableRng as _};
 use std::{
@@ -2329,4 +2330,207 @@ fn test_update_committees_invariants_under_random_committees() {
 
         prev_union = union;
     }
+}
+
+/// The status a record is in when a banned reputation is carried onto it by a merge.
+#[derive(Debug, Clone, Copy)]
+enum CarriedOnto {
+    Connected,
+    Dialing,
+    ClosingWithoutBan,
+    Disconnected,
+    /// Another key's record that never connected.
+    Unknown,
+}
+
+/// `ban_carried_reputation` starts or completes the ban of every status a merge can carry a
+/// banned reputation onto, moves the record between the status counters once, and does nothing
+/// when called again (issue #1938).
+#[test]
+fn test_ban_carried_reputation_by_status() {
+    let ip1: IpAddr = "10.0.38.1".parse().expect("ip");
+    let ip2: IpAddr = "10.0.38.2".parse().expect("ip");
+    let connect = |peers: &mut AllPeers, peer: &PeerId, ip: IpAddr| {
+        peers.update_connection_status(
+            peer,
+            NewConnectionStatus::Connected {
+                multiaddr: create_multiaddr(Some(ip)),
+                direction: ConnectionDirection::Incoming,
+            },
+        )
+    };
+    for onto in [
+        CarriedOnto::Connected,
+        CarriedOnto::Dialing,
+        CarriedOnto::ClosingWithoutBan,
+        CarriedOnto::Disconnected,
+        CarriedOnto::Unknown,
+    ] {
+        let mut peers = create_all_peers(None);
+        let mut rng = StdRng::from_seed([38; 32]);
+        let bls = *BlsKeypair::generate(&mut rng).public();
+        let net1: NetworkPublicKey = NetworkKeypair::generate_ed25519().public().into();
+        let net2: NetworkPublicKey = NetworkKeypair::generate_ed25519().public().into();
+        let p1: PeerId = net1.clone().into();
+        let p2: PeerId = net2.clone().into();
+
+        // the key is banned under `p1`
+        peers.upsert_peer(bls, net1, Vec::new());
+        connect(&mut peers, &p1, ip1);
+        let _ = peers.process_penalty(&p1, Penalty::Fatal);
+        let _ = peers.register_disconnected(&p1);
+        assert_eq!(peers.banned_peers.total(), 1, "{onto:?}");
+
+        match onto {
+            CarriedOnto::Connected => {
+                connect(&mut peers, &p2, ip2);
+            }
+            CarriedOnto::Dialing => {
+                peers.update_connection_status(&p2, NewConnectionStatus::Dialing);
+            }
+            CarriedOnto::ClosingWithoutBan => {
+                connect(&mut peers, &p2, ip2);
+                peers.update_connection_status(
+                    &p2,
+                    NewConnectionStatus::Disconnecting { banned: false },
+                );
+            }
+            CarriedOnto::Disconnected => {
+                connect(&mut peers, &p2, ip2);
+                let _ = peers.register_disconnected(&p2);
+            }
+            CarriedOnto::Unknown => {
+                let other = *BlsKeypair::generate(&mut rng).public();
+                peers.upsert_peer(other, net2.clone(), Vec::new());
+            }
+        }
+        let disconnected_before = peers.disconnected_peers;
+
+        // the merge releases the ban's count and carries the banned reputation onto `p2`
+        assert!(peers.upsert_peer(bls, net2, Vec::new()).is_none(), "{onto:?}");
+        assert_eq!(peers.banned_peers.total(), 0, "{onto:?}: the displaced count is released");
+        assert!(peers.get_peer(&p2).expect("promoted record").reputation().banned(), "{onto:?}");
+
+        let action = peers.ban_carried_reputation(&p2);
+        let status = *peers.get_peer(&p2).expect("promoted record").connection_status();
+        match onto {
+            CarriedOnto::Connected | CarriedOnto::Dialing => {
+                assert!(matches!(action, PeerAction::Disconnect), "{onto:?}: {action:?}");
+                assert_matches!(status, ConnectionStatus::Disconnecting { banned: true });
+            }
+            CarriedOnto::ClosingWithoutBan => {
+                assert!(matches!(action, PeerAction::NoAction), "{onto:?}: {action:?}");
+                assert_matches!(status, ConnectionStatus::Disconnecting { banned: true });
+            }
+            CarriedOnto::Disconnected | CarriedOnto::Unknown => {
+                assert!(matches!(action, PeerAction::Ban(_)), "{onto:?}: {action:?}");
+                assert_matches!(status, ConnectionStatus::Banned { .. });
+            }
+        }
+        if matches!(
+            onto,
+            CarriedOnto::Connected | CarriedOnto::Dialing | CarriedOnto::ClosingWithoutBan
+        ) {
+            // the open connection completes the ban when it closes
+            assert_eq!(peers.banned_peers.total(), 0, "{onto:?}");
+            let (action, _) = peers.register_disconnected(&p2);
+            assert!(matches!(action, PeerAction::Ban(_)), "{onto:?}: {action:?}");
+            assert_matches!(
+                peers.get_peer(&p2).expect("promoted record").connection_status(),
+                ConnectionStatus::Banned { .. }
+            );
+        }
+        // the record is counted as banned once, and left the disconnected count if it was in it
+        let expected_disconnected = match onto {
+            CarriedOnto::Disconnected => disconnected_before - 1,
+            _ => disconnected_before,
+        };
+        assert_eq!(peers.banned_peers.total(), 1, "{onto:?}");
+        assert_eq!(peers.disconnected_peers, expected_disconnected, "{onto:?}");
+
+        // calling it again changes nothing
+        assert!(matches!(peers.ban_carried_reputation(&p2), PeerAction::NoAction), "{onto:?}");
+        assert_eq!(peers.banned_peers.total(), 1, "{onto:?}");
+        assert_eq!(peers.disconnected_peers, expected_disconnected, "{onto:?}");
+
+        // `p1`'s IP is counted once: alone it is not banned, and one more banned peer bans it
+        assert!(!peers.ip_banned(&ip1), "{onto:?}: p1's IP is counted twice");
+        let neighbor = PeerId::random();
+        connect(&mut peers, &neighbor, ip1);
+        let _ = peers.process_penalty(&neighbor, Penalty::Fatal);
+        let _ = peers.register_disconnected(&neighbor);
+        assert!(peers.ip_banned(&ip1), "{onto:?}: p1's IP is not counted");
+    }
+}
+
+/// An ordinary disconnect of a connection whose ban is pending, such as the answer to a
+/// peer-exchange request, keeps the ban pending, so the ban completes when the connection
+/// closes.
+#[test]
+fn test_disconnect_keeps_pending_ban() {
+    let mut peers = create_all_peers(None);
+    let peer = PeerId::random();
+    let ip: IpAddr = "10.0.38.3".parse().expect("ip");
+    peers.update_connection_status(
+        &peer,
+        NewConnectionStatus::Connected {
+            multiaddr: create_multiaddr(Some(ip)),
+            direction: ConnectionDirection::Incoming,
+        },
+    );
+    assert!(matches!(peers.process_penalty(&peer, Penalty::Fatal), PeerAction::Disconnect));
+
+    let action =
+        peers.update_connection_status(&peer, NewConnectionStatus::Disconnecting { banned: false });
+    assert!(matches!(action, PeerAction::NoAction), "{action:?}");
+    assert_matches!(
+        peers.get_peer(&peer).expect("record").connection_status(),
+        ConnectionStatus::Disconnecting { banned: true }
+    );
+
+    let (action, _) = peers.register_disconnected(&peer);
+    assert!(matches!(action, PeerAction::Ban(_)), "{action:?}");
+    assert_matches!(
+        peers.get_peer(&peer).expect("record").connection_status(),
+        ConnectionStatus::Banned { .. }
+    );
+    assert_eq!(peers.banned_peers.total(), 1);
+    assert_eq!(peers.disconnected_peers, 0);
+}
+
+/// An ordinary disconnect of a `Banned` record leaves its status and its counts alone, so the
+/// unban later releases exactly what the ban counted.
+#[test]
+fn test_disconnect_leaves_banned_record_alone() {
+    let mut peers = create_all_peers(None);
+    let peer = PeerId::random();
+    let ip: IpAddr = "10.0.38.4".parse().expect("ip");
+    peers.update_connection_status(
+        &peer,
+        NewConnectionStatus::Connected {
+            multiaddr: create_multiaddr(Some(ip)),
+            direction: ConnectionDirection::Incoming,
+        },
+    );
+    let _ = peers.process_penalty(&peer, Penalty::Fatal);
+    let _ = peers.register_disconnected(&peer);
+    assert_eq!(peers.banned_peers.total(), 1);
+
+    let action =
+        peers.update_connection_status(&peer, NewConnectionStatus::Disconnecting { banned: false });
+    assert!(matches!(action, PeerAction::NoAction), "{action:?}");
+    let _ = peers.register_disconnected(&peer);
+    assert_matches!(
+        peers.get_peer(&peer).expect("record").connection_status(),
+        ConnectionStatus::Banned { .. }
+    );
+    assert_eq!(peers.banned_peers.total(), 1);
+    assert_eq!(peers.disconnected_peers, 0);
+    assert!(matches!(peers.ban_carried_reputation(&peer), PeerAction::NoAction));
+    assert_eq!(peers.banned_peers.total(), 1, "the ban is not counted twice");
+
+    let _ = peers.update_connection_status(&peer, NewConnectionStatus::Unbanned);
+    assert_eq!(peers.banned_peers.total(), 0);
+    assert!(peers.banned_peers.banned_ips().is_empty());
+    assert_eq!(peers.disconnected_peers, 1);
 }

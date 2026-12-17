@@ -1208,8 +1208,10 @@ where
             return None;
         }
 
-        // verify publisher matches the network public key in the record
-        // this prevents replay attacks where malicious nodes republish outdated records
+        // require the publisher field to name the record's own network key. The sender sets this
+        // field, so the check only refuses a record that claims another publisher. It does not
+        // stop a replayed record: the peer manager refuses an outdated one by its timestamp, a
+        // check it skips while the key's cached entry is still an operator stub
         let expected_peer_id: PeerId = node_record.info.pubkey.clone().into();
         if record.publisher != Some(expected_peer_id) {
             bounded_warn!(Record,
