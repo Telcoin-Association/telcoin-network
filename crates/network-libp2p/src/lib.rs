@@ -71,6 +71,9 @@ pub(crate) mod common;
 #[path = "tests/fixture_tests.rs"]
 mod fixture_tests;
 #[cfg(test)]
+#[path = "tests/key_exchange.rs"]
+mod key_exchange;
+#[cfg(test)]
 #[path = "tests/quic_retry.rs"]
 mod quic_retry;
 

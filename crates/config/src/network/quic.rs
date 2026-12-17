@@ -53,6 +53,14 @@ pub struct QuicConfig {
     /// Default [`InboundAcceptTask::Inline`]. The spawned mode is a measurement prototype
     /// for issue #1741 and not a production setting.
     pub inbound_accept_task: InboundAcceptTask,
+    /// Refuse every QUIC connection, inbound and outbound, whose TLS handshake did not
+    /// negotiate the X25519MLKEM768 hybrid key exchange group. The node reports the group
+    /// of every handshake through the `tn_network.key_exchange_negotiated_total` metric
+    /// whether or not this is set.
+    ///
+    /// Default `false`: observe first, then set `true` once every peer reports the hybrid
+    /// group. See `docs/transport-patches/libp2p-quic/README.md` for the rollout.
+    pub require_post_quantum_key_exchange: bool,
 }
 
 /// Default ceiling on concurrent incoming bidirectional streams per connection.
@@ -92,6 +100,7 @@ impl Default for QuicConfig {
             max_connection_data: DEFAULT_MAX_CONNECTION_DATA,
             retry_unvalidated_incoming: true,
             inbound_accept_task: InboundAcceptTask::Inline,
+            require_post_quantum_key_exchange: false,
         }
     }
 }
@@ -99,8 +108,9 @@ impl Default for QuicConfig {
 impl QuicConfig {
     /// Apply the shared transport settings while preserving libp2p's identity and other defaults.
     ///
-    /// The node applies its incoming connection policy and its inbound accept task separately
-    /// because the release fixtures use transports without those APIs.
+    /// The node applies its incoming connection policy, its inbound accept task and its
+    /// post-quantum key exchange requirement separately because the release fixtures use
+    /// transports without those APIs.
     pub fn apply_to(&self, mut config: libp2p::quic::Config) -> libp2p::quic::Config {
         config.handshake_timeout = self.handshake_timeout;
         config.max_idle_timeout = self.max_idle_timeout;
@@ -140,6 +150,12 @@ mod tests {
         assert_eq!(config.max_concurrent_stream_limit, settings.max_concurrent_stream_limit);
         assert_eq!(config.max_stream_data, settings.max_stream_data);
         assert_eq!(config.max_connection_data, settings.max_connection_data);
+    }
+
+    /// The shipped default observes the negotiated group and refuses nothing.
+    #[test]
+    fn post_quantum_key_exchange_is_not_required_by_default() {
+        assert!(!QuicConfig::default().require_post_quantum_key_exchange);
     }
 
     /// The shipped default keeps the inline path.

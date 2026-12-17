@@ -10,7 +10,7 @@ use crate::{
     kad::{identical_refresh, node_record_key, KadStore},
     metrics::{
         ConnectionLimitReason, HandshakeDirection, InboundFailureOutcome, InboundRejection,
-        OutboundRequestOutcome, PeerManagerMetrics, SwarmMetrics,
+        KeyExchangeGroup, OutboundRequestOutcome, PeerManagerMetrics, SwarmMetrics,
     },
     peers::{self, LoadPenalty, LookupClass, PeerEvent, PeerManager, Penalty, PutRecordRate},
     quic_incoming::QuicIncomingLimits,
@@ -424,6 +424,34 @@ fn established_connection_bounds(budget: Option<SwarmNetworkBudget>) -> (u32, u3
     budget.map_or((MAX_ESTABLISHED_CONNECTIONS_PER_PEER, MAX_ESTABLISHED_CONNECTIONS), |budget| {
         (budget.connections_per_peer(), budget.connections())
     })
+}
+
+/// Count a completed QUIC handshake under the TLS key exchange group it negotiated.
+///
+/// The transport reports every handshake, inbound and outbound, before its post-quantum
+/// policy decides whether the connection stays open. A classical group that strict mode then
+/// refuses still counts, so the metric shows what peers offer, not only what the node keeps.
+/// The label comes from [`KeyExchangeGroup`]: `none` means quinn exposed no handshake data,
+/// `other` means a group outside the four named ones. The transport logs the peer itself.
+fn observe_key_exchange(metrics: &SwarmMetrics, group: Option<rustls::NamedGroup>) {
+    metrics.record_key_exchange_group(KeyExchangeGroup::from(group));
+}
+
+/// Apply the node's key exchange policy to the QUIC transport config: copy the strict switch
+/// from `quic_config` and install the observer that counts every handshake in `metrics`. The
+/// wiring test in `tests/key_exchange.rs` pins both lines, because losing either one would
+/// make strict mode a silent no-op.
+pub(crate) fn key_exchange_wiring(
+    quic_config: &tn_config::QuicConfig,
+    metrics: SwarmMetrics,
+    mut config: libp2p::quic::Config,
+) -> libp2p::quic::Config {
+    config.require_post_quantum_key_exchange = quic_config.require_post_quantum_key_exchange;
+    config.key_exchange_observer =
+        Some(std::sync::Arc::new(move |_peer: &PeerId, group: Option<rustls::NamedGroup>| {
+            observe_key_exchange(&metrics, group)
+        }));
+    config
 }
 
 /// Custom network libp2p behaviour type for Telcoin Network.
@@ -948,6 +976,10 @@ where
             MAX_ESTABLISHED_CONNECTIONS_PER_PEER,
         );
         let quic_stats = std::sync::Arc::clone(&quic_incoming);
+        // Built before the swarm so the QUIC transport can count the key exchange group of every
+        // handshake. The transport holds a clone, so the QUIC gauges live until the swarm drops.
+        let metrics = SwarmMetrics::new_for(&network_type).with_capacity(&quic_config, budget);
+        let key_exchange_metrics = metrics.clone();
 
         // create swarm
         let mut swarm = SwarmBuilder::with_existing_identity(keypair)
@@ -960,7 +992,7 @@ where
                     network_config.quic_config().retry_unvalidated_incoming,
                     quic_stats,
                 );
-                config
+                key_exchange_wiring(&quic_config, key_exchange_metrics, config)
             })
             .with_behaviour(|_| behavior)
             .map_err(|_| NetworkError::BuildSwarm)?
@@ -1032,7 +1064,7 @@ where
                 record_retry_interval,
             ),
             record_retry_interval,
-            metrics: SwarmMetrics::new_for(&network_type).with_capacity(&quic_config, budget),
+            metrics,
             serve_permits: ServePermits::new(&network_type, network_config.serve_budget()),
             inbound_denial_warning: InboundDenialWarning::default(),
             listener_error_log: ListenerErrorLog::default(),

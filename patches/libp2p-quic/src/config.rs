@@ -20,12 +20,19 @@
 
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
+use libp2p_identity::PeerId;
 use quinn::{
     MtuDiscoveryConfig, VarInt,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
+    rustls::NamedGroup,
 };
 
 use crate::incoming::IncomingStats;
+
+/// Observer of the key exchange group each TLS handshake negotiated. It is
+/// called with the remote peer and the group; `None` means that quinn exposed
+/// no rustls handshake data for the connection.
+pub type KeyExchangeObserver = Arc<dyn Fn(&PeerId, Option<NamedGroup>) + Send + Sync>;
 
 /// Config for the transport.
 #[derive(Clone)]
@@ -125,6 +132,22 @@ pub struct Config {
     /// A measurement prototype for telcoin-network issue #1741, not a production
     /// default.
     pub inbound_accept_task: Option<NonZeroUsize>,
+
+    /// Refuse every connection, inbound and outbound, whose TLS handshake did
+    /// not negotiate the X25519MLKEM768 hybrid key exchange group. Such a
+    /// connection is closed with an application error and its upgrade fails
+    /// with [`Error::KeyExchangeDowngrade`](crate::Error::KeyExchangeDowngrade).
+    ///
+    /// Default `false`: every negotiated group is accepted and only reported
+    /// through [`Config::key_exchange_observer`].
+    pub require_post_quantum_key_exchange: bool,
+
+    /// Called after every completed handshake, inbound and outbound, with the
+    /// remote peer and the negotiated key exchange group, before
+    /// [`Config::require_post_quantum_key_exchange`] applies.
+    ///
+    /// Default `None`.
+    pub key_exchange_observer: Option<KeyExchangeObserver>,
 }
 
 #[expect(deprecated)]
@@ -160,6 +183,8 @@ impl Config {
             max_incoming_outcomes_per_poll: 128,
             incoming_stats: Arc::new(IncomingStats::default()),
             inbound_accept_task: None,
+            require_post_quantum_key_exchange: false,
+            key_exchange_observer: None,
         }
     }
 
@@ -175,6 +200,43 @@ impl Config {
     pub fn disable_path_mtu_discovery(mut self) -> Self {
         self.mtu_discovery_config = None;
         self
+    }
+}
+
+/// How a transport treats the key exchange group a TLS handshake negotiated.
+/// Built once per transport from the [`Config`] and handed to every
+/// [`Connecting`](crate::Connecting) future.
+#[derive(Clone)]
+pub(crate) struct KeyExchangePolicy {
+    /// See [`Config::require_post_quantum_key_exchange`].
+    pub(crate) require_post_quantum: bool,
+    /// See [`Config::key_exchange_observer`].
+    observer: Option<KeyExchangeObserver>,
+}
+
+impl KeyExchangePolicy {
+    /// Copy the key exchange settings out of a transport [`Config`].
+    pub(crate) fn new(config: &Config) -> Self {
+        Self {
+            require_post_quantum: config.require_post_quantum_key_exchange,
+            observer: config.key_exchange_observer.clone(),
+        }
+    }
+
+    /// Report a negotiated group to the observer, when one is set.
+    pub(crate) fn observe(&self, peer_id: &PeerId, group: Option<NamedGroup>) {
+        self.observer
+            .iter()
+            .for_each(|observer| observer(peer_id, group));
+    }
+}
+
+impl std::fmt::Debug for KeyExchangePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyExchangePolicy")
+            .field("require_post_quantum", &self.require_post_quantum)
+            .field("observer", &self.observer.is_some())
+            .finish()
     }
 }
 
@@ -209,6 +271,8 @@ impl From<Config> for QuinnConfig {
             max_incoming_outcomes_per_poll: _,
             incoming_stats,
             inbound_accept_task: _,
+            require_post_quantum_key_exchange: _,
+            key_exchange_observer: _,
         } = config;
         let mut transport = quinn::TransportConfig::default();
         // Disable uni-directional streams.

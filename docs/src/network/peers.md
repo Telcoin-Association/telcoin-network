@@ -126,6 +126,14 @@ This lets a live endpoint connect after earlier endpoints go silent during an ad
 The effective peer-manager timeout is the greater of the configured `dial_timeout` and the outer transport timeout plus another 5 seconds, or at least 50 seconds by default.
 The heartbeat marks a peer still dialing past that bound disconnected, because dialing peers count against the inbound limit.
 
+## Post-quantum key exchange
+
+The `require_post_quantum_key_exchange` key of the QUIC config, default `false`, refuses every connection whose TLS handshake did not negotiate the `X25519MLKEM768` hybrid key exchange group.
+Each completed handshake counts in `tn_network.key_exchange_negotiated_total` under its `group` label, so watch that counter until every peer reports `X25519MLKEM768` before you enable the key.
+The six `group` series (`X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, `other`, `none`) register at zero when the node starts, so a missing series means a missing scrape, not a quiet group.
+The transport logs the hybrid at `debug` and any other outcome at `warn`, with the peer id.
+A refused handshake fails with `KeyExchangeDowngrade`, and the peer sees a `CONNECTION_CLOSE` with the application error code `0x4b58`.
+
 ## The heartbeat
 
 The heartbeat runs every 30 seconds and does all periodic maintenance.

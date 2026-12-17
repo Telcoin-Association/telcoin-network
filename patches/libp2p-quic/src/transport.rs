@@ -88,6 +88,8 @@ pub struct GenTransport<P: Provider> {
     incoming_policy: IncomingPolicy,
     /// See [`Config::inbound_accept_task`].
     inbound_accept_task: Option<NonZeroUsize>,
+    /// How to treat the key exchange group each handshake negotiates.
+    key_exchange_policy: crate::config::KeyExchangePolicy,
 }
 
 #[expect(deprecated)]
@@ -98,6 +100,7 @@ impl<P: Provider> GenTransport<P> {
         let support_draft_29 = config.support_draft_29;
         let incoming_policy = IncomingPolicy::new(&config);
         let inbound_accept_task = config.inbound_accept_task;
+        let key_exchange_policy = crate::config::KeyExchangePolicy::new(&config);
         let quinn_config = config.into();
         Self {
             listeners: SelectAll::new(),
@@ -109,6 +112,7 @@ impl<P: Provider> GenTransport<P> {
             hole_punch_attempts: Default::default(),
             incoming_policy,
             inbound_accept_task,
+            key_exchange_policy,
         }
     }
 
@@ -249,6 +253,7 @@ impl<P: Provider> Transport for GenTransport<P> {
             version,
             self.incoming_policy.clone(),
             self.inbound_accept_task,
+            self.key_exchange_policy.clone(),
         )?;
         self.listeners.push(listener);
 
@@ -308,6 +313,7 @@ impl<P: Provider> Transport for GenTransport<P> {
                     }
                 };
                 let handshake_timeout = self.handshake_timeout;
+                let key_exchange_policy = self.key_exchange_policy.clone();
                 let mut client_config = self.quinn_config.client_config.clone();
                 if version == ProtocolVersion::Draft29 {
                     client_config.version(0xff00_001d);
@@ -319,7 +325,7 @@ impl<P: Provider> Transport for GenTransport<P> {
                     let connecting = endpoint
                         .connect_with(client_config, socket_addr, "l")
                         .map_err(ConnectError)?;
-                    Connecting::new(connecting, handshake_timeout).await
+                    Connecting::new(connecting, handshake_timeout, key_exchange_policy).await
                 }))
             }
             (Endpoint::Listener, _) => {
@@ -594,6 +600,9 @@ struct Listener<P: Provider> {
 
     /// How to decide on incoming connection attempts.
     incoming_policy: IncomingPolicy,
+
+    /// How to treat the key exchange group each handshake negotiates.
+    key_exchange_policy: crate::config::KeyExchangePolicy,
 }
 
 impl<P: Provider> Listener<P> {
@@ -605,6 +614,7 @@ impl<P: Provider> Listener<P> {
         version: ProtocolVersion,
         incoming_policy: IncomingPolicy,
         inbound_accept_task: Option<NonZeroUsize>,
+        key_exchange_policy: crate::config::KeyExchangePolicy,
     ) -> Result<Self, Error> {
         let if_watcher;
         let pending_event;
@@ -641,6 +651,7 @@ impl<P: Provider> Listener<P> {
             close_listener_waker: None,
             listening_addresses,
             incoming_policy,
+            key_exchange_policy,
         })
     }
 
@@ -706,8 +717,12 @@ impl<P: Provider> Listener<P> {
         let send_back_addr = socketaddr_to_multiaddr(&remote_addr, self.version);
 
         TransportEvent::Incoming {
-            upgrade: Connecting::new(connecting, self.handshake_timeout)
-                .observe_incoming(&self.incoming_policy.stats),
+            upgrade: Connecting::new(
+                connecting,
+                self.handshake_timeout,
+                self.key_exchange_policy.clone(),
+            )
+            .observe_incoming(&self.incoming_policy.stats),
             local_addr,
             send_back_addr,
             listener_id: self.listener_id,

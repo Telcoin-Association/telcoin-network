@@ -143,7 +143,7 @@ Every labelled series in the twelve metrics modules was classified at the base o
 | `tn_batch_builder_*` (`worker`, `reason`) | `WorkerId`; `BlockSealError`, 8 arms | worker id, enum |
 | `tn_worker_*` (`worker`, `reason`, `source`, `tier`, `peer`) | `WorkerId`; `QuorumWaiterError` 6 arms (`Rpc` payload dropped), `ForwardDropReason`, `SyncShedReason`; `local` / `remote`; `PeerTier`, 2 arms; `peer` on the two batch request counters only: a current committee member's BLS key, else `other` | worker id, enum, static, committee key |
 | `tn_reth_*` (`reason`, `call`) | `InvalidTxSkipReason` 5 arms, `HandoffDropReason` 7 arms, `ForwardDropReason` 5 arms; `&'static str` literals | enum, static |
-| `tn_network_*` (`network`, `kind`, `class`, `outcome`, `reason`, `direction`, `severity`) | `primary` or `worker-{id}`; `ServiceClass` 6 arms, `InboundFailureOutcome` 5 arms, `ConnectionLimitReason` 7 arms, `InboundDenial` 4 arms, `ShedReason` 3 arms; literals | worker id, enum, static |
+| `tn_network_*` (`network`, `kind`, `class`, `outcome`, `reason`, `direction`, `severity`, `group`) | `primary` or `worker-{id}`; `ServiceClass` 6 arms, `InboundFailureOutcome` 5 arms, `ConnectionLimitReason` 7 arms, `InboundDenial` 4 arms, `ShedReason` 3 arms, `KeyExchangeGroup` 6 arms; literals | worker id, enum, static |
 | `tn_storage_write_failures_total` (`env`, `op`) | `&'static str` env constants; `WriteOp`, 6 arms | static, enum |
 | reth passthrough (`reth_*`) | reth's own labels, copied unchanged | reth |
 

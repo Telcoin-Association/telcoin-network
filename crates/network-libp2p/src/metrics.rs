@@ -783,6 +783,112 @@ impl<T> PerOutcome<T> {
     }
 }
 
+/// The TLS key exchange group a completed QUIC handshake negotiated, as the `group` label of
+/// `key_exchange_negotiated_total`. The label set is fixed here: a group outside the four named
+/// ones records as `other`, and absent handshake data records as `none`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyExchangeGroup {
+    /// The X25519 + ML-KEM-768 hybrid that the strict policy requires.
+    X25519Mlkem768,
+    /// Classical X25519.
+    X25519,
+    /// Classical NIST P-256.
+    Secp256r1,
+    /// Classical NIST P-384.
+    Secp384r1,
+    /// A group outside the four named ones.
+    Other,
+    /// quinn exposed no handshake data for the connection.
+    None,
+}
+
+impl KeyExchangeGroup {
+    /// Every label value, in the order the series register at zero.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::X25519Mlkem768,
+        Self::X25519,
+        Self::Secp256r1,
+        Self::Secp384r1,
+        Self::Other,
+        Self::None,
+    ];
+
+    /// The rustls groups that keep their own label. Every other group records as [`Self::Other`].
+    const NAMED: [(rustls::NamedGroup, Self); 4] = [
+        (rustls::NamedGroup::X25519MLKEM768, Self::X25519Mlkem768),
+        (rustls::NamedGroup::X25519, Self::X25519),
+        (rustls::NamedGroup::secp256r1, Self::Secp256r1),
+        (rustls::NamedGroup::secp384r1, Self::Secp384r1),
+    ];
+
+    /// The `group` label value.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::X25519Mlkem768 => "X25519MLKEM768",
+            Self::X25519 => "X25519",
+            Self::Secp256r1 => "secp256r1",
+            Self::Secp384r1 => "secp384r1",
+            Self::Other => "other",
+            Self::None => "none",
+        }
+    }
+}
+
+impl From<Option<rustls::NamedGroup>> for KeyExchangeGroup {
+    /// Absent handshake data is `none`; a named group keeps its label; any other group is `other`.
+    fn from(group: Option<rustls::NamedGroup>) -> Self {
+        group.map_or(Self::None, |negotiated| {
+            Self::NAMED
+                .iter()
+                .find(|(candidate, _)| *candidate == negotiated)
+                .map_or(Self::Other, |(_, label)| *label)
+        })
+    }
+}
+
+/// One pre-resolved metric handle per [`KeyExchangeGroup`].
+#[derive(Clone)]
+struct PerKeyExchangeGroup<T> {
+    /// The handle for [`KeyExchangeGroup::X25519Mlkem768`].
+    x25519_mlkem768: T,
+    /// The handle for [`KeyExchangeGroup::X25519`].
+    x25519: T,
+    /// The handle for [`KeyExchangeGroup::Secp256r1`].
+    secp256r1: T,
+    /// The handle for [`KeyExchangeGroup::Secp384r1`].
+    secp384r1: T,
+    /// The handle for [`KeyExchangeGroup::Other`].
+    other: T,
+    /// The handle for [`KeyExchangeGroup::None`].
+    none: T,
+}
+
+impl<T> PerKeyExchangeGroup<T> {
+    /// Resolve one handle per group with `resolve`.
+    fn new(resolve: impl Fn(KeyExchangeGroup) -> T) -> Self {
+        Self {
+            x25519_mlkem768: resolve(KeyExchangeGroup::X25519Mlkem768),
+            x25519: resolve(KeyExchangeGroup::X25519),
+            secp256r1: resolve(KeyExchangeGroup::Secp256r1),
+            secp384r1: resolve(KeyExchangeGroup::Secp384r1),
+            other: resolve(KeyExchangeGroup::Other),
+            none: resolve(KeyExchangeGroup::None),
+        }
+    }
+
+    /// The handle for `group`.
+    fn get(&self, group: KeyExchangeGroup) -> &T {
+        match group {
+            KeyExchangeGroup::X25519Mlkem768 => &self.x25519_mlkem768,
+            KeyExchangeGroup::X25519 => &self.x25519,
+            KeyExchangeGroup::Secp256r1 => &self.secp256r1,
+            KeyExchangeGroup::Secp384r1 => &self.secp384r1,
+            KeyExchangeGroup::Other => &self.other,
+            KeyExchangeGroup::None => &self.none,
+        }
+    }
+}
+
 /// One pre-resolved metric handle per [`ConnectionLimitReason`].
 #[derive(Clone)]
 struct PerLimitReason<T> {
@@ -936,6 +1042,9 @@ struct LabeledHandles {
     failed: PerClass<PerOutcome<Counter>>,
     /// `connection_limit_rejections_total` per bound, inbound and outbound.
     limit_rejections: PerLimitReason<Counter>,
+    /// `key_exchange_negotiated_total` per negotiated TLS group, registered at zero for every
+    /// [`KeyExchangeGroup`].
+    key_exchange: PerKeyExchangeGroup<Counter>,
     /// `inbound_connections_denied_total` per terminal rejection reason and stage.
     inbound_rejected: KeyedCounters<InboundRejection>,
     /// `listener_errors_total` per error class.
@@ -997,6 +1106,13 @@ impl LabeledHandles {
                     "reason" => reason.label(),
                 )
             }),
+            key_exchange: PerKeyExchangeGroup::new(|group| {
+                metrics::counter!(
+                    "tn_network.key_exchange_negotiated_total",
+                    "network" => network.to_owned(),
+                    "group" => group.as_str(),
+                )
+            }),
             inbound_rejected: KeyedCounters::new(InboundRejection::all(), |rejection| {
                 metrics::counter!(
                     "tn_network.inbound_connections_denied_total",
@@ -1055,6 +1171,7 @@ impl LabeledHandles {
         ConnectionLimitReason::ALL
             .iter()
             .for_each(|reason| self.limit_rejections.get(*reason).increment(0));
+        KeyExchangeGroup::ALL.iter().for_each(|group| self.key_exchange.get(*group).increment(0));
         self
     }
 }
@@ -1202,6 +1319,13 @@ impl SwarmMetrics {
     /// bound that refused it. No peer or address labels.
     pub(crate) fn record_connection_limit_rejection(&self, reason: ConnectionLimitReason) {
         self.labeled.limit_rejections.get(reason).increment(1);
+    }
+
+    /// Count one completed QUIC handshake, inbound or outbound, by the TLS key exchange group
+    /// it negotiated. The six series are registered at zero when the handles are built, so this
+    /// only increments a held counter. No peer or address labels.
+    pub(crate) fn record_key_exchange_group(&self, group: KeyExchangeGroup) {
+        self.labeled.key_exchange.get(group).increment(1);
     }
 
     /// Create the swarm metric handles for `network_type`.
@@ -1952,6 +2076,79 @@ mod tests {
             })
             .count();
         assert_eq!(shed_series, ServiceClass::ALL.len() * ShedReason::ALL.len());
+    }
+
+    /// Every completed QUIC handshake counts under the key exchange group it negotiated, with
+    /// only the swarm and group labels.
+    #[test]
+    fn key_exchange_groups_count_per_negotiated_group() {
+        let recorder = DebuggingRecorder::new();
+        metrics::with_local_recorder(&recorder, || {
+            let swarm = SwarmMetrics::new_for(&NetworkType::Worker(2));
+            swarm.record_key_exchange_group(KeyExchangeGroup::X25519Mlkem768);
+            swarm.record_key_exchange_group(KeyExchangeGroup::X25519Mlkem768);
+            swarm.record_key_exchange_group(KeyExchangeGroup::None);
+        });
+        let counters = counters(&recorder);
+        assert_eq!(
+            count(
+                &counters,
+                "tn_network.key_exchange_negotiated_total",
+                &[("network", "worker-2"), ("group", "X25519MLKEM768")],
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            count(
+                &counters,
+                "tn_network.key_exchange_negotiated_total",
+                &[("network", "worker-2"), ("group", "none")],
+            ),
+            Some(1)
+        );
+        assert!(counters
+            .iter()
+            .all(|(key, _)| key.name() != "tn_network.key_exchange_negotiated_total"
+                || key.labels().count() == 2));
+    }
+
+    /// Every key exchange group series exists at zero from construction, under the swarm and
+    /// group labels only.
+    #[test]
+    fn key_exchange_groups_register_at_zero() {
+        let recorder = DebuggingRecorder::new();
+        metrics::with_local_recorder(&recorder, || {
+            let _swarm = SwarmMetrics::new_for(&NetworkType::Worker(2));
+        });
+        let counters = counters(&recorder);
+        KeyExchangeGroup::ALL.iter().for_each(|group| {
+            assert_eq!(
+                count(
+                    &counters,
+                    "tn_network.key_exchange_negotiated_total",
+                    &[("network", "worker-2"), ("group", group.as_str())],
+                ),
+                Some(0),
+                "{}",
+                group.as_str()
+            );
+        });
+    }
+
+    /// The label mapping: the hybrid and the three classical groups keep their names, an
+    /// unlisted group records as `other`, and absent handshake data records as `none`.
+    #[test]
+    fn key_exchange_group_label_covers_every_case() {
+        [
+            (Some(rustls::NamedGroup::X25519MLKEM768), "X25519MLKEM768"),
+            (Some(rustls::NamedGroup::X25519), "X25519"),
+            (Some(rustls::NamedGroup::secp256r1), "secp256r1"),
+            (Some(rustls::NamedGroup::secp384r1), "secp384r1"),
+            (Some(rustls::NamedGroup::secp521r1), "other"),
+            (None, "none"),
+        ]
+        .into_iter()
+        .for_each(|(group, label)| assert_eq!(KeyExchangeGroup::from(group).as_str(), label));
     }
 
     /// Forward outcomes count under their shed reasons, and the admission handle adds to the

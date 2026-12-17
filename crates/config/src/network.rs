@@ -18,6 +18,8 @@ pub use trusted::{TrustedNode, TrustedNodeConfigError};
 
 mod quic;
 pub use quic::{InboundAcceptTask, QuicConfig};
+#[cfg(test)]
+mod key_exchange_floor;
 
 impl InboundAcceptTask {
     /// The accepted-handshake queue capacity of the spawned mode; `None` keeps the inline path.
