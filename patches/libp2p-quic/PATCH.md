@@ -75,11 +75,15 @@ does with no listener: it uses the per-family dialer socket bound to the unspeci
 listener (checked 2026-11-14). `tests/smoke.rs::non_loopback_dial_skips_loopback_listener`
 covers the fix, and `CHANGELOG.md` records it.
 
-The patch also adds a TLS key exchange policy (telcoin-network #1941).
+The patch also adds a TLS key exchange policy (telcoin-network #1941 and #1951).
 `Config::require_post_quantum_key_exchange` (default `false`, upstream behavior) and
 `Config::key_exchange_observer` (default `None`) are new fields. After every handshake,
 `Connecting` reads `HandshakeData::negotiated_key_exchange_group` from the carried `quinn-proto`
-patch, logs it (at `debug` when it is the hybrid, at `warn` for any other outcome), and reports it to the observer. Under the strict switch a handshake that did not
+patch, reports it to the observer, and logs it: the hybrid at `debug`; any other group at `debug`
+for an inbound handshake and at `warn` for an outbound handshake. The inbound line runs before
+peer admission, so any host that reaches the QUIC port could otherwise write `warn` lines at
+will; the observer carries the production signal, and an outbound downgrade names a peer this
+node chose to dial (#1951). Under the strict switch a handshake that did not
 negotiate `X25519MLKEM768` is closed with the application error code `0x4b58` and the reason
 `post-quantum key exchange required`, and the upgrade fails with
 `Error::KeyExchangeDowngrade`. The new code is in `src/config.rs`,
