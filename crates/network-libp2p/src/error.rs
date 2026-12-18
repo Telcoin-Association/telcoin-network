@@ -80,6 +80,12 @@ pub enum NetworkError {
     /// Failed to build swarm with behavior.
     #[error("SwarmBuilder::with_behaviour failed somehow.")]
     BuildSwarm,
+    /// The configured key exchange group list was rejected while the QUIC transport was built.
+    #[error("key exchange group list rejected: {0}")]
+    KeyExchangeGroups(#[from] tn_config::KeyExchangeGroupError),
+    /// Rebuilding the QUIC TLS configurations for the key exchange group list failed.
+    #[error("rebuilding the QUIC TLS configurations for the key exchange group list: {0}")]
+    QuicKeyExchangeGroups(#[from] libp2p::quic::KeyExchangeGroupsError),
     /// Request/response RPC Error.
     ///
     /// A permanent, application-layer rejection from the responder. The

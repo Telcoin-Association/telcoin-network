@@ -133,6 +133,13 @@ Each completed handshake counts in `tn_network.key_exchange_negotiated_total` un
 The six `group` series (`X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, `other`, `none`) register at zero when the node starts, so a missing series means a missing scrape, not a quiet group.
 The transport logs the hybrid at `debug` and any other outcome at `warn`, with the peer id.
 A refused handshake fails with `KeyExchangeDowngrade`, and the peer sees a `CONNECTION_CLOSE` with the application error code `0x4b58`.
+The `key_exchange_groups` key of the QUIC config is the list of TLS key exchange groups the node offers and accepts, most preferred first; default `["X25519MLKEM768"]`.
+Accepted names: `X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, `SecP384r1MLKEM1024` (rejected at startup until the rustls release that ships it), `MLKEM768` and `MLKEM1024` (always rejected: pure ML-KEM is not offered).
+The node refuses to start on an empty list, a duplicate, an unsupported name, or a classical name while `require_post_quantum_key_exchange` is true.
+With the default list a peer that offers no hybrid group fails the TLS handshake itself, in both policy modes, and the counter records nothing for it.
+With the two-entry list `["X25519MLKEM768", "X25519"]` a classical-only peer falls back to `X25519`, the counter records it, and `require_post_quantum_key_exchange` decides whether the connection stays open.
+The switch only matters when your list carries a classical fallback.
+Watch the counter before you enable it.
 
 ## The heartbeat
 
