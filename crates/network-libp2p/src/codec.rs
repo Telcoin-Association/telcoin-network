@@ -8,7 +8,7 @@ use snap::read::FrameDecoder;
 use std::{
     fmt,
     future::Future,
-    io::{Read as _, Write as _},
+    io::{ErrorKind, Read as _, Write as _},
     marker::PhantomData,
 };
 use tn_types::encode_into_buffer;
@@ -102,7 +102,55 @@ where
 
 /// Mark malformed peer bytes without reclassifying transport or local encoding failures.
 fn invalid_data(error: impl std::fmt::Display) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+    std::io::Error::new(ErrorKind::InvalidData, error.to_string())
+}
+
+/// A request as [`TNCodec`] passes it between a request-response behaviour and the swarm.
+///
+/// Every request this node sends is [`Self::Decoded`]. A request it receives is `Decoded` when its
+/// frame decodes, and [`Self::Malformed`] when the peer's bytes are not a request.
+///
+/// libp2p-request-response drops an inbound request whose read fails and reports nothing, so the
+/// swarm would never learn which peer sent it (issue #250). The codec passes those bytes up as a
+/// request instead: it arrives with the sender's peer id, which a penalty needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireRequest<Req> {
+    /// A request to send, or a received request that decoded.
+    Decoded(Req),
+    /// Received bytes that are not a request.
+    Malformed(MalformedRequest),
+}
+
+impl<Req> From<Req> for WireRequest<Req> {
+    fn from(request: Req) -> Self {
+        Self::Decoded(request)
+    }
+}
+
+/// Why the bytes of an inbound request are not a request.
+///
+/// Only [`TNCodec`] creates one, when it reads a request, so no caller can build one to send.
+/// Log it with `Debug`, which escapes the reason: the text comes from decoding a peer's bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MalformedRequest {
+    /// The codec's description of the failure.
+    reason: String,
+}
+
+/// Pass a frame the peer malformed up as a request, and leave every other failure an error.
+///
+/// [`ErrorKind::InvalidData`] is how [`decode_message`] marks the peer's bytes: a length prefix
+/// over a limit, a bad snappy stream, a length that does not match, or bad BCS. Any other kind is
+/// the transport's (a reset, a stream that ends early, a timed-out read) and says nothing about
+/// what the peer meant to send.
+fn attribute_malformed<Req>(decoded: std::io::Result<Req>) -> std::io::Result<WireRequest<Req>> {
+    match decoded {
+        Ok(request) => Ok(WireRequest::Decoded(request)),
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            Ok(WireRequest::Malformed(MalformedRequest { reason: error.to_string() }))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Encode a single BCS message with snappy compression and length prefixes to an async writer.
@@ -196,6 +244,9 @@ impl TNMessage for PeerExchangeMap {
 /// The codec reuses pre-allocated buffers to asynchronously read messages per the libp2p [Codec]
 /// trait. All messages include a 4-byte prefix that indicates the message's uncompressed length.
 /// Peers use this prefix to safely decompress and decode messages from peers.
+///
+/// Its request type is [`WireRequest`], so that a request that fails to decode still reaches the
+/// swarm with its sender.
 #[derive(Clone, Debug)]
 pub struct TNCodec<Req, Res> {
     /// The fixed-size buffer for compressed messages.
@@ -234,7 +285,7 @@ where
     Res: Send + Sync + Serialize + DeserializeOwned + 'static,
 {
     type Protocol = StreamProtocol;
-    type Request = Req;
+    type Request = WireRequest<Req>;
     type Response = Res;
 
     fn read_request<T>(
@@ -245,12 +296,13 @@ where
     where
         T: AsyncRead + Unpin + Send,
     {
-        decode_message(
+        let decoded = decode_message(
             io,
             &mut self.decode_buffer,
             &mut self.compressed_buffer,
             self.max_chunk_size,
-        )
+        );
+        async move { attribute_malformed(decoded.await) }
     }
 
     async fn read_response<T>(
@@ -279,14 +331,22 @@ where
     where
         T: AsyncWrite + Unpin + Send,
     {
-        encode_message(
-            io,
-            &req,
-            &mut self.decode_buffer,
-            &mut self.compressed_buffer,
-            self.max_chunk_size,
-        )
-        .await
+        match req {
+            WireRequest::Decoded(req) => {
+                encode_message(
+                    io,
+                    &req,
+                    &mut self.decode_buffer,
+                    &mut self.compressed_buffer,
+                    self.max_chunk_size,
+                )
+                .await
+            }
+            // only `read_request` builds this variant, and what it read is never sent back out
+            WireRequest::Malformed(_) => {
+                Err(std::io::Error::other("a malformed request is never sent"))
+            }
+        }
     }
 
     async fn write_response<T>(

@@ -19,7 +19,7 @@ async fn shed_record_response_remains_retryable() -> eyre::Result<()> {
         ));
     });
     assert!(network.record_exchange.allow_request(peer));
-    let request = network.swarm.behaviour_mut().record_exchange.send_request(&peer, ());
+    let request = network.swarm.behaviour_mut().record_exchange.send_request(&peer, ().into());
     network.record_exchange.track(peer, request);
     network.process_record_response(
         peer,
@@ -39,7 +39,7 @@ async fn shed_record_response_remains_retryable() -> eyre::Result<()> {
     tokio::time::advance(Duration::from_secs(61)).await;
     assert!(network.record_exchange.take_deferred().contains(&peer));
     assert!(network.record_exchange.allow_request(peer));
-    let retry = network.swarm.behaviour_mut().record_exchange.send_request(&peer, ());
+    let retry = network.swarm.behaviour_mut().record_exchange.send_request(&peer, ().into());
     network.record_exchange.track(peer, retry);
     network.process_record_response(peer, retry, Some((key, peer2.network.node_record)))?;
     assert!(network
@@ -63,7 +63,8 @@ async fn record_failures_score_only_invalid_data() -> eyre::Result<()> {
             let peer = register_untrusted_put_record_source(&mut network)?;
             let before = network.swarm.behaviour().peer_manager.peer_score(&peer);
             assert!(network.record_exchange.allow_request(peer));
-            let request = network.swarm.behaviour_mut().record_exchange.send_request(&peer, ());
+            let request =
+                network.swarm.behaviour_mut().record_exchange.send_request(&peer, ().into());
             network.record_exchange.track(peer, request);
             network.process_record_exchange_event(ReqResEvent::OutboundFailure {
                 peer,

@@ -1247,6 +1247,38 @@ async fn test_dial_failure_surfaces_real_error() {
     );
 }
 
+/// A request from a peer with no BLS key costs it one Mild penalty. A peer that configuration
+/// names is bound to its key by a stub, and is not charged while its signed record is still to
+/// come.
+#[tokio::test]
+async fn test_unidentified_request_charges_only_unbound_peers() {
+    let mut peer_manager = create_test_peer_manager(None);
+
+    // connected, and no key known for it
+    let unbound = register_peer(&mut peer_manager, None);
+    let before = peer_manager.peer_score(&unbound).expect("unbound peer tracked");
+    peer_manager.penalize_unidentified_request(unbound);
+    assert_eq!(peer_manager.peer_score(&unbound), Some(before - 1.0), "one Mild penalty");
+    assert!(peer_manager.is_connected(&unbound), "one request does not disconnect the peer");
+
+    // named by configuration: bound to its key, and its record not confirmed yet
+    let bls = *BlsKeypair::generate(&mut StdRng::from_seed([52; 32])).public();
+    let info = random_network_info();
+    let configured: PeerId = info.pubkey.clone().into();
+    let multiaddr = info.multiaddrs[0].clone();
+    peer_manager.add_known_peer(bls, info);
+    let connection = ConnectionType::IncomingConnection { multiaddr };
+    assert!(peer_manager.register_peer_connection(&configured, connection));
+    assert_eq!(peer_manager.peer_to_bls(&configured), None, "a stub is not a confirmed identity");
+    let before = peer_manager.peer_score(&configured).expect("configured peer tracked");
+    peer_manager.penalize_unidentified_request(configured);
+    assert_eq!(
+        peer_manager.peer_score(&configured),
+        Some(before),
+        "a configured peer is not charged"
+    );
+}
+
 #[tokio::test]
 async fn test_process_penalty_mild() {
     let mut peer_manager = create_test_peer_manager(None);
