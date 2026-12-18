@@ -98,3 +98,59 @@ impl QuicIncomingLimits {
         (self.max_incoming, self.incoming_buffer_size, self.incoming_buffer_size_total)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ML_KEM_1024_ENCAPSULATION_KEY_BYTES: usize = 1568;
+    const P384_POINT_BYTES: usize = 97;
+    const ML_KEM_768_ENCAPSULATION_KEY_BYTES: usize = 1184;
+    const X25519_KEY_BYTES: usize = 32;
+    const CLIENT_HELLO_OVERHEAD_BYTES: usize = 512;
+    const QUIC_MIN_INITIAL_DATAGRAM_BYTES: usize = 1200;
+
+    /// Worst case: both hybrid key shares (X25519MLKEM768 = 1184 + 32 bytes,
+    /// SecP384r1MLKEM1024 = 1568 + 97 bytes) plus the fixed ClientHello overhead.
+    fn worst_case_client_hello_bytes() -> usize {
+        (ML_KEM_768_ENCAPSULATION_KEY_BYTES + X25519_KEY_BYTES)
+            + (ML_KEM_1024_ENCAPSULATION_KEY_BYTES + P384_POINT_BYTES)
+            + CLIENT_HELLO_OVERHEAD_BYTES
+    }
+
+    /// A worst-case ClientHello of 3393 bytes (2881 bytes of hybrid key shares plus 512 bytes
+    /// of overhead) fits the 5888-byte inbound budget of four 1472-byte datagrams.
+    #[test]
+    fn client_hello_with_ml_kem_1024_hybrid_fits_the_datagram_budget() {
+        let worst_case = worst_case_client_hello_bytes();
+        let datagram_bytes: usize = usize::try_from(MAX_UDP_PAYLOAD_BYTES).unwrap();
+        assert!(
+            datagram_bytes >= QUIC_MIN_INITIAL_DATAGRAM_BYTES,
+            "inbound datagram size {datagram_bytes} must be at least the RFC 9000 minimum {QUIC_MIN_INITIAL_DATAGRAM_BYTES}"
+        );
+        let budget: usize = usize::try_from(DATAGRAMS_PER_ATTEMPT).unwrap() * datagram_bytes;
+        assert!(
+            worst_case <= budget,
+            "worst-case ClientHello is {worst_case} bytes but the inbound budget is {budget} bytes"
+        );
+    }
+
+    /// The 3393-byte worst case needs three 1200-byte datagrams, within the recorded
+    /// `DATAGRAMS_PER_ATTEMPT` of four.
+    #[test]
+    fn client_hello_with_ml_kem_1024_hybrid_needs_the_recorded_datagram_count(
+    ) -> Result<(), std::num::TryFromIntError> {
+        let datagrams_needed =
+            worst_case_client_hello_bytes().div_ceil(QUIC_MIN_INITIAL_DATAGRAM_BYTES);
+        let recorded = usize::try_from(DATAGRAMS_PER_ATTEMPT)?;
+        assert_eq!(
+            datagrams_needed, 3,
+            "worst-case ClientHello needs {datagrams_needed} 1200-byte datagrams, expected 3"
+        );
+        assert!(
+            datagrams_needed <= recorded,
+            "worst-case ClientHello needs {datagrams_needed} datagrams but DATAGRAMS_PER_ATTEMPT is {recorded}"
+        );
+        Ok(())
+    }
+}
