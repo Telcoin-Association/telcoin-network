@@ -15,6 +15,7 @@ pub mod args;
 pub mod cli;
 pub mod db;
 pub mod genesis;
+pub mod hardening;
 pub mod keytool;
 pub mod node;
 mod open_telemetry;
