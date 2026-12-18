@@ -34,7 +34,7 @@ Penalties have four severities and an explicit cause. `Mild`, `Medium`, `Severe`
 
 | Severity | Score change | Examples |
 |----------|--------------|----------|
-| Mild | -1.0 | Invalid requests; `LoadPenalty::Timeout` and `LoadPenalty::SlowPeer`. |
+| Mild | -1.0 | Invalid requests; requests from a peer the node has not identified; `LoadPenalty::Timeout` and `LoadPenalty::SlowPeer`. |
 | Medium | -5.0 | Malformed requests and responses; `LoadPenalty::StreamRateLimit` and `LoadPenalty::KademliaRateLimit`. |
 | Severe | -10.0 | Invalid validation data; `LoadPenalty::KademliaFlood`. |
 | Fatal | Set to -100.0 | Invalid signatures, invalid encoding, and authenticated protocol violations. |

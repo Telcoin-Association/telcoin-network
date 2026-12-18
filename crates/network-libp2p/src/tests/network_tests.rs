@@ -859,6 +859,9 @@ async fn test_outbound_failure_malicious_request() -> eyre::Result<()> {
 /// What one [`Penalty::Medium`] takes off a score.
 const MEDIUM_PENALTY: f64 = 5.0;
 
+/// What one [`Penalty::Mild`] takes off a score.
+const MILD_PENALTY: f64 = 1.0;
+
 /// How much of a penalty a heartbeat's decay may have given back by the time a test reads a score.
 const SCORE_DECAY_SLACK: f64 = 0.1;
 
@@ -1005,6 +1008,111 @@ async fn assert_malformed_requests_disconnect(
     assert!(
         network_events.try_recv().is_err(),
         "a malformed request is never forwarded to the application"
+    );
+    Ok(())
+}
+
+/// A peer the node holds no BLS key for is charged a Mild penalty for each request it sends, and
+/// is disconnected only if it keeps sending.
+///
+/// The raw peer never identifies itself, and its requests decode. The node cannot serve them,
+/// because the application needs the requester's key, so it hands each one to the application
+/// as an error to answer. The test stands in for the application and drops the channel, which
+/// fails the request on the raw peer and makes it send the next. One request costs one Mild
+/// penalty and leaves the peer connected: an honest peer can send before its record arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_requests_from_unidentified_peer_are_charged_mildly() -> eyre::Result<()> {
+    let TestTypes { peer1, _task_manager, .. } =
+        create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let NetworkPeer { config, mut network_events, network_handle: target, network } = peer1;
+    tokio::spawn(async move {
+        let res = network.run().await;
+        debug!(target: "network", ?res, "target network shutdown");
+    });
+    let target_addr = config.primary_address();
+    target.start_listening(target_addr.clone()).await?;
+
+    let chain_id = config.network_config().libp2p_config().chain_id;
+    let (raw_peer_id, mut raw_swarm) = raw_request_swarm::<TestWorkerRequest, TestWorkerResponse>(
+        chain_id,
+        NetworkType::Primary.req_res_protocol(chain_id)?,
+    )?;
+    raw_swarm.dial(target_addr)?;
+    let well_formed = || WireRequest::from(TestWorkerRequest::MissingBatches(Vec::new()));
+
+    // the target's score for the raw peer after each request, and whether the first request
+    // left the peer connected
+    let mut scores = Vec::new();
+    let mut connected_after_first = None;
+    let until_closed = async {
+        loop {
+            tokio::select! {
+                event = raw_swarm.select_next_some() => match event {
+                    SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                        raw_swarm.behaviour_mut().requests.send_request(&peer_id, well_formed());
+                    }
+                    // the application dropped the channel: send the next request
+                    SwarmEvent::Behaviour(RawBehaviourEvent::Requests(
+                        request_response::Event::OutboundFailure { peer, .. },
+                    )) if raw_swarm.is_connected(&peer) => {
+                        raw_swarm.behaviour_mut().requests.send_request(&peer, well_formed());
+                    }
+                    SwarmEvent::ConnectionClosed { .. } => return Ok(()),
+                    SwarmEvent::OutgoingConnectionError { error, .. } => {
+                        return Err(eyre!("raw peer failed to connect: {error:?}"))
+                    }
+                    _ => {}
+                },
+                event = network_events.recv() => match event {
+                    Some(NetworkEvent::Error(message, channel)) => {
+                        eyre::ensure!(
+                            message.contains("requesting peer unknown"),
+                            "unexpected error for the application: {message}"
+                        );
+                        scores.push(
+                            target.peer_score(raw_peer_id).await?.expect("raw peer tracked"),
+                        );
+                        if connected_after_first.is_none() {
+                            let connected = target.connected_peer_ids().await?;
+                            connected_after_first = Some(connected.contains(&raw_peer_id));
+                        }
+                        // answer nothing: the raw peer sees the request fail and sends the next
+                        drop(channel);
+                    }
+                    Some(NetworkEvent::Request { .. }) => {
+                        return Err(eyre!("a request from an unidentified peer was forwarded"))
+                    }
+                    Some(_) => {}
+                    None => return Err(eyre!("the target's event stream closed")),
+                },
+            }
+        }
+    };
+    timeout(Duration::from_secs(20), until_closed)
+        .await
+        .map_err(|_| eyre!("the target never closed the connection: scores {scores:?}"))??;
+
+    let first = scores.first().copied().expect("at least one request reached the application");
+    assert!(
+        (-MILD_PENALTY..=-MILD_PENALTY + SCORE_DECAY_SLACK).contains(&first),
+        "the first request costs one Mild penalty: {scores:?}"
+    );
+    assert_eq!(connected_after_first, Some(true), "one request does not disconnect the peer");
+    let disconnect_threshold =
+        config.network_config().peer_config().score_config.min_score_before_disconnect;
+    // a heartbeat can decay the score between the last penalty and this read
+    let last = scores.last().copied().expect("at least one request reached the application");
+    assert!(
+        last <= disconnect_threshold + SCORE_DECAY_SLACK,
+        "the target disconnects at the threshold {disconnect_threshold}: {scores:?}"
+    );
+    assert!(
+        scores.len() as f64 >= -disconnect_threshold / MILD_PENALTY,
+        "no fewer requests than Mild penalties to the threshold: {scores:?}"
+    );
+    assert!(
+        !target.connected_peer_ids().await?.contains(&raw_peer_id),
+        "the target no longer counts the raw peer as connected"
     );
     Ok(())
 }

@@ -2301,9 +2301,9 @@ where
                         // We should not be able to recieve a message from an unknown peer so this
                         // should always work. It is possible (mostly in
                         // testing) to have a race where we don't know the requester YET.
-                        // If so send an error back but this should be so infrequent on a real
-                        // network that we can ignore and it should not
-                        // cause any lasting damage if triggered.
+                        // If so send an error back and charge the sender mildly: one such
+                        // request does no lasting damage, and a peer that keeps sending without
+                        // ever identifying itself is disconnected.
                         if let Some(bls) = self.swarm.behaviour().peer_manager.peer_to_bls(&peer) {
                             let class = request.service_class();
                             debug!(target: "network::reqres", %peer, %request_id, class = %class.label(), "inbound request");
@@ -2338,14 +2338,20 @@ where
                                 bounded_warn!(Request, target: "network", ?peer, "duplicate request id from peer");
                                 self.close_inbound(duplicate);
                             }
-                        } else if let Err(e) = self.event_stream.try_send(NetworkEvent::Error(
-                            format!("requesting peer unknown: {peer:?}"),
-                            ResponseChannel::new(peer, channel),
-                        )) {
-                            bounded_error!(Request, target: "network", topics=?self.authorized_publishers.keys(), ?request_id, ?e, "failed to forward request!");
-                            // ignore failures at the epoch boundary
-                            // During epoch change the event_stream reciever can be closed.
-                            return Ok(());
+                        } else {
+                            self.swarm
+                                .behaviour_mut()
+                                .peer_manager
+                                .penalize_unidentified_request(peer);
+                            if let Err(e) = self.event_stream.try_send(NetworkEvent::Error(
+                                format!("requesting peer unknown: {peer:?}"),
+                                ResponseChannel::new(peer, channel),
+                            )) {
+                                bounded_error!(Request, target: "network", topics=?self.authorized_publishers.keys(), ?request_id, ?e, "failed to forward request!");
+                                // ignore failures at the epoch boundary
+                                // During epoch change the event_stream reciever can be closed.
+                                return Ok(());
+                            }
                         }
                     }
                     request_response::Message::Response { request_id, response } => {

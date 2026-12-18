@@ -1433,6 +1433,25 @@ impl PeerManager {
         self.apply_peer_action(peer_id, action);
     }
 
+    /// Charge `peer_id` for a request it sent while this node holds no BLS key for it.
+    ///
+    /// The request cannot be served, because the application needs the requester's key. One
+    /// such request is an honest race: a peer can send before this node has fetched its signed
+    /// record. The charge is therefore [`Penalty::Mild`], and only a peer that keeps sending is
+    /// disconnected.
+    ///
+    /// A peer that configuration names (a committee, bootstrap or trusted peer) is not charged.
+    /// Its key is known and only the signed record that confirms it is still to come, which
+    /// every node goes through each time it starts.
+    ///
+    /// A committee member that configuration does not name cannot be told from any other peer
+    /// until its record arrives, so it is charged like one.
+    pub(crate) fn penalize_unidentified_request(&mut self, peer_id: PeerId) {
+        if self.peers.bls_for_peer(&peer_id).is_none() {
+            self.process_penalty(peer_id, Penalty::Mild);
+        }
+    }
+
     /// Process newly banned IP addresses.
     ///
     /// The peer is disconnected and is banned from network layer.
