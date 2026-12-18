@@ -300,3 +300,270 @@ fn node_wiring_copies_strict_switch_and_installs_observer() -> eyre::Result<()> 
     assert!(matches!(counted, Some(DebugValue::Counter(1))), "{counted:?}");
     Ok(())
 }
+
+/// Recorded fields of one tracing event, as `(name, Debug value)` pairs.
+#[derive(Clone, Debug, Default)]
+struct EventFields(
+    /// The pairs in the order the event recorded them.
+    Vec<(String, String)>,
+);
+
+impl EventFields {
+    /// Read one field by name, without relying on tracing's field ordering.
+    fn value(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+    }
+}
+
+impl tracing::field::Visit for EventFields {
+    /// Keep the field as its name and its `Debug` text. Every other record method lands here.
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push((field.name().to_owned(), format!("{value:?}")));
+    }
+}
+
+/// Tracing sink that keeps the level, target and fields of every event seen on the test thread.
+#[derive(Clone, Debug, Default)]
+struct LevelCapture(
+    /// One `(level, target, fields)` entry for each event, in emission order.
+    Arc<Mutex<Vec<(tracing::Level, String, EventFields)>>>,
+);
+
+impl LevelCapture {
+    /// The fields of every transport event (target prefix `libp2p_quic`) written at `level`.
+    fn transport_events(&self, level: tracing::Level) -> Vec<EventFields> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|(seen, target, _)| *seen == level && target.starts_with("libp2p_quic"))
+            .map(|(_, _, fields)| fields.clone())
+            .collect()
+    }
+
+    /// The number of transport events at `level` whose `message` field contains `text`.
+    fn transport_count(&self, level: tracing::Level, text: &str) -> usize {
+        self.transport_events(level)
+            .iter()
+            .filter(|fields| fields.value("message").is_some_and(|message| message.contains(text)))
+            .count()
+    }
+}
+
+impl tracing::Subscriber for LevelCapture {
+    /// Every callsite is enabled, so that no level is filtered before the sink sees it.
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    /// Spans are not tracked: every span gets the same identifier.
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    /// Span values are not kept.
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    /// Span relations are not kept.
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    /// Span entry is not kept.
+    fn enter(&self, _span: &tracing::span::Id) {}
+    /// Span exit is not kept.
+    fn exit(&self, _span: &tracing::span::Id) {}
+    /// Keep the level, the target and the fields of the event.
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = EventFields::default();
+        event.record(&mut fields);
+        self.0.lock().push((
+            *event.metadata().level(),
+            event.metadata().target().to_owned(),
+            fields,
+        ));
+    }
+}
+
+/// Number of classical-only clients the inbound test drives against one strict listener.
+const INBOUND_HANDSHAKES: usize = 3;
+
+/// Presents one fixed libp2p certificate to every client. Like [`FixedClientCert`], it keeps
+/// rustls away from the webpki parse that rejects the critical libp2p extension, which
+/// `with_single_cert` runs.
+#[derive(Debug)]
+struct FixedServerCert(
+    /// The libp2p certificate and its signing key.
+    Arc<rustls::sign::CertifiedKey>,
+);
+
+impl rustls::server::ResolvesServerCert for FixedServerCert {
+    /// Give the same certified key for every client hello.
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// Classical-only QUIC server (the shape of an old build) that this node dials; the mirror of
+/// [`classical_only_client`]. It presents a libp2p certificate for `keypair`, offers X25519
+/// alone and asks for no client certificate.
+fn classical_only_server(keypair: &Keypair) -> eyre::Result<quinn::ServerConfig> {
+    let (certificate, key) = libp2p_tls::certificate::generate(keypair)?;
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let signing_key = provider.key_provider.load_private_key(key)?;
+    let certified = rustls::sign::CertifiedKey::new(vec![certificate], signing_key);
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(FixedServerCert(Arc::new(certified))));
+    tls.alpn_protocols = vec![b"libp2p".to_vec()];
+    quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+        .map(|crypto| quinn::ServerConfig::with_crypto(Arc::new(crypto)))
+        .map_err(Into::into)
+}
+
+/// Binds a classical-only server on localhost and accepts exactly one connection. The caller
+/// must be inside a tokio runtime: the endpoint driver and the accept task are spawned on it.
+fn serve_classical_only(
+    keypair: &Keypair,
+) -> eyre::Result<(Multiaddr, tokio::task::JoinHandle<eyre::Result<quinn::Connection>>)> {
+    let endpoint =
+        quinn::Endpoint::server(classical_only_server(keypair)?, "127.0.0.1:0".parse()?)?;
+    let port = endpoint.local_addr()?.port();
+    let addr: Multiaddr = format!("/ip4/127.0.0.1/udp/{port}/quic-v1").parse()?;
+    let accepted = tokio::spawn(async move {
+        let incoming = endpoint
+            .accept()
+            .await
+            .ok_or_else(|| eyre::eyre!("classical server endpoint closed"))?;
+        let connecting = incoming.accept()?;
+        tokio::time::timeout(WAIT, connecting).await?.map_err(eyre::Report::from)
+    });
+    Ok((addr, accepted))
+}
+
+/// Issue #1951, inbound side: a strict listener refuses every classical-only client, the
+/// observer and the node metric count each handshake, and the transport writes the downgrade
+/// line at `debug`. A remote peer decides how many inbound handshakes arrive, so a `warn` line
+/// for each one would let that peer flood the log.
+#[tokio::test]
+async fn inbound_classical_handshakes_log_no_warn() -> eyre::Result<()> {
+    // The sink is a thread-local default. On the current_thread runtime every spawned task,
+    // including the transport driver and the upgrade tasks, is polled on the test thread, so
+    // the sink sees every transport event.
+    let sink = LevelCapture::default();
+    let _guard = tracing::subscriber::set_default(sink.clone());
+    let seen = Observed::default();
+    let quic_config =
+        QuicConfig { require_post_quantum_key_exchange: true, ..QuicConfig::default() };
+    let recorder = DebuggingRecorder::new();
+    let mut config = metrics::with_local_recorder(&recorder, || {
+        let metrics = SwarmMetrics::new_for(&NetworkType::Worker(2));
+        let transport = QuicTransportConfig::new(&Keypair::generate_ed25519());
+        key_exchange_wiring(&quic_config, metrics, transport)
+    });
+    assert!(config.require_post_quantum_key_exchange);
+    // Keep the observer the node installs, so that the real metric counts, and record each
+    // report next to it.
+    let count_handshake = config
+        .key_exchange_observer
+        .take()
+        .ok_or_else(|| eyre::eyre!("no key exchange observer installed"))?;
+    let record = Arc::clone(&seen);
+    config.key_exchange_observer =
+        Some(Arc::new(move |peer: &PeerId, group: Option<NamedGroup>| {
+            record.lock().push((*peer, group));
+            count_handshake(peer, group)
+        }));
+    let (listener, addr) = listen(config).await?;
+    let (server, mut inbound) = serve(listener);
+    let listener_addr = &addr;
+    let closes = futures::stream::iter(0..INBOUND_HANDSHAKES)
+        .then(move |_| async move {
+            let (_endpoint, dialed) =
+                dial_classical_only(&Keypair::generate_ed25519(), listener_addr).await?;
+            let closed = dialed.map_or_else(
+                |error| futures::future::Either::Right(futures::future::ready(error)),
+                |connection| {
+                    futures::future::Either::Left(async move { connection.closed().await })
+                },
+            );
+            tokio::time::timeout(WAIT, closed).await.map_err(eyre::Report::from)
+        })
+        .collect::<Vec<eyre::Result<quinn::ConnectionError>>>()
+        .await
+        .into_iter()
+        .collect::<eyre::Result<Vec<_>>>()?;
+    let outcomes = tokio::time::timeout(
+        WAIT,
+        futures::stream::poll_fn(|cx| inbound.poll_recv(cx))
+            .take(INBOUND_HANDSHAKES)
+            .collect::<Vec<Inbound>>(),
+    )
+    .await?;
+    assert_eq!(outcomes.len(), INBOUND_HANDSHAKES);
+    outcomes.iter().for_each(|outcome| {
+        assert_matches!(outcome, Err(QuicError::KeyExchangeDowngrade(Some(NamedGroup::X25519))));
+    });
+    let groups = seen.lock().iter().map(|(_, group)| *group).collect::<Vec<_>>();
+    assert_eq!(groups, vec![Some(NamedGroup::X25519); INBOUND_HANDSHAKES]);
+    let warns = sink.transport_events(tracing::Level::WARN);
+    assert!(warns.is_empty(), "{warns:?}");
+    assert_eq!(sink.transport_count(tracing::Level::DEBUG, "non post-quantum"), INBOUND_HANDSHAKES);
+    assert_eq!(closes.len(), INBOUND_HANDSHAKES);
+    closes.iter().for_each(|error| {
+        assert_matches!(
+            error,
+            quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == quinn::VarInt::from_u32(DOWNGRADE_CODE)
+        );
+    });
+    let expected = u64::try_from(INBOUND_HANDSHAKES)?;
+    let counted =
+        recorder.snapshotter().snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
+            let x25519_series = key.key().name() == "tn_network.key_exchange_negotiated_total"
+                && key
+                    .key()
+                    .labels()
+                    .any(|label| label.key() == "group" && label.value() == "X25519");
+            x25519_series.then_some(value)
+        });
+    assert!(
+        matches!(counted, Some(DebugValue::Counter(count)) if count == expected),
+        "{counted:?}"
+    );
+    server.abort();
+    Ok(())
+}
+
+/// Issue #1951, outbound side: this node chose to dial the peer, so one classical handshake
+/// writes exactly one `warn` line, with the `Outbound` direction, and no `debug` downgrade
+/// line.
+#[tokio::test]
+async fn outbound_classical_handshake_logs_one_warn() -> eyre::Result<()> {
+    // The sink is a thread-local default. On the current_thread runtime every spawned task,
+    // including the transport driver and the upgrade tasks, is polled on the test thread, so
+    // the sink sees every transport event.
+    let sink = LevelCapture::default();
+    let _guard = tracing::subscriber::set_default(sink.clone());
+    let (server_key, node_key) = (Keypair::generate_ed25519(), Keypair::generate_ed25519());
+    let seen = Observed::default();
+    let (server_addr, server) = serve_classical_only(&server_key)?;
+    let (mut transport, _addr) = listen(observing_config(&node_key, false, &seen)).await?;
+    let dial = transport
+        .dial(server_addr, DialOpts { role: Endpoint::Dialer, port_use: PortUse::Reuse })?;
+    let (node, _inbound) = serve(transport);
+    let (peer, _connection) = tokio::time::timeout(WAIT, dial).await??;
+    assert_eq!(peer, server_key.public().to_peer_id());
+    let _server_connection = server.await??;
+    assert_eq!(seen.lock().as_slice(), [(peer, Some(NamedGroup::X25519))]);
+    let warns = sink.transport_events(tracing::Level::WARN);
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert!(warns.iter().all(|event| event.value("direction") == Some("Outbound")), "{warns:?}");
+    assert!(
+        warns.iter().all(|event| {
+            event.value("message").is_some_and(|message| message.contains("non post-quantum"))
+        }),
+        "{warns:?}"
+    );
+    assert_eq!(sink.transport_count(tracing::Level::DEBUG, "non post-quantum"), 0);
+    node.abort();
+    Ok(())
+}
