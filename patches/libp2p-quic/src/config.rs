@@ -23,8 +23,8 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use libp2p_identity::PeerId;
 use quinn::{
     MtuDiscoveryConfig, VarInt,
-    crypto::rustls::{QuicClientConfig, QuicServerConfig},
-    rustls::NamedGroup,
+    crypto::rustls::{NoInitialCipherSuite, QuicClientConfig, QuicServerConfig},
+    rustls::{NamedGroup, crypto::SupportedKxGroup},
 };
 
 use crate::incoming::IncomingStats;
@@ -150,6 +150,17 @@ pub struct Config {
     pub key_exchange_observer: Option<KeyExchangeObserver>,
 }
 
+/// Errors from installing a key exchange group list on a [`Config`].
+#[derive(Debug, thiserror::Error)]
+pub enum KeyExchangeGroupsError {
+    /// The carried libp2p-tls builders rejected the list or the node identity.
+    #[error("rebuilding the TLS configurations with the key exchange group list failed: {0}")]
+    Tls(#[from] libp2p_tls::ConfigError),
+    /// quinn found no cipher suite for the QUIC Initial packets in a rebuilt configuration.
+    #[error("the rebuilt TLS configuration has no QUIC initial cipher suite: {0}")]
+    Quic(#[from] NoInitialCipherSuite),
+}
+
 #[expect(deprecated)]
 impl Config {
     /// Creates a new configuration object with default values.
@@ -200,6 +211,25 @@ impl Config {
     pub fn disable_path_mtu_discovery(mut self) -> Self {
         self.mtu_discovery_config = None;
         self
+    }
+
+    /// Offer and accept only `groups` in every TLS handshake, in this order, most preferred
+    /// first.
+    ///
+    /// Both the client and the server TLS configuration are rebuilt from the node identity
+    /// through the carried libp2p-tls list builders. An empty list, or a list rustls cannot use
+    /// with TLS 1.3, is an error. The stock [`Config::new`] keeps the rustls default list. The
+    /// key exchange policy, [`Config::require_post_quantum_key_exchange`] and
+    /// [`Config::key_exchange_observer`], is unchanged by this call.
+    pub fn with_key_exchange_groups(
+        mut self,
+        groups: &[&'static dyn SupportedKxGroup],
+    ) -> Result<Self, KeyExchangeGroupsError> {
+        let client = libp2p_tls::make_client_config_with_kx_groups(&self.keypair, None, groups)?;
+        let server = libp2p_tls::make_server_config_with_kx_groups(&self.keypair, groups)?;
+        self.client_tls_config = Arc::new(QuicClientConfig::try_from(client)?);
+        self.server_tls_config = Arc::new(QuicServerConfig::try_from(server)?);
+        Ok(self)
     }
 }
 
@@ -328,5 +358,118 @@ impl From<Config> for QuinnConfig {
             server_config,
             endpoint_config,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quinn::rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+    use quinn_proto::{
+        Side, TransportError,
+        crypto::{ClientConfig as _, ServerConfig as _, Session},
+        transport_parameters::TransportParameters,
+    };
+
+    use super::*;
+
+    /// Errors from setting up the in-memory handshake.
+    type SetupError = Box<dyn std::error::Error>;
+
+    /// Start a client session on `client` and a server session on `server`.
+    fn sessions(
+        client: &Config,
+        server: &Config,
+    ) -> Result<(Box<dyn Session>, Box<dyn Session>), SetupError> {
+        // Decoding an empty extension yields the default transport parameters.
+        let mut empty: &[u8] = &[];
+        let params = TransportParameters::read(Side::Client, &mut empty)?;
+        let client = Arc::clone(&client.client_tls_config).start_session(1, "l", &params)?;
+        let server = Arc::clone(&server.server_tls_config).start_session(1, &params);
+        Ok((client, server))
+    }
+
+    /// Hand each pending handshake chunk of `from` to `to` as soon as it is written. rustls
+    /// stops a chunk at every encryption level change and wants the levels read in separate
+    /// calls, so the chunks are never joined.
+    fn pump(from: &mut dyn Session, to: &mut dyn Session) -> Result<(), TransportError> {
+        let mut bytes = Vec::new();
+        from.write_handshake(&mut bytes);
+        if bytes.is_empty() {
+            Ok(())
+        } else {
+            to.read_handshake(&bytes).and_then(|_| pump(from, to))
+        }
+    }
+
+    /// Exchange handshake flights until both sides finish. `Ok(false)` means that the
+    /// handshake was still open after `rounds_left` more round trips.
+    fn complete(
+        client: &mut dyn Session,
+        server: &mut dyn Session,
+        rounds_left: u8,
+    ) -> Result<bool, TransportError> {
+        pump(client, server)?;
+        pump(server, client)?;
+        let open = client.is_handshaking() || server.is_handshaking();
+        if open {
+            rounds_left.checked_sub(1).map_or(Ok(false), |left| complete(client, server, left))
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Whether a TLS handshake between the client side of `client` and the server side of
+    /// `server` completes in memory. A rejected handshake is an error; a handshake still open
+    /// after four round trips is `Ok(false)`.
+    fn handshakes(client: &Config, server: &Config) -> Result<bool, SetupError> {
+        let (mut client, mut server) = sessions(client, server)?;
+        complete(client.as_mut(), server.as_mut(), 4).map_err(Into::into)
+    }
+
+    /// The setter installs the list on both TLS configurations: each single-entry list still
+    /// handshakes with the stock default list in both directions, while the two disjoint
+    /// single-entry lists are rejected in both directions.
+    #[test]
+    fn with_key_exchange_groups_rebuilds_both_tls_configs() -> Result<(), SetupError> {
+        let keypair = libp2p_identity::Keypair::generate_ed25519();
+        let stock = Config::new(&keypair);
+        let hybrid_only = Config::new(&keypair).with_key_exchange_groups(&[X25519MLKEM768])?;
+        let x25519_only = Config::new(&keypair).with_key_exchange_groups(&[X25519])?;
+
+        assert!(handshakes(&stock, &hybrid_only)?);
+        assert!(handshakes(&hybrid_only, &stock)?);
+        assert!(handshakes(&stock, &x25519_only)?);
+        assert!(handshakes(&x25519_only, &stock)?);
+        assert!(handshakes(&hybrid_only, &x25519_only).is_err());
+        assert!(handshakes(&x25519_only, &hybrid_only).is_err());
+        Ok(())
+    }
+
+    /// An empty list is rejected by the libp2p-tls builders, never replaced by a default.
+    #[test]
+    fn with_key_exchange_groups_rejects_an_empty_list() {
+        let result = Config::new(&libp2p_identity::Keypair::generate_ed25519())
+            .with_key_exchange_groups(&[]);
+
+        assert!(matches!(result, Err(KeyExchangeGroupsError::Tls(_))));
+    }
+
+    /// The strict switch and the observer survive the rebuild of the TLS configurations.
+    #[test]
+    fn with_key_exchange_groups_keeps_the_policy() -> Result<(), KeyExchangeGroupsError> {
+        let observer: KeyExchangeObserver = Arc::new(|_: &PeerId, _: Option<NamedGroup>| {});
+        let mut config = Config::new(&libp2p_identity::Keypair::generate_ed25519());
+        config.require_post_quantum_key_exchange = true;
+        config.key_exchange_observer = Some(Arc::clone(&observer));
+
+        let config = config.with_key_exchange_groups(&[X25519MLKEM768])?;
+
+        assert!(config.require_post_quantum_key_exchange);
+        assert!(
+            config
+                .key_exchange_observer
+                .is_some_and(|kept| Arc::ptr_eq(&kept, &observer))
+        );
+        Ok(())
     }
 }

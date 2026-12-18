@@ -288,13 +288,17 @@ jobs:
       - name: Test promise expiry and the carried gossipsub unit tests
         run: cargo +1.94 test --locked -p libp2p-gossipsub --lib
 
-  # Same shape for the carried QUIC protocol crate. `patches/quinn-proto` is excluded from
-  # the workspace, so no lane above builds its library tests, and the protocol observation
-  # regressions (src/tests/incoming_observations.rs) are the safety net its maintenance
-  # record relies on. quic-observations.yaml runs them with their mutation witnesses, but
-  # that workflow is not behind `CI Success` and has no merge_group trigger, so a break
-  # could merge the way #1462 did. This lane runs for every author and in the queue, under
-  # this file's RUSTFLAGS, so the carried tests are also held to `-D warnings`.
+  # Same shape for the carried QUIC stack. `patches/quinn-proto`, `patches/libp2p-quic` and
+  # `patches/libp2p-tls` are excluded from the workspace, so no lane above builds their
+  # tests. This lane runs three steps: the quinn-proto library tests, every test target of
+  # libp2p-quic through its own manifest (library, integration and doc tests), and the
+  # libp2p-tls `kx_groups` test of the key exchange group lists (issue #1942). The protocol
+  # observation regressions (src/tests/incoming_observations.rs) are the safety net the
+  # quinn-proto maintenance record relies on. quic-observations.yaml runs them with their
+  # mutation witnesses, but that workflow is not behind `CI Success` and has no merge_group
+  # trigger, so a break could merge the way #1462 did. This lane runs for every author and
+  # in the queue, under this file's RUSTFLAGS, so the carried tests are also held to
+  # `-D warnings`.
   #
   # No cache step, for the reason given above. The cold dependency build (aws-lc-sys is
   # the long pole) fits the lane's 20-minute budget with room to spare.
@@ -309,6 +313,12 @@ jobs:
 
       - name: Test the carried protocol observations
         run: cargo +1.94 test --locked --manifest-path patches/quinn-proto/Cargo.toml --lib
+
+      - name: Test the carried QUIC transport
+        run: cargo +1.94 test --locked --manifest-path patches/libp2p-quic/Cargo.toml --features tokio
+
+      - name: Test the carried TLS key exchange group lists
+        run: cargo +1.94 test --locked --manifest-path patches/libp2p-tls/Cargo.toml --test kx_groups
 
   # Same shape for the carried revm-inspectors (patches/revm-inspectors/PATCH.md). It is
   # excluded from the workspace, so no lane above runs its tests, including the recursion-limit

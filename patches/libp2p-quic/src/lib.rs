@@ -69,7 +69,7 @@ mod transport;
 
 use std::net::SocketAddr;
 
-pub use config::{Config, KeyExchangeObserver};
+pub use config::{Config, KeyExchangeGroupsError, KeyExchangeObserver};
 pub use connection::{Connecting, Connection, Stream};
 pub use incoming::{IncomingOutcome, IncomingStats};
 pub use provider::Provider;
