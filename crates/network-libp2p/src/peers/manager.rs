@@ -1048,17 +1048,7 @@ impl PeerManager {
         if let Some(peer) = self.peers.get_peer(&peer_id) {
             match peer.connection_status() {
                 ConnectionStatus::Banned { .. } => {
-                    // report error - dial banned peer
-                    let error = NetworkError::DialBannedPeer(format!("Peer {peer_id} is banned"));
-                    bounded_warn!(PeerState, target: "peer-manager", ?error, "invalid dial request");
-                    if let Some(reply) = reply {
-                        send_or_log_error!(
-                            reply,
-                            Err(error),
-                            "DialPeer- Peer Banned",
-                            peer = peer_id
-                        );
-                    }
+                    Self::refuse_banned_dial(peer_id, reply, false);
                     return;
                 }
                 ConnectionStatus::Dialing { .. } => {
@@ -1124,9 +1114,43 @@ impl PeerManager {
         self.peers.register_dial_attempt(peer_id, reply);
     }
 
+    /// Report to the caller that a dial to a banned peer is refused.
+    ///
+    /// `queued` marks a request that was valid when it was queued and whose peer was banned
+    /// while it waited. That is an ordinary race, not a caller error, so it is logged at debug.
+    fn refuse_banned_dial(
+        peer_id: PeerId,
+        reply: Option<oneshot::Sender<NetworkResult<()>>>,
+        queued: bool,
+    ) {
+        let error = NetworkError::DialBannedPeer(format!("Peer {peer_id} is banned"));
+        if queued {
+            debug!(target: "peer-manager", ?error, "refusing a queued dial to a peer banned while it waited");
+        } else {
+            bounded_warn!(PeerState, target: "peer-manager", ?error, "invalid dial request");
+        }
+        if let Some(reply) = reply {
+            send_or_log_error!(reply, Err(error), "DialPeer- Peer Banned", peer = peer_id);
+        }
+    }
+
     /// Return the next dial request if it exists.
+    ///
+    /// A request whose peer was banned while it waited in the queue is refused here, as
+    /// [`Self::dial_peer`] refuses one for a peer that is already banned. Dialing it would move
+    /// the record from `Banned` to `Dialing`, which releases the ban's IP counts.
     pub(super) fn next_dial_request(&mut self) -> Option<DialRequest> {
-        self.dial_requests.pop_front()
+        while let Some(request) = self.dial_requests.pop_front() {
+            let banned = self
+                .peers
+                .get_peer(&request.peer_id)
+                .is_some_and(|peer| peer.connection_status().is_banned());
+            if !banned {
+                return Some(request);
+            }
+            Self::refuse_banned_dial(request.peer_id, request.reply, true);
+        }
+        None
     }
 
     /// Notify the caller that a dial attempt was successful.
@@ -2397,7 +2421,9 @@ impl PeerManager {
     /// confirmed identity for its own connection, so this is bounded by the live connection count
     /// and keeps the issue #827 bound against unbounded record injection intact. A relayed record
     /// (`source` != the advertised identity) cannot confirm an identity the sender does not
-    /// control and is dropped, so this never lets a peer displace another peer's identity.
+    /// control and is dropped, so this never lets a peer displace another peer's identity. An own
+    /// record that would move a committee member's network key to this key is refused with a
+    /// warning, as on the cache path ([`Self::member_binding_kept`]).
     ///
     /// For a tracked key outside the committee cache, the record, own or relayed, is also offered
     /// to [`Self::retain_tracked`]. That retention binds nothing, so the identity handling above
@@ -2413,6 +2439,9 @@ impl PeerManager {
         let advertised: PeerId = info.pubkey.clone().into();
         let cacheable =
             self.peers.is_committee_member(&bls_key) || self.pinned_peers.contains(&bls_key);
+        let own_record = source == advertised
+            && self.trusted_binding_matches(bls_key, &info)
+            && !self.committee_peers.values().any(|peer| peer.network_key == info.pubkey);
         if !cacheable
             && self.is_tracked_key(&bls_key)
             && self.retain_tracked(bls_key, info.clone(), timestamp, observed)
@@ -2430,10 +2459,10 @@ impl PeerManager {
                 self.rebind_from_cache(bls_key, source);
             }
             () if cacheable => self.cache_known_peer_with_timestamp(bls_key, info, timestamp),
-            () if source == advertised
-                && self.trusted_binding_matches(bls_key, &info)
-                && !self.committee_peers.values().any(|peer| peer.network_key == info.pubkey) =>
-            {
+            () if own_record && !self.member_binding_kept(bls_key, &info) => {
+                bounded_warn!(PeerRecord, target: "peer-manager", ?bls_key, ?source, "rejecting self-advertised record that moves a committee member's network key");
+            }
+            () if own_record => {
                 trace!(
                     target: "peer-manager",
                     ?bls_key,
@@ -2443,7 +2472,7 @@ impl PeerManager {
                 let displaced = self.peers.upsert_peer(bls_key, info.pubkey, info.multiaddrs);
                 self.events.extend(displaced.map(PeerEvent::DisconnectPeer));
                 // the record may carry a ban onto the connection that advertised it
-                let action = self.peers.ban_live_connection(&source);
+                let action = self.peers.ban_carried_reputation(&source);
                 self.apply_peer_action(source, action);
             }
             () => {
@@ -2528,7 +2557,8 @@ impl PeerManager {
     /// cached network key derives `source`. A sender can therefore only restore the binding the
     /// cache already holds, never bind a key to another peer id. The cached record and its
     /// timestamp are not changed, so freshness ordering is unchanged. Committee membership is
-    /// then applied as on the cache path.
+    /// then applied, and a ban the restored record carries is started or completed, as on the
+    /// cache path.
     fn rebind_from_cache(&mut self, bls_key: BlsPublicKey, source: PeerId) {
         let restore = self.peers.bls_for_peer(&source).is_none()
             && !self.stub_records.contains(&bls_key)
@@ -2541,6 +2571,9 @@ impl PeerManager {
             self.upsert_cached(bls_key);
             let unban_actions = self.peers.apply_membership_if_committee(bls_key);
             self.apply_unban_actions(unban_actions);
+            // the restored binding can merge over a banned record, as on the cache path
+            let action = self.peers.ban_carried_reputation(&source);
+            self.apply_peer_action(source, action);
         }
     }
 
@@ -2591,6 +2624,8 @@ impl PeerManager {
             bounded_warn!(PeerRecord, target: "peer-manager", ?bls_key, "ignoring record that contradicts configured hub identity");
         } else if !self.launch_binding_matches(bls_key, &info) {
             bounded_warn!(PeerRecord, target: "peer-manager", ?bls_key, "rejecting record that contradicts launch inventory");
+        } else if !self.member_binding_kept(bls_key, &info) {
+            bounded_warn!(PeerRecord, target: "peer-manager", ?bls_key, "rejecting record that moves a committee member's network key");
         } else {
             if let Some(peer) = self.committee_peers.get(&bls_key) {
                 let signed =
@@ -2599,6 +2634,24 @@ impl PeerManager {
             }
             self.cache_compatible_peer_with_timestamp(bls_key, info, timestamp);
         }
+    }
+
+    /// Reject a record that would move the network key of a committee member to a key outside
+    /// every committee.
+    ///
+    /// Such a record moves the member's peer store record under `bls_key`, and the ban check
+    /// after it can then close and ban the member's connection for `bls_key`'s ban. It needs the
+    /// member's co-signature, so only the member's operator can produce one, but no honest node
+    /// needs it: a node derives its network key from its BLS key, so two BLS keys never share a
+    /// network key. [`Self::launch_binding_matches`] already covers members in the launch
+    /// inventory; this covers members whose network key was learned from their own record.
+    fn member_binding_kept(&self, bls_key: BlsPublicKey, info: &NetworkInfo) -> bool {
+        let peer_id: PeerId = info.pubkey.clone().into();
+        self.peers.is_committee_member(&bls_key)
+            || self
+                .peers
+                .bls_for_peer(&peer_id)
+                .is_none_or(|bound| bound == bls_key || !self.peers.is_committee_member(&bound))
     }
 
     /// Check both directions of a launch BLS/network binding before mutating peer identity.
@@ -2666,6 +2719,7 @@ impl PeerManager {
                 .is_ok()
         });
         trace!(target: "peer-manager", ?bls_key, "adding known peer");
+        let bound: PeerId = info.pubkey.clone().into();
         let displaced =
             self.peers.upsert_peer(bls_key, info.pubkey.clone(), info.multiaddrs.clone());
         self.events.extend(displaced.map(PeerEvent::DisconnectPeer));
@@ -2678,6 +2732,11 @@ impl PeerManager {
         // resolve its peer id immediately.
         let unban_actions = self.peers.apply_membership_if_committee(bls_key);
         self.apply_unban_actions(unban_actions);
+        // a record `upsert_peer` promoted over a banned one carries the score but not the ban:
+        // start or complete it. this runs after the membership pass, so a committee member it
+        // forgave is left alone (issue #1938)
+        let action = self.peers.ban_carried_reputation(&bound);
+        self.apply_peer_action(bound, action);
     }
 
     /// Find authorities for the epoch manager, upgrading configured dial hints to signed records.

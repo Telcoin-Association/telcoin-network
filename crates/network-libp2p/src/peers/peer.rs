@@ -115,7 +115,9 @@ pub(super) struct Peer {
     ///
     /// Bounded by [`MAX_OBSERVED_IPS_PER_PEER`] (issue #1251): once full, a new IP is refused,
     /// never admitted by evicting an old one, so the set grows monotonically and an unban can
-    /// never strand a per-IP ban count behind an eviction.
+    /// never strand a per-IP ban count behind an eviction. The one exception is
+    /// [`Self::retain_protocol_reputation`], whose callers hold no count for the set while it
+    /// runs.
     observed_ip_addresses: HashSet<IpAddr>,
     /// Connection status of the peer.
     connection_status: ConnectionStatus,
@@ -411,15 +413,26 @@ impl Peer {
 
     /// Preserve protocol reputation and bounded observed-IP evidence across a trust reload or the
     /// promotion of an anonymous inbound record over the record of its confirmed identity.
+    ///
+    /// When `other` is banned, its IPs come first within [`MAX_OBSERVED_IPS_PER_PEER`]. They are
+    /// the IPs its ban counted, and the ban this record completes must count them again, or a
+    /// peer could first fill this record's set from fresh addresses and so lift the IP bans
+    /// its earlier ban held. This record's own IPs may then be dropped, so the caller must hold
+    /// no `banned_peers` count for them during the call.
     pub(super) fn retain_protocol_reputation(&mut self, other: &Peer) {
         self.retain_worse_reputation(other);
-        let capacity = MAX_OBSERVED_IPS_PER_PEER.saturating_sub(self.observed_ip_addresses.len());
-        let addresses: Vec<_> = other
-            .known_ip_addresses()
-            .filter(|ip| !self.observed_ip_addresses.contains(ip))
-            .take(capacity)
-            .collect();
-        self.observed_ip_addresses.extend(addresses);
+        let own = std::mem::take(&mut self.observed_ip_addresses);
+        let ordered: Vec<IpAddr> = if other.reputation().banned() {
+            other.known_ip_addresses().chain(own).collect()
+        } else {
+            own.into_iter().chain(other.known_ip_addresses()).collect()
+        };
+        for ip in ordered {
+            if self.observed_ip_addresses.len() >= MAX_OBSERVED_IPS_PER_PEER {
+                break;
+            }
+            self.observed_ip_addresses.insert(ip);
+        }
     }
 
     /// Register the dialing peer as connected.

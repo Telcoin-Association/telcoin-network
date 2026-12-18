@@ -3,6 +3,37 @@
 Generated from commit messages by git-cliff when a release is cut (`make release-prep`); sections are never edited by hand.
 
 <!-- ANCHOR: releases -->
+## [v1.0.1] - 2026-12-17
+<!-- release-base: 333b5e68bb791d2757170f830df33e4738ed985e -->
+### Features
+- **network**: Enforce and verify the X25519MLKEM768 key exchange on QUIC ([#1941](https://github.com/Telcoin-Association/telcoin-network/pull/1941)) ([#1945](https://github.com/Telcoin-Association/telcoin-network/pull/1945))
+### Bug fixes
+- **network-libp2p**: Ban the record a pinned key's ban moves onto ([#1938](https://github.com/Telcoin-Association/telcoin-network/pull/1938)) ([#1944](https://github.com/Telcoin-Association/telcoin-network/pull/1944))
+- **state-sync**: Do not ask peers for the epoch an active validator builds ([#1881](https://github.com/Telcoin-Association/telcoin-network/pull/1881))
+- Outbound peers survive the prune, gateway readiness alerts, and two docs corrections ([#1940](https://github.com/Telcoin-Association/telcoin-network/pull/1940))
+- **network-libp2p**: Close the connection a BLS key's record moves away from ([#1924](https://github.com/Telcoin-Association/telcoin-network/pull/1924)) ([#1937](https://github.com/Telcoin-Association/telcoin-network/pull/1937))
+- Epoch closes under load, public nodes dials to validators, and a late-parent counter ([#1935](https://github.com/Telcoin-Association/telcoin-network/pull/1935))
+- **network-libp2p**: Disconnect a connection promoted over a banned record ([#1925](https://github.com/Telcoin-Association/telcoin-network/pull/1925)) ([#1936](https://github.com/Telcoin-Association/telcoin-network/pull/1936))
+- **network-libp2p**: End score decay at zero ([#1923](https://github.com/Telcoin-Association/telcoin-network/pull/1923)) ([#1933](https://github.com/Telcoin-Association/telcoin-network/pull/1933))
+- **network-libp2p**: Queue one DisconnectPeerX per pruned peer ([#1926](https://github.com/Telcoin-Association/telcoin-network/pull/1926)) ([#1932](https://github.com/Telcoin-Association/telcoin-network/pull/1932))
+- **worker-gateway**: Bound the PROXY header wait in time and in number ([#1931](https://github.com/Telcoin-Association/telcoin-network/pull/1931))
+- Public RPC forwarding, signing status, keytool rotation and trace pricing ([#1929](https://github.com/Telcoin-Association/telcoin-network/pull/1929))
+- Small fixes for seven more open issues ([#1922](https://github.com/Telcoin-Association/telcoin-network/pull/1922))
+- **node-record**: Cap BLS public key input length before decoding ([#1916](https://github.com/Telcoin-Association/telcoin-network/pull/1916))
+- **node**: Restart a node stopped before it wrote record 0 ([#1920](https://github.com/Telcoin-Association/telcoin-network/pull/1920))
+- **primary**: F + 1 signer threshold for gossiped consensus results ([#1908](https://github.com/Telcoin-Association/telcoin-network/pull/1908))
+- Small fixes for seven open issues ([#1918](https://github.com/Telcoin-Association/telcoin-network/pull/1918))
+### Documentation
+- Worker gateway connection cap, healthcheck bind, TLS front and Docker firewall rules ([#1919](https://github.com/Telcoin-Association/telcoin-network/pull/1919))
+### Build, CI and chores
+- Small fixes for six open issues ([#1915](https://github.com/Telcoin-Association/telcoin-network/pull/1915))
+### Batched merges
+- Staging/mavenrain 2026 11 20 ([#1934](https://github.com/Telcoin-Association/telcoin-network/pull/1934))
+  - fix(primary): bound vote request parents at decode ([#1883](https://github.com/Telcoin-Association/telcoin-network/pull/1883))
+  - fix(network): remove a peer from connected_peers when its last connection closes ([#1886](https://github.com/Telcoin-Association/telcoin-network/pull/1886))
+  - fix(network): prune the youngest public peers first above the peer target ([#1895](https://github.com/Telcoin-Association/telcoin-network/pull/1895))
+  - fix(network): resolve a penalty by BLS key through the peer store for public peers ([#1896](https://github.com/Telcoin-Association/telcoin-network/pull/1896))
+
 ## [v1.0.0] - 2026-12-02
 <!-- release-base: abcde01558d2b35fe7c43e9d18820e91fec87739 -->
 ### Features
