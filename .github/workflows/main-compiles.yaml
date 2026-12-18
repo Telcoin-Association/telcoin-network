@@ -45,8 +45,11 @@
 #                    vendored reth) with `--build-only`, under the stable pin that builds
 #                    releases: the same build of the workspace test binaries that failed in
 #                    cache-deps.yaml and durable-e2e.yaml on 2026-10-29
-#   carried-patches  the library tests of the four carried patch crates, which sit outside
-#                    the workspace and which an advisory fix can touch too
+#   carried-patches  the tests of the six carried patch crates, which sit outside the
+#                    workspace and which an advisory fix can touch too: the library tests
+#                    of quinn-proto, libp2p-connection-limits, libp2p-gossipsub and
+#                    revm-inspectors, every test target of libp2p-quic, and the libp2p-tls
+#                    `kx_groups` test
 #
 # The workspace tests are compiled, not run. A test that fails on main therefore still
 # surfaces only in the next queued PR's `test` lane; two of the 2026-10-29 defects were of
@@ -217,6 +220,14 @@ jobs:
       - name: Test the carried protocol observations
         if: ${{ !cancelled() }}
         run: cargo +1.94 test --locked --manifest-path patches/quinn-proto/Cargo.toml --lib
+
+      - name: Test the carried QUIC transport
+        if: ${{ !cancelled() }}
+        run: cargo +1.94 test --locked --manifest-path patches/libp2p-quic/Cargo.toml --features tokio
+
+      - name: Test the carried TLS key exchange group lists
+        if: ${{ !cancelled() }}
+        run: cargo +1.94 test --locked --manifest-path patches/libp2p-tls/Cargo.toml --test kx_groups
 
       - name: Test promise expiry and the carried gossipsub unit tests
         if: ${{ !cancelled() }}

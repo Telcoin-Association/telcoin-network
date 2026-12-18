@@ -10,7 +10,7 @@ This directory holds a vendored copy of `libp2p-quic` with a small additive chan
 - crates.io checksum (from the base `Cargo.lock`):
   `4f78ca359466657b380e469fe8c04df2f4447d1430838e6c3cef4a1c51ccb2ee`.
 - Resolved stack: libp2p 0.57.0, libp2p-tls 0.7.0, quinn 0.11.9, quinn-proto 0.11.19,
-  rustls 0.23.46, AWS-LC 1.18.1 / 0.45.0 and rustls-webpki 0.103.15.
+  rustls 0.23.46, AWS-LC 1.18.1 / 0.45.0 and rustls-webpki 0.103.16.
 - Dependencies, features and crypto provider are the same as upstream (tokio feature, quinn
   `rustls-aws-lc-rs` and `futures-io`, ring). `Cargo.toml` is the upstream
   `Cargo.toml.orig` with registry versions in place of workspace references, so the crate
@@ -19,8 +19,8 @@ This directory holds a vendored copy of `libp2p-quic` with a small additive chan
   pins to address RUSTSEC-2026-0285. The active record retains source and feature evidence.
 - The upstream `tests/stream_compliance.rs` is not carried: it needs a rust-libp2p
   workspace crate that is not published at a matching version.
-- The upstream `Cargo.lock` is not carried. The crate builds only as a dependency of the
-  node, so the node `Cargo.lock` resolves it.
+- The upstream `Cargo.lock` is not carried. The crate has its own `Cargo.lock` so the CI test
+  can run with `--locked`; that lock is a build input, not part of the patch.
 
 ## Why the patch exists
 
@@ -86,6 +86,16 @@ negotiate `X25519MLKEM768` is closed with the application error code `0x4b58` an
 `src/connection/connecting.rs`, `src/lib.rs` and `src/transport.rs`; `CHANGELOG.md` records
 the change.
 
+The patch also adds a key exchange group list (telcoin-network #1942). `Config` keeps the node
+identity in a private `keypair: libp2p_identity::Keypair` field, set by `Config::new`. The
+setter `Config::with_key_exchange_groups(groups)` rebuilds both TLS configurations from that
+identity through the carried `libp2p-tls` list builders, so every handshake offers and accepts
+only `groups`, in this order, most preferred first. The stock `Config::new` keeps the rustls
+default list. The setter returns `KeyExchangeGroupsError`: `Tls` when the libp2p-tls builders
+reject the list or the identity, `Quic` when quinn finds no QUIC initial cipher suite in a
+rebuilt configuration. The key exchange policy of #1941 is unchanged by the setter. The new
+code is in `src/config.rs`; `CHANGELOG.md` records the change.
+
 ## Diff against upstream
 
 Issue #1680 extends `IncomingStats` with fixed stage/decision/reason outcomes and shares an
@@ -98,18 +108,14 @@ independent interoperability peers retain their registry sources.
 
 `tests/smoke.rs` calls its own `Spawn` trait as `<P as Spawn>::spawn`: the carried
 `Provider::spawn` (used by `inbound_accept_task`) makes `P::spawn` ambiguous, so the upstream
-file does not compile with the `tokio` feature. The crate's tests need dev-dependencies that the
-node lockfile does not hold, so run them from a copy, seeded with the node lockfile and with the
-carried `quinn-proto` (from the repository root):
+file does not compile with the `tokio` feature.
 
-```sh
-TMP=$(mktemp -d)
-cp -R patches/libp2p-quic "$TMP/crate"
-cp Cargo.lock "$TMP/crate/Cargo.lock"
-(cd "$TMP/crate" && cargo test --features tokio \
-  --config "patch.crates-io.quinn-proto.path=\"$PWD/patches/quinn-proto\"")
-rm -rf "$TMP"
-```
+`patches/libp2p-quic/Cargo.toml` carries a `[patch.crates-io]` block that points `libp2p-tls`
+and `quinn-proto` at the sibling carried crates, and the crate has its own `Cargo.lock`. The
+tests run from the repository root with
+`cargo test --locked --manifest-path patches/libp2p-quic/Cargo.toml --features tokio`, which CI
+runs in `.github/workflows/pr.yaml` and `.github/workflows/main-compiles.yaml` (step name
+`Test the carried QUIC transport`).
 
 `upstream.diff` is the unified diff against the registry copy, with relative paths and no
 file times. The upstream side uses `Cargo.toml.orig` as `Cargo.toml` and leaves out the
@@ -123,11 +129,14 @@ cp -R "$UP" "$TMP/upstream"
 cp -R patches/libp2p-quic "$TMP/patched"
 mv "$TMP/upstream/Cargo.toml.orig" "$TMP/upstream/Cargo.toml"
 rm -f "$TMP/upstream/Cargo.lock" "$TMP/upstream/.cargo-ok" "$TMP/upstream/.cargo_vcs_info.json"
-rm -f "$TMP/patched/PATCH.md" "$TMP/patched/upstream.diff"
+rm -f "$TMP/patched/PATCH.md" "$TMP/patched/upstream.diff" "$TMP/patched/Cargo.lock"
 (cd "$TMP" && git diff --no-index --full-index --no-color --no-ext-diff --no-prefix upstream patched) \
   > patches/libp2p-quic/upstream.diff
 rm -rf "$TMP"
 ```
+
+The carried crate's own `Cargo.lock` is a build input for the `--locked` CI test, not part of
+the patch; `etc/transport-patches/sources.py` drops it the same way.
 
 ## Advisory coverage
 
@@ -142,13 +151,17 @@ and miss the identical path source. The record documents that gap, a source-neut
 advisory match, separate Dependabot observations and the owned monitoring procedure.
 The gate also audits a registry-form copy of the lockfile, so advisories against the
 carried versions are still matched. `quinn-proto` is carried by path as well and has its
-own record (`patches/quinn-proto/PATCH.md`); `quinn`, `libp2p-tls` and the TLS crates
-remain registry crates. Extend the same record before carrying another crate from a
-different source form. Passing a scanner alone does not qualify this copy.
+own record (`patches/quinn-proto/PATCH.md`); `quinn` and the TLS crates remain registry
+crates; `libp2p-tls` is carried as `patches/libp2p-tls` since issue #1942 (see
+`patches/libp2p-tls/PATCH.md`). Extend the same record before carrying another crate
+from a different source form. Passing a scanner alone does not qualify this copy.
 
 ## Removal condition
 
 Remove this copy and the `[patch.crates-io]` entry when upstream `libp2p-quic` exposes a
 decision hook on incoming attempts (Retry, Refuse or Ignore before accept) and the quinn
 queue bounds, and no longer dials a non-loopback address from a listener bound to a loopback
-IP. Then set the same values through the upstream API.
+IP. Then set the same values through the upstream API. `Config::with_key_exchange_groups` and
+`KeyExchangeGroupsError` leave with the carried `libp2p-tls` list builders once upstream ships
+a list API. The enforced group constant `REQUIRED_KEY_EXCHANGE_GROUP` in
+`src/connection/connecting.rs` becomes a set once rustls ships SecP384r1MLKEM1024 (0x11ED).

@@ -1706,6 +1706,9 @@ where
         // Include inactive configured workers: their swarms also live for the whole process.
         network_config.validate_process_budget(workers.len().saturating_add(1))?;
 
+        // Reject a key exchange group list this build cannot negotiate before any swarm is built.
+        network_config.validate_key_exchange_groups()?;
+
         // Validate once before constructing any swarm. All workers and the primary
         // share this process-lifetime accounting instance, including across epochs.
         let source_budget =

@@ -26,9 +26,10 @@ Retry policy was introduced in `a740a484e4944871f8a81e825ce84dd1559ee158`; issue
 [Quinn observation companion](../quinn-proto/README.md) and lifecycle observations.
 The patch also keeps a dial to a non-loopback address off a listener bound to a loopback IP
 (see [PATCH.md](../../../patches/libp2p-quic/PATCH.md)).
-The fingerprint excludes only `PATCH.md` and `upstream.diff`; per-file hashes
+The fingerprint excludes only `PATCH.md`, `upstream.diff` and `Cargo.lock`; per-file hashes
 are retained in the source evidence. Cargo selects the path package, not an
-unused override. `libp2p-tls`, `quinn` and crypto dependencies remain registry packages.
+unused override. `quinn` and the TLS crates remain registry crates; `libp2p-tls` is
+carried as `patches/libp2p-tls` since issue #1942 (see `patches/libp2p-tls/PATCH.md`).
 The exact-version quinn-proto companion is also selected by a tracked path override.
 Current default and Adiri graphs, features and per-file source hashes are in the
 [observation source evidence](../quinn-proto/evidence/source.json). Earlier evidence below
@@ -114,7 +115,8 @@ required CI; an empty scanner report cannot replace them.
 
 The fresh scan also identified [GHSA-2mjx-qc3c-rqvc](https://github.com/advisories/GHSA-2mjx-qc3c-rqvc),
 RUSTSEC-2026-0285, affecting the old rustls 0.23.37 pin. This PR updates rustls
-to the fixed 0.23.46, AWS-LC to 1.18.1 / 0.45.0 and rustls-webpki to 0.103.15.
+to the fixed 0.23.46, AWS-LC to 1.18.1 / 0.45.0 and rustls-webpki to 0.103.15;
+the node lock carries rustls-webpki 0.103.16 since #1722.
 The 2026-10-15 lockfile update from rustls 0.23.45 to 0.23.46 also addresses
 RUSTSEC-2026-0346, RUSTSEC-2026-0347, RUSTSEC-2026-0348 and RUSTSEC-2026-0349,
 which the required advisory gate detected in the carried transport closure.
@@ -238,21 +240,41 @@ The `require_post_quantum_key_exchange` key of the node's QUIC config refuses
 every connection whose handshake negotiated another group. The transport sends
 `CONNECTION_CLOSE` with the application error code `0x4b58` and the reason
 `post-quantum key exchange required`, and the handshake fails with
-`KeyExchangeDowngrade`. The key defaults to `false`. Rollout: deploy with the
-default, watch the counter until every peer reports `X25519MLKEM768`, then set
-the key to `true` on every node. A peer on `v0.15.0-adiri` or a later release
-offers the hybrid group first, so it keeps connecting under the strict policy.
-Only a peer whose TLS stack has no ML-KEM is refused.
+`KeyExchangeDowngrade`. The key defaults to `false`. With the default
+`key_exchange_groups` list the TLS handshake itself refuses a peer that offers
+no hybrid group, so the strict key only matters when the list also carries a
+classical group. Rollout for such a list: deploy with the key `false`, watch
+the counter until every peer reports `X25519MLKEM768`, then set the key to
+`true` on every node. A peer on `v0.15.0-adiri` or a later release offers the
+hybrid group first, so it keeps connecting under the strict policy.
 
-The check runs after the TLS handshake. A classical-only peer spends one
-handshake before the node refuses it, and it cannot read or write application
-data. rustls resumes sessions in `psk_dhe_ke` mode only: the client offers
-`PSK_DHE_KE` and nothing else (`rustls` 0.23.46 `src/client/hs.rs:324-327`,
-encoded at `src/msgs/handshake.rs:655-656`) and the server declines resumption
-without it (`src/server/tls13.rs:342-351`), so a resumed connection reports
-the group of its own fresh key share. The libp2p TLS client
-config still offers the classical groups after the hybrid group. Removing them
-from the offer is the follow-up of issue #1941 (option a).
+The `key_exchange_groups` key of the node's QUIC config is the list of TLS key
+exchange groups the node offers and accepts, most preferred first. The default
+is `["X25519MLKEM768"]`. Accepted names: `X25519MLKEM768`, `X25519`,
+`secp256r1`, `secp384r1`, `SecP384r1MLKEM1024` (rejected at startup until the
+rustls release that ships it), `MLKEM768` and `MLKEM1024` (always rejected:
+pure ML-KEM is not offered). The node refuses to start on an empty list, a
+duplicate, an unsupported name, or a classical name while
+`require_post_quantum_key_exchange` is true.
+
+The list decides what a classical-only peer sees, that is a peer whose TLS
+stack offers no ML-KEM group. With the default list the TLS handshake fails
+inside the QUIC accept in both policy modes: the listener reports a listener
+error, no handshake completes, and the counter records nothing. With the
+two-entry list `["X25519MLKEM768", "X25519"]` two patched peers still negotiate
+`X25519MLKEM768`, a classical-only peer falls back to `X25519`, the handshake
+completes, the counter records the group, and the strict key decides whether
+the connection stays open.
+
+Under a list with a classical fallback the strict check runs after the TLS
+handshake: a classical-only peer spends one handshake before the node refuses
+it, and it cannot read or write application data. rustls resumes sessions in
+`psk_dhe_ke` mode only: the client offers `PSK_DHE_KE` and nothing else
+(`rustls` 0.23.46 `src/client/hs.rs:324-327`, encoded at
+`src/msgs/handshake.rs:655-656`) and the server declines resumption without it
+(`src/server/tls13.rs:342-351`), so a resumed connection reports the group of
+its own fresh key share. The libp2p TLS client and server configs offer exactly
+the configured list (issue #1942, the follow-up of issue #1941 option a).
 
 ## Required gate and evidence
 
