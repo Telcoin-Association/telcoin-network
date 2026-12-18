@@ -17,8 +17,8 @@ async fn pending_requests_coalesce_and_release() {
     let mut state = RecordExchange::new(NonZeroUsize::MIN, 2, Duration::from_secs(1));
     let peer = PeerId::random();
     let mut rpc = behaviour();
-    let request = rpc.send_request(&peer, ());
-    let other = rpc.send_request(&peer, ());
+    let request = rpc.send_request(&peer, ().into());
+    let other = rpc.send_request(&peer, ().into());
     assert!(state.allow_request(peer));
     state.track(peer, request);
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -26,7 +26,7 @@ async fn pending_requests_coalesce_and_release() {
     assert!(!state.finish(peer, other));
     let second_peer = PeerId::random();
     assert!(state.allow_request(second_peer));
-    state.track(second_peer, rpc.send_request(&second_peer, ()));
+    state.track(second_peer, rpc.send_request(&second_peer, ().into()));
     assert!(!state.allow_request(PeerId::random()), "global live-request cap");
     state.defer(peer);
     assert!(state.take_deferred().is_empty(), "pending reconnects coalesce");

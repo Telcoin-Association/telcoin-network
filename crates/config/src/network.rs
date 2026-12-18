@@ -619,6 +619,9 @@ pub const CONSENSUS_OUTPUT_TOPIC_PREFIX: &str = "tn-consensus-output-";
 #[serde(default)]
 pub struct LibP2pConfig {
     /// Maximum message size between request/response network messages in bytes.
+    ///
+    /// A request or response over this size is a codec violation, and the node charges the peer
+    /// that sent it. Lowering this below what honest peers send therefore penalizes them.
     pub max_rpc_message_size: usize,
     /// The maximum duration to keep an idle connection alive between peers.
     ///

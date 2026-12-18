@@ -2,11 +2,10 @@
 
 use super::*;
 
-/// Malformed framing, snappy and BCS are distinguishable from a truncated transport read.
-#[tokio::test]
-async fn test_codec_violations_are_invalid_data() -> std::io::Result<()> {
-    use futures::StreamExt;
-
+/// One frame for each way a peer can malform a `bool` message under a 1024-byte limit: a length
+/// prefix over the limit, a compressed length over the snappy bound, a bad snappy stream, a length
+/// that does not match the body, and bad BCS.
+async fn malformed_bool_frames() -> std::io::Result<[Vec<u8>; 5]> {
     let mut bad_bcs = Vec::new();
     encode_message(&mut bad_bcs, &2u8, &mut Vec::new(), &mut Vec::new(), 1024).await?;
     let mut wrong_size = bad_bcs.clone();
@@ -19,27 +18,87 @@ async fn test_codec_violations_are_invalid_data() -> std::io::Result<()> {
         .chain(3u32.to_le_bytes())
         .chain([1, 2, 3])
         .collect::<Vec<_>>();
-    futures::stream::iter([
-        1025u32.to_le_bytes().to_vec(),
-        excessive_compression,
-        invalid_snappy,
-        wrong_size,
-        bad_bcs,
-    ])
-    .for_each(|frame| async move {
-        let result = decode_message::<_, bool>(
-            &mut frame.as_slice(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            1024,
-        )
+    Ok([1025u32.to_le_bytes().to_vec(), excessive_compression, invalid_snappy, wrong_size, bad_bcs])
+}
+
+/// Malformed framing, snappy and BCS are distinguishable from a truncated transport read.
+#[tokio::test]
+async fn test_codec_violations_are_invalid_data() -> std::io::Result<()> {
+    use futures::StreamExt;
+
+    futures::stream::iter(malformed_bool_frames().await?)
+        .for_each(|frame| async move {
+            let result = decode_message::<_, bool>(
+                &mut frame.as_slice(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                1024,
+            )
+            .await;
+            assert!(result.is_err_and(|error| error.kind() == std::io::ErrorKind::InvalidData));
+        })
         .await;
-        assert!(result.is_err_and(|error| error.kind() == std::io::ErrorKind::InvalidData));
-    })
-    .await;
     let result =
         decode_message::<_, bool>(&mut [].as_slice(), &mut Vec::new(), &mut Vec::new(), 1024).await;
     assert!(result.is_err_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof));
+    Ok(())
+}
+
+/// A request frame the peer malformed is read as [`WireRequest::Malformed`] and not as an error,
+/// so the behaviour still hands it to the swarm with its sender (issue #250). A read the transport
+/// cut short stays an error: it says nothing about the peer's bytes. The same frames read as a
+/// response are still errors, which the behaviour reports with the peer as an outbound failure.
+#[tokio::test]
+async fn test_read_request_passes_malformed_frames_up_as_requests() -> std::io::Result<()> {
+    let protocol = StreamProtocol::new("/tn-test");
+    let mut codec = TNCodec::<bool, bool>::new(1024);
+
+    for frame in malformed_bool_frames().await? {
+        let request = codec.read_request(&protocol, &mut frame.as_slice()).await;
+        assert!(
+            matches!(request, Ok(WireRequest::Malformed(_))),
+            "a malformed frame is a malformed request: {request:?}"
+        );
+        let response = codec.read_response(&protocol, &mut frame.as_slice()).await;
+        assert!(
+            response.is_err_and(|error| error.kind() == ErrorKind::InvalidData),
+            "a malformed response stays an error"
+        );
+    }
+
+    // nothing arrived
+    let request = codec.read_request(&protocol, &mut [].as_slice()).await;
+    assert!(request.is_err_and(|error| error.kind() == ErrorKind::UnexpectedEof));
+    // the stream ended one byte into a body declared as three
+    let short_body =
+        1u32.to_le_bytes().into_iter().chain(3u32.to_le_bytes()).chain([1]).collect::<Vec<_>>();
+    let request = codec.read_request(&protocol, &mut short_body.as_slice()).await;
+    assert!(request.is_err_and(|error| error.kind() == ErrorKind::UnexpectedEof));
+
+    // a frame that decodes is the request itself
+    let mut frame = Vec::new();
+    codec.write_request(&protocol, &mut frame, true.into()).await?;
+    let request = codec.read_request(&protocol, &mut frame.as_slice()).await?;
+    assert_eq!(request, WireRequest::Decoded(true));
+    Ok(())
+}
+
+/// A malformed request carries the codec's reason, and the codec never sends one.
+#[tokio::test]
+async fn test_malformed_request_is_never_written() -> std::io::Result<()> {
+    let protocol = StreamProtocol::new("/tn-test");
+    let mut codec = TNCodec::<bool, bool>::new(1024);
+    let over_limit = 1025u32.to_le_bytes();
+    let malformed = codec.read_request(&protocol, &mut over_limit.as_slice()).await?;
+    let WireRequest::Malformed(marker) = &malformed else {
+        panic!("a prefix over the limit is a malformed request: {malformed:?}");
+    };
+    assert_eq!(marker.reason, "prefix indicates message size is too large");
+
+    let mut written = Vec::new();
+    let sent = codec.write_request(&protocol, &mut written, malformed).await;
+    assert!(sent.is_err(), "a malformed request is refused");
+    assert!(written.is_empty(), "and nothing reaches the wire");
     Ok(())
 }
 use crate::{
@@ -64,14 +123,14 @@ async fn test_encode_decode_same_message() {
         parents: vec![Certificate::default()],
     };
     codec
-        .write_request(&protocol, &mut encoded, request.clone())
+        .write_request(&protocol, &mut encoded, request.clone().into())
         .await
         .expect("write valid request");
 
     // now decode request
     let decoded =
         codec.read_request(&protocol, &mut encoded.as_ref()).await.expect("read valid request");
-    assert_eq!(decoded, request);
+    assert_eq!(decoded, WireRequest::Decoded(request));
 
     // encode response
     let mut encoded = Vec::new();
@@ -106,14 +165,14 @@ async fn test_peer_exchange_codec_round_trip() {
     // encode and decode the exchange as the request
     let mut encoded = Vec::new();
     codec
-        .write_request(&protocol, &mut encoded, exchange.clone())
+        .write_request(&protocol, &mut encoded, exchange.clone().into())
         .await
         .expect("write valid peer exchange request");
     let decoded = codec
         .read_request(&protocol, &mut encoded.as_ref())
         .await
         .expect("read valid peer exchange request");
-    assert_eq!(decoded, exchange);
+    assert_eq!(decoded, WireRequest::Decoded(exchange));
 
     // the empty ack round-trips as the response
     let mut encoded = Vec::new();
@@ -141,7 +200,7 @@ async fn test_fail_to_write_message_too_big() {
         header: Header::default(),
         parents: vec![Certificate::default()],
     };
-    let res = codec.write_request(&protocol, &mut encoded, request).await;
+    let res = codec.write_request(&protocol, &mut encoded, request.into()).await;
     assert!(res.is_err());
 
     // encode response
@@ -174,14 +233,14 @@ async fn test_reject_message_prefix_too_big() {
     // sanity check
     let mut encoded = Vec::new();
     malicious_peer
-        .write_request(&protocol, &mut encoded, request.clone())
+        .write_request(&protocol, &mut encoded, request.clone().into())
         .await
         .expect("write legit and valid request");
     let decoded = honest_peer
         .read_request(&protocol, &mut encoded.as_ref())
         .await
         .expect("read valid request");
-    assert_eq!(decoded, request);
+    assert_eq!(decoded, WireRequest::Decoded(request));
 
     // now encode legit message that's too big for honest peer
     let mut encoded = Vec::new();
@@ -191,12 +250,12 @@ async fn test_reject_message_prefix_too_big() {
         parents: vec![Certificate::default(), Certificate::default()],
     };
     malicious_peer
-        .write_request(&protocol, &mut encoded, big_request)
+        .write_request(&protocol, &mut encoded, big_request.into())
         .await
         .expect("write legit request");
-    // prefix length should cause error
+    // the prefix length makes it a malformed request
     let res = honest_peer.read_request(&protocol, &mut encoded.as_ref()).await;
-    assert!(res.is_err());
+    assert!(matches!(res, Ok(WireRequest::Malformed(_))), "{res:?}");
 
     //
     // test the same for responses
@@ -255,7 +314,7 @@ async fn test_malicious_prefix_deceives_peer_to_read_message_and_fails() {
         parents: vec![Certificate::default(), Certificate::default()],
     };
     malicious_peer
-        .write_request(&protocol, &mut encoded, big_request)
+        .write_request(&protocol, &mut encoded, big_request.into())
         .await
         .expect("write legit request");
     // assert prefix is greater than peer's max chunk size
@@ -272,9 +331,9 @@ async fn test_malicious_prefix_deceives_peer_to_read_message_and_fails() {
     // which is considered valid and within message size bounds
     encoded[0..4].clone_from_slice(&100u32.to_le_bytes());
 
-    // should cause an unexpected EOF
+    // the body is cut at the forged length, so its BCS ends early: a malformed request
     let res = honest_peer.read_request(&protocol, &mut encoded.as_ref()).await;
-    assert!(res.is_err());
+    assert!(matches!(res, Ok(WireRequest::Malformed(_))), "{res:?}");
 
     //
     // test responses first
