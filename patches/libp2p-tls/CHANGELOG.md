@@ -3,6 +3,8 @@
 - Add `make_client_config_with_kx_groups` and `make_server_config_with_kx_groups`, which build
   the TLS client and server configurations from an explicit ordered key exchange group list, and
   the `ConfigError` type that reports an unusable list or certificate key (telcoin-network #1942).
+  The docs state the list order: a client offers the groups in order, and the order of the client
+  decides among the groups a server list holds (telcoin-network #1958).
 
 ## 0.7.0
 

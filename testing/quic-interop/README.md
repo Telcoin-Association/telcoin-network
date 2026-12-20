@@ -133,3 +133,15 @@ Keep both stock versions and their directions throughout rollout and while
 supported deployments can run 0.13.1. Retire the old fixture only in an explicit
 maintenance PR after transport owners verify the deployment inventory and record
 the compatibility window's end. This suite sets no calendar retirement date.
+
+Record for PR #1958 (issue #1942): the default `key_exchange_groups` list of
+the node is `["X25519MLKEM768"]`, and that ends the 0.13.1 compatibility window
+for a node on the default list. The tags `v0.13.2-adiri` and `v0.14.0-adiri`
+lock libp2p-tls 0.6.2 on the ring provider, which offers classical groups only,
+so a node with the default list refuses them in the TLS handshake.
+`v0.15.0-adiri` and later releases offer the hybrid group and connect. The
+candidate fixture of this suite still runs the stock four-group list, so its
+0.13.1 rows stay green. A follow-up installs the default list in the fixture
+and marks the 0.13.1 rows as expected failures. Transport owners must still
+verify the deployment inventory before a maintenance PR retires the old
+fixture.

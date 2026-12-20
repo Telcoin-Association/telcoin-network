@@ -49,7 +49,7 @@
 #                    workspace and which an advisory fix can touch too: the library tests
 #                    of quinn-proto, libp2p-connection-limits, libp2p-gossipsub and
 #                    revm-inspectors, every test target of libp2p-quic, and the libp2p-tls
-#                    `kx_groups` test
+#                    `kx_groups` and `smoke` tests
 #
 # The workspace tests are compiled, not run. A test that fails on main therefore still
 # surfaces only in the next queued PR's `test` lane; two of the 2026-10-29 defects were of
@@ -227,7 +227,7 @@ jobs:
 
       - name: Test the carried TLS key exchange group lists
         if: ${{ !cancelled() }}
-        run: cargo +1.94 test --locked --manifest-path patches/libp2p-tls/Cargo.toml --test kx_groups
+        run: cargo +1.94 test --locked --manifest-path patches/libp2p-tls/Cargo.toml --test kx_groups --test smoke
 
       - name: Test promise expiry and the carried gossipsub unit tests
         if: ${{ !cancelled() }}

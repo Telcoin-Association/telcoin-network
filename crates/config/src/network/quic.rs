@@ -70,7 +70,9 @@ impl KeyExchangeGroupName {
         match self {
             // rustls 0.23.46 ends NamedGroup at X25519MLKEM768 (0x11EC); flip
             // SecP384r1Mlkem1024 to true when the lockfile moves to a rustls with
-            // SecP384r1MLKEM1024.
+            // SecP384r1MLKEM1024. Widen `REQUIRED_KEY_EXCHANGE_GROUP` in
+            // `patches/libp2p-quic/src/connection/connecting.rs` in the same change, so this
+            // flip and the strict-mode check land together (issue #1959).
             Self::SecP384r1Mlkem1024 => false,
             Self::X25519Mlkem768
             | Self::X25519
@@ -103,12 +105,14 @@ pub enum KeyExchangeGroupError {
     Empty,
     /// A group the current build cannot negotiate.
     Unsupported(KeyExchangeGroupName),
-    /// A pure ML-KEM group without a classical fallback.
+    /// A pure ML-KEM group.
     PureMlKem(KeyExchangeGroupName),
     /// The same group appears more than once.
     Duplicate(KeyExchangeGroupName),
     /// A classical group appears while post-quantum key exchange is required.
     ClassicalInStrictMode(KeyExchangeGroupName),
+    /// The list holds no supported hybrid group.
+    NoHybridGroup,
 }
 
 impl std::fmt::Display for KeyExchangeGroupError {
@@ -128,6 +132,9 @@ impl std::fmt::Display for KeyExchangeGroupError {
                     "classical group {group} is not allowed when \
                      require_post_quantum_key_exchange is true"
                 )
+            }
+            Self::NoHybridGroup => {
+                write!(f, "key_exchange_groups has no hybrid group, add X25519MLKEM768")
             }
         }
     }
@@ -177,18 +184,29 @@ pub struct QuicConfig {
     /// of every handshake through the `tn_network.key_exchange_negotiated_total` metric
     /// whether or not this is set.
     ///
-    /// Default `false`. With the default `key_exchange_groups` list the TLS handshake itself
-    /// refuses a peer without the hybrid group, so this switch matters once the list carries a
-    /// classical fallback: observe the metric first, then set `true` once every peer reports
-    /// the hybrid group. See `docs/transport-patches/libp2p-quic/README.md` for the rollout.
+    /// Default `false`. Startup refuses `true` while `key_exchange_groups` carries a classical
+    /// entry, so the last rollout step is: remove the classical entries from the list on every
+    /// node, then set this to `true`. With a hybrid-only list the TLS handshake already refuses
+    /// a classical peer, so the switch does not change which peers connect. It asserts the
+    /// policy: startup refuses a list that adds a classical entry again, and the transport
+    /// refuses a completed handshake whose group is not the hybrid, which a TLS stack change
+    /// could otherwise let through. Issue #1959 keeps this switch for the level-5 hybrid. See
+    /// `docs/transport-patches/libp2p-quic/README.md` for the rollout.
     pub require_post_quantum_key_exchange: bool,
-    /// Ordered TLS key exchange groups the node offers and accepts, most preferred first.
+    /// Ordered TLS key exchange groups of the node, most preferred first. The node offers the
+    /// groups in this order when it dials. When it listens, the order of the dialer decides
+    /// among the groups in the list: the rustls 0.23.46 server takes the first client group
+    /// that it supports, so a list with a classical fallback lets any dialer pick the classical
+    /// group.
+    ///
     /// Default `["X25519MLKEM768"]`. Accepted entries: X25519MLKEM768, X25519, secp256r1,
     /// secp384r1. SecP384r1MLKEM1024 parses but startup rejects it until the rustls version that
     /// ships it is in the tree. MLKEM768 and MLKEM1024 (pure ML-KEM) are always rejected
-    /// (issue #1942). With `require_post_quantum_key_exchange` true every entry must be a hybrid
-    /// group. The node applies the list in the consensus network wiring; `apply_to` does not copy
-    /// it.
+    /// (issue #1942). SECP256R1MLKEM768 is left out on purpose: one level-3 hybrid keeps the
+    /// offer small, and a P-256 hybrid is a separate decision. The list must hold at least one
+    /// supported hybrid group. With `require_post_quantum_key_exchange` true every entry must be
+    /// a hybrid group. The node applies the list in the consensus network wiring; `apply_to`
+    /// does not copy it.
     pub key_exchange_groups: Vec<KeyExchangeGroupName>,
 }
 
@@ -253,25 +271,37 @@ impl QuicConfig {
 
     /// Validate the configured key exchange group list.
     ///
-    /// Rejects an empty list, groups this build cannot negotiate, pure ML-KEM groups, duplicate
-    /// entries and classical groups when [`Self::require_post_quantum_key_exchange`] is true.
+    /// Rejects an empty list first. Then each entry in order: groups this build cannot
+    /// negotiate, pure ML-KEM groups, duplicate entries and classical groups when
+    /// [`Self::require_post_quantum_key_exchange`] is true. Last, a list with no supported
+    /// hybrid group: such a node could complete no handshake with a default-list peer.
     pub fn validate_key_exchange_groups(&self) -> Result<(), KeyExchangeGroupError> {
         if self.key_exchange_groups.is_empty() {
             return Err(KeyExchangeGroupError::Empty);
         }
-        self.key_exchange_groups.iter().enumerate().try_for_each(|(index, group)| match () {
-            _ if !group.is_supported() => Err(KeyExchangeGroupError::Unsupported(*group)),
-            _ if group.is_post_quantum() && !group.is_hybrid() => {
-                Err(KeyExchangeGroupError::PureMlKem(*group))
-            }
-            _ if self.key_exchange_groups.iter().take(index).any(|seen| seen == group) => {
-                Err(KeyExchangeGroupError::Duplicate(*group))
-            }
-            _ if self.require_post_quantum_key_exchange && !group.is_post_quantum() => {
-                Err(KeyExchangeGroupError::ClassicalInStrictMode(*group))
-            }
-            _ => Ok(()),
-        })
+        self.key_exchange_groups
+            .iter()
+            .enumerate()
+            .try_for_each(|(index, group)| match () {
+                _ if !group.is_supported() => Err(KeyExchangeGroupError::Unsupported(*group)),
+                _ if group.is_post_quantum() && !group.is_hybrid() => {
+                    Err(KeyExchangeGroupError::PureMlKem(*group))
+                }
+                _ if self.key_exchange_groups.iter().take(index).any(|seen| seen == group) => {
+                    Err(KeyExchangeGroupError::Duplicate(*group))
+                }
+                _ if self.require_post_quantum_key_exchange && !group.is_post_quantum() => {
+                    Err(KeyExchangeGroupError::ClassicalInStrictMode(*group))
+                }
+                _ => Ok(()),
+            })
+            .and_then(|()| {
+                self.key_exchange_groups
+                    .iter()
+                    .any(|group| group.is_hybrid() && group.is_supported())
+                    .then_some(())
+                    .ok_or(KeyExchangeGroupError::NoHybridGroup)
+            })
     }
 }
 
@@ -380,7 +410,7 @@ mod tests {
         assert_eq!(config.validate_key_exchange_groups(), Err(KeyExchangeGroupError::Empty));
     }
 
-    /// Pure ML-KEM groups are rejected because they have no classical fallback.
+    /// Pure ML-KEM groups are always rejected.
     #[test]
     fn pure_ml_kem_entries_are_rejected() {
         let mlkem768 = QuicConfig {
@@ -464,6 +494,47 @@ mod tests {
             ..QuicConfig::default()
         };
         assert_eq!(config.validate_key_exchange_groups(), Ok(()));
+    }
+
+    /// A lenient list with no hybrid group is rejected: the node could complete no handshake
+    /// with a default-list peer.
+    #[test]
+    fn classical_only_list_is_rejected_in_lenient_mode() {
+        let config = QuicConfig {
+            key_exchange_groups: vec![KeyExchangeGroupName::X25519],
+            ..QuicConfig::default()
+        };
+        assert_eq!(
+            config.validate_key_exchange_groups(),
+            Err(KeyExchangeGroupError::NoHybridGroup)
+        );
+    }
+
+    /// A lenient list with the hybrid group and a classical fallback passes the hybrid rule.
+    #[test]
+    fn hybrid_with_classical_fallback_passes_the_hybrid_rule_in_lenient_mode() {
+        let config = QuicConfig {
+            key_exchange_groups: vec![
+                KeyExchangeGroupName::X25519Mlkem768,
+                KeyExchangeGroupName::X25519,
+            ],
+            ..QuicConfig::default()
+        };
+        assert_eq!(config.validate_key_exchange_groups(), Ok(()));
+    }
+
+    /// In strict mode the per-entry rule fires before the list-level hybrid rule.
+    #[test]
+    fn classical_only_list_reports_the_per_entry_rule_in_strict_mode() {
+        let config = QuicConfig {
+            require_post_quantum_key_exchange: true,
+            key_exchange_groups: vec![KeyExchangeGroupName::X25519],
+            ..QuicConfig::default()
+        };
+        assert_eq!(
+            config.validate_key_exchange_groups(),
+            Err(KeyExchangeGroupError::ClassicalInStrictMode(KeyExchangeGroupName::X25519))
+        );
     }
 
     /// Validation reports the first entry that breaks a rule, not the last one.

@@ -118,7 +118,7 @@ fn provider_with_kx_groups(
 
 /// Create a TLS client configuration for libp2p with an explicit key exchange group list.
 ///
-/// The groups are offered and accepted in order, most preferred first. An empty list or a list
+/// The client offers the groups in this order, most preferred first. An empty list or a list
 /// rustls cannot use with TLS 1.3 is [`ConfigError::Builder`]. The stock builders keep the rustls
 /// default list.
 pub fn make_client_config_with_kx_groups(
@@ -150,9 +150,10 @@ pub fn make_client_config_with_kx_groups(
 
 /// Create a TLS server configuration for libp2p with an explicit key exchange group list.
 ///
-/// The groups are offered and accepted in order, most preferred first. An empty list or a list
-/// rustls cannot use with TLS 1.3 is [`ConfigError::Builder`]. The stock builders keep the rustls
-/// default list.
+/// The server accepts only the groups in the list. The order of the client decides among them:
+/// the rustls 0.23.46 server takes the first client group that it supports, so the order of this
+/// list sets no server preference. An empty list or a list rustls cannot use with TLS 1.3 is
+/// [`ConfigError::Builder`]. The stock builders keep the rustls default list.
 pub fn make_server_config_with_kx_groups(
     keypair: &Keypair,
     groups: &[&'static dyn rustls::crypto::SupportedKxGroup],

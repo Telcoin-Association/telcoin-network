@@ -1,13 +1,15 @@
 diff --git upstream/CHANGELOG.md patched/CHANGELOG.md
-index dc1b97de1b17a2cc0c17c6a236b0b0d94ab58b1e..ee13b8672c196e9ea5346d3910dcd3eac2edc158 100644
+index dc1b97de1b17a2cc0c17c6a236b0b0d94ab58b1e..d8666251ebad42463a74b8bd9659af379b782dca 100644
 --- upstream/CHANGELOG.md
 +++ patched/CHANGELOG.md
-@@ -1,3 +1,9 @@
+@@ -1,3 +1,11 @@
 +## 0.7.0 with the telcoin-network carried patch
 +
 +- Add `make_client_config_with_kx_groups` and `make_server_config_with_kx_groups`, which build
 +  the TLS client and server configurations from an explicit ordered key exchange group list, and
 +  the `ConfigError` type that reports an unusable list or certificate key (telcoin-network #1942).
++  The docs state the list order: a client offers the groups in order, and the order of the client
++  decides among the groups a server list holds (telcoin-network #1958).
 +
  ## 0.7.0
  
@@ -86,10 +88,10 @@ index 2a9bf75db9c3913b621bd1f00ee659e9c6b98ae0..d23fa57ec6541e4a7913a7d7161107d5
 +[lints.rust]
 +unreachable_pub = "warn"
 diff --git upstream/src/lib.rs patched/src/lib.rs
-index b264737b49da5331e2bbd814449749fa7510f292..d0003f14877514a0ea31ee9f849c4968ae3ea0c9 100644
+index b264737b49da5331e2bbd814449749fa7510f292..631eab5250e1bc2785373787711925266a2864b6 100644
 --- upstream/src/lib.rs
 +++ patched/src/lib.rs
-@@ -92,20 +92,86 @@ pub fn make_server_config(
+@@ -92,20 +92,87 @@ pub fn make_server_config(
      Ok(crypto)
  }
  
@@ -121,7 +123,7 @@ index b264737b49da5331e2bbd814449749fa7510f292..d0003f14877514a0ea31ee9f849c4968
 +    /// rustls rejected the certificate key.
 +    #[error("the certificate key is not usable: {0}")]
 +    CertResolver(rustls::Error),
- }
++}
 +
 +/// Build a crypto provider that offers and accepts the given key exchange groups.
 +fn provider_with_kx_groups(
@@ -135,7 +137,7 @@ index b264737b49da5331e2bbd814449749fa7510f292..d0003f14877514a0ea31ee9f849c4968
 +
 +/// Create a TLS client configuration for libp2p with an explicit key exchange group list.
 +///
-+/// The groups are offered and accepted in order, most preferred first. An empty list or a list
++/// The client offers the groups in this order, most preferred first. An empty list or a list
 +/// rustls cannot use with TLS 1.3 is [`ConfigError::Builder`]. The stock builders keep the rustls
 +/// default list.
 +pub fn make_client_config_with_kx_groups(
@@ -167,9 +169,10 @@ index b264737b49da5331e2bbd814449749fa7510f292..d0003f14877514a0ea31ee9f849c4968
 +
 +/// Create a TLS server configuration for libp2p with an explicit key exchange group list.
 +///
-+/// The groups are offered and accepted in order, most preferred first. An empty list or a list
-+/// rustls cannot use with TLS 1.3 is [`ConfigError::Builder`]. The stock builders keep the rustls
-+/// default list.
++/// The server accepts only the groups in the list. The order of the client decides among them:
++/// the rustls 0.23.46 server takes the first client group that it supports, so the order of this
++/// list sets no server preference. An empty list or a list rustls cannot use with TLS 1.3 is
++/// [`ConfigError::Builder`]. The stock builders keep the rustls default list.
 +pub fn make_server_config_with_kx_groups(
 +    keypair: &Keypair,
 +    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
@@ -191,8 +194,7 @@ index b264737b49da5331e2bbd814449749fa7510f292..d0003f14877514a0ea31ee9f849c4968
 +    crypto.key_log = Arc::new(rustls::KeyLogFile::new());
 +
 +    Ok(crypto)
-+}
-\ No newline at end of file
+ }
 diff --git patched/tests/kx_groups.rs patched/tests/kx_groups.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..02d98b5066003cf64cf580be60e4a450ffe36420

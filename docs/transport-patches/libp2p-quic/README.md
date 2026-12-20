@@ -240,35 +240,48 @@ The `require_post_quantum_key_exchange` key of the node's QUIC config refuses
 every connection whose handshake negotiated another group. The transport sends
 `CONNECTION_CLOSE` with the application error code `0x4b58` and the reason
 `post-quantum key exchange required`, and the handshake fails with
-`KeyExchangeDowngrade`. The key defaults to `false`. With the default
-`key_exchange_groups` list the TLS handshake itself refuses a peer that offers
-no hybrid group, so the strict key only matters when the list also carries a
-classical group. Rollout for such a list: deploy with the key `false`, watch
-the counter until every peer reports `X25519MLKEM768`, then set the key to
-`true` on every node. A peer on `v0.15.0-adiri` or a later release offers the
-hybrid group first, so it keeps connecting under the strict policy.
+`KeyExchangeDowngrade`. The key defaults to `false`. The node refuses to start
+with the key `true` while `key_exchange_groups` carries a classical group.
+Rollout from a list with a classical fallback: deploy with the key `false`,
+watch the counter until no classical series grows, remove the classical
+entries from `key_exchange_groups` on every node, then set the key to `true`.
+With a hybrid-only list the TLS handshake itself refuses a peer that offers no
+hybrid group, so the strict key does not change which peers connect. The key
+asserts the policy: startup refuses a list that adds a classical entry again,
+and the transport refuses a completed handshake whose group is not the hybrid,
+which a TLS stack change could otherwise let through. Issue #1959 keeps the
+key for the level-5 hybrid. A peer on `v0.15.0-adiri` or a later release
+offers the hybrid group first, so it keeps connecting under the strict policy.
 
 The `key_exchange_groups` key of the node's QUIC config is the list of TLS key
-exchange groups the node offers and accepts, most preferred first. The default
-is `["X25519MLKEM768"]`. Accepted names: `X25519MLKEM768`, `X25519`,
-`secp256r1`, `secp384r1`, `SecP384r1MLKEM1024` (rejected at startup until the
-rustls release that ships it), `MLKEM768` and `MLKEM1024` (always rejected:
-pure ML-KEM is not offered). The node refuses to start on an empty list, a
-duplicate, an unsupported name, or a classical name while
-`require_post_quantum_key_exchange` is true.
+exchange groups of the node, most preferred first. The node offers the groups
+in this order when it dials. When it listens, the order of the dialer decides
+among the groups in the list: the rustls 0.23.46 server takes the first client
+group that it supports, so a list with a classical fallback lets any dialer
+pick the classical group. The default is `["X25519MLKEM768"]`. Accepted names:
+`X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, `SecP384r1MLKEM1024`
+(rejected at startup until the rustls release that ships it), `MLKEM768` and
+`MLKEM1024` (always rejected: pure ML-KEM is not offered). The node refuses to
+start on an empty list, a duplicate, an unsupported name, a list with no
+hybrid group, or a classical name while `require_post_quantum_key_exchange` is
+true. The node logs the effective list and the strict key once at `info` when
+it starts.
 
 The list decides what a classical-only peer sees, that is a peer whose TLS
 stack offers no ML-KEM group. With the default list the TLS handshake fails
 inside the QUIC accept in both policy modes: the listener reports a listener
 error, no handshake completes, and the counter records nothing. With the
-two-entry list `["X25519MLKEM768", "X25519"]` two patched peers still negotiate
+two-entry list `["X25519MLKEM768", "X25519"]`, which the node accepts only
+with the strict key `false`, two patched peers still negotiate
 `X25519MLKEM768`, a classical-only peer falls back to `X25519`, the handshake
-completes, the counter records the group, and the strict key decides whether
-the connection stays open.
+completes, and the counter records the group. The counter informs the rollout
+only while the list carries a classical fallback: under the default list only
+`X25519MLKEM768` can complete, so the other series stay at zero.
 
-Under a list with a classical fallback the strict check runs after the TLS
-handshake: a classical-only peer spends one handshake before the node refuses
-it, and it cannot read or write application data. rustls resumes sessions in
+The strict check runs after the TLS handshake. A validated node cannot run it
+under a list with a classical fallback. Where a handshake still completes on
+another group, the peer spends one handshake before the node refuses it, and
+it cannot read or write application data. rustls resumes sessions in
 `psk_dhe_ke` mode only: the client offers `PSK_DHE_KE` and nothing else
 (`rustls` 0.23.46 `src/client/hs.rs:324-327`, encoded at
 `src/msgs/handshake.rs:655-656`) and the server declines resumption without it

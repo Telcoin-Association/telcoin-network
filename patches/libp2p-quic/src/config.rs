@@ -213,8 +213,12 @@ impl Config {
         self
     }
 
-    /// Offer and accept only `groups` in every TLS handshake, in this order, most preferred
-    /// first.
+    /// Use only `groups` for the key exchange of every TLS handshake.
+    ///
+    /// When the node dials, it offers these groups in this order, most preferred first. When
+    /// the node listens, it accepts only the groups in this list, and the order of the dialer
+    /// decides among them: the rustls 0.23.46 server takes the first group the client offers
+    /// that it also supports. The order of this list sets no preference for the listener.
     ///
     /// Both the client and the server TLS configuration are rebuilt from the node identity
     /// through the carried libp2p-tls list builders. An empty list, or a list rustls cannot use

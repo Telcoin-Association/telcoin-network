@@ -435,7 +435,10 @@ fn established_connection_bounds(budget: Option<SwarmNetworkBudget>) -> (u32, u3
 ///
 /// The transport reports every handshake, inbound and outbound, before its post-quantum
 /// policy decides whether the connection stays open. A classical group that strict mode then
-/// refuses still counts, so the metric shows what peers offer, not only what the node keeps.
+/// refuses still counts, so the metric shows the group each completed handshake negotiated,
+/// not only what the node keeps. Under the default list only `X25519MLKEM768` can complete, so
+/// the other series stay at zero; the counter informs the rollout only while the list carries a
+/// classical fallback.
 /// The label comes from [`KeyExchangeGroup`]: `none` means quinn exposed no handshake data,
 /// `other` means a group outside the four named ones. The transport logs the peer itself.
 fn observe_key_exchange(metrics: &SwarmMetrics, group: Option<rustls::NamedGroup>) {
@@ -470,11 +473,14 @@ pub(crate) fn rustls_kx_groups(
 /// wiring test in `tests/key_exchange.rs` pins both lines, because losing either one would
 /// make strict mode a silent no-op. The configured group list is installed first; the rebuild
 /// can fail, so this runs before the swarm builder, whose QUIC closure cannot return an error.
+/// The startup validation of the list runs first, so every swarm gets every rule and not only
+/// the rules that `rustls_kx_groups` and rustls enforce.
 pub(crate) fn key_exchange_wiring(
     quic_config: &tn_config::QuicConfig,
     metrics: SwarmMetrics,
     config: libp2p::quic::Config,
 ) -> Result<libp2p::quic::Config, NetworkError> {
+    quic_config.validate_key_exchange_groups()?;
     let groups = rustls_kx_groups(&quic_config.key_exchange_groups)?;
     let mut config = config.with_key_exchange_groups(&groups)?;
     config.require_post_quantum_key_exchange = quic_config.require_post_quantum_key_exchange;

@@ -107,8 +107,13 @@ mod tests {
     const P384_POINT_BYTES: usize = 97;
     const ML_KEM_768_ENCAPSULATION_KEY_BYTES: usize = 1184;
     const X25519_KEY_BYTES: usize = 32;
+    /// Upper bound of the model for the ClientHello bytes outside the key shares, QUIC transport
+    /// parameters included. The measurement test below keeps it from going stale.
     const CLIENT_HELLO_OVERHEAD_BYTES: usize = 512;
     const QUIC_MIN_INITIAL_DATAGRAM_BYTES: usize = 1200;
+    /// QUIC transport parameter bytes of the measured hello: the upper end of the 60 to 150
+    /// bytes a node sends.
+    const TRANSPORT_PARAMETER_BYTES: usize = 150;
 
     /// Worst case: both hybrid key shares (X25519MLKEM768 = 1184 + 32 bytes,
     /// SecP384r1MLKEM1024 = 1568 + 97 bytes) plus the fixed ClientHello overhead.
@@ -118,38 +123,84 @@ mod tests {
             + CLIENT_HELLO_OVERHEAD_BYTES
     }
 
-    /// A worst-case ClientHello of 3393 bytes (2881 bytes of hybrid key shares plus 512 bytes
-    /// of overhead) fits the 5888-byte inbound budget of four 1472-byte datagrams.
+    /// The upper bound of the model for a ClientHello with both hybrid key shares is 3393 bytes
+    /// (2881 bytes of key shares plus 512 bytes of overhead). The bound is within the 5888 bytes
+    /// that quinn buffers for the datagrams after the first one of an attempt. The comparison
+    /// does not count the first datagram, which quinn does not charge, so it is on the safe side.
     #[test]
-    fn client_hello_with_ml_kem_1024_hybrid_fits_the_datagram_budget() {
+    fn ml_kem_1024_hybrid_client_hello_upper_bound_is_within_the_buffered_bytes(
+    ) -> Result<(), std::num::TryFromIntError> {
         let worst_case = worst_case_client_hello_bytes();
-        let datagram_bytes: usize = usize::try_from(MAX_UDP_PAYLOAD_BYTES).unwrap();
+        let datagram_bytes = usize::try_from(MAX_UDP_PAYLOAD_BYTES)?;
         assert!(
             datagram_bytes >= QUIC_MIN_INITIAL_DATAGRAM_BYTES,
             "inbound datagram size {datagram_bytes} must be at least the RFC 9000 minimum {QUIC_MIN_INITIAL_DATAGRAM_BYTES}"
         );
-        let budget: usize = usize::try_from(DATAGRAMS_PER_ATTEMPT).unwrap() * datagram_bytes;
+        let buffered = usize::try_from(DATAGRAMS_PER_ATTEMPT)?.saturating_mul(datagram_bytes);
         assert!(
-            worst_case <= budget,
-            "worst-case ClientHello is {worst_case} bytes but the inbound budget is {budget} bytes"
+            worst_case <= buffered,
+            "the ClientHello upper bound is {worst_case} bytes but quinn buffers {buffered} bytes after the first datagram"
         );
+        Ok(())
     }
 
-    /// The 3393-byte worst case needs three 1200-byte datagrams, within the recorded
-    /// `DATAGRAMS_PER_ATTEMPT` of four.
+    /// The 3393-byte upper bound takes at most three 1200-byte datagrams. The two after the
+    /// first one are within `DATAGRAMS_PER_ATTEMPT`, which counts the datagrams after the first.
     #[test]
-    fn client_hello_with_ml_kem_1024_hybrid_needs_the_recorded_datagram_count(
+    fn ml_kem_1024_hybrid_client_hello_upper_bound_is_within_the_buffered_datagram_count(
     ) -> Result<(), std::num::TryFromIntError> {
-        let datagrams_needed =
+        let datagrams_at_most =
             worst_case_client_hello_bytes().div_ceil(QUIC_MIN_INITIAL_DATAGRAM_BYTES);
+        let after_first = datagrams_at_most.saturating_sub(1);
         let recorded = usize::try_from(DATAGRAMS_PER_ATTEMPT)?;
         assert_eq!(
-            datagrams_needed, 3,
-            "worst-case ClientHello needs {datagrams_needed} 1200-byte datagrams, expected 3"
+            datagrams_at_most, 3,
+            "the ClientHello upper bound takes {datagrams_at_most} 1200-byte datagrams, expected 3"
         );
         assert!(
-            datagrams_needed <= recorded,
-            "worst-case ClientHello needs {datagrams_needed} datagrams but DATAGRAMS_PER_ATTEMPT is {recorded}"
+            after_first <= recorded,
+            "the ClientHello upper bound takes {after_first} datagrams after the first but DATAGRAMS_PER_ATTEMPT is {recorded}"
+        );
+        Ok(())
+    }
+
+    /// A real ClientHello for the default hybrid-only list stays under the model. The hello is
+    /// built through the carried `libp2p-tls` client config and a rustls QUIC client connection.
+    /// The measured hello is within the upper bound of the model for that list, and the measured
+    /// bytes outside the key share are within `CLIENT_HELLO_OVERHEAD_BYTES`, so a rustls or
+    /// `libp2p-tls` change that grows the hello past the constant fails here.
+    #[test]
+    fn measured_hybrid_only_client_hello_is_within_the_model_upper_bound() -> eyre::Result<()> {
+        let groups = crate::consensus::rustls_kx_groups(
+            &tn_config::QuicConfig::default().key_exchange_groups,
+        )?;
+        let keypair = libp2p::identity::Keypair::generate_ed25519();
+        let tls = libp2p_tls::make_client_config_with_kx_groups(&keypair, None, &groups)?;
+        let mut connection = rustls::quic::ClientConnection::new(
+            Arc::new(tls),
+            rustls::quic::Version::V1,
+            rustls::pki_types::ServerName::try_from("l")?,
+            vec![0; TRANSPORT_PARAMETER_BYTES],
+        )?;
+        let mut hello = Vec::new();
+        let _keys = connection.write_hs(&mut hello);
+        let measured = hello.len();
+        let key_share = ML_KEM_768_ENCAPSULATION_KEY_BYTES + X25519_KEY_BYTES;
+        let overhead = measured
+            .checked_sub(key_share)
+            .ok_or_else(|| eyre::eyre!("the {measured}-byte hello holds no hybrid key share"))?;
+        let upper_bound = key_share + CLIENT_HELLO_OVERHEAD_BYTES;
+        assert!(
+            measured <= upper_bound,
+            "the measured ClientHello is {measured} bytes but the upper bound of the model is {upper_bound} bytes"
+        );
+        assert!(
+            CLIENT_HELLO_OVERHEAD_BYTES >= overhead,
+            "the measured overhead is {overhead} bytes but CLIENT_HELLO_OVERHEAD_BYTES is {CLIENT_HELLO_OVERHEAD_BYTES}"
+        );
+        assert!(
+            measured <= worst_case_client_hello_bytes(),
+            "the measured ClientHello is {measured} bytes, above the worst case of the model"
         );
         Ok(())
     }

@@ -9,6 +9,7 @@
 
 use crate::{
     consensus::{key_exchange_wiring, rustls_kx_groups},
+    error::NetworkError,
     metrics::SwarmMetrics,
     types::NetworkType,
 };
@@ -298,13 +299,18 @@ async fn two_entry_list_negotiates_first_entry_when_both_support_it() -> eyre::R
     Ok(())
 }
 
-/// Under the strict policy the listener refuses a client that offers X25519 alone: the
-/// upgrade fails with the downgrade error and the client sees the `0x4b58` close.
+/// The strict check of the transport refuses a completed classical handshake: the upgrade
+/// fails with the downgrade error and the client sees the `0x4b58` close. The listener is built
+/// through the carried libp2p-quic setters, not through `key_exchange_wiring`, because the
+/// startup validation refuses a strict config whose list carries a classical group. The test
+/// therefore covers the runtime check a validated node keeps as its last line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn strict_mode_refuses_classical_only_peer() -> eyre::Result<()> {
+async fn strict_transport_refuses_classical_handshake_without_startup_validation(
+) -> eyre::Result<()> {
     let seen = Observed::default();
     let (listener, addr) =
-        listen(observing_config(&Keypair::generate_ed25519(), true, &seen)).await?;
+        listen(observing_config_with_groups(&Keypair::generate_ed25519(), true, &seen, TWO_ENTRY)?)
+            .await?;
     let (server, mut inbound) = serve(listener);
     let client_key = Keypair::generate_ed25519();
     let (_endpoint, dialed) = dial_classical_only(&client_key, &addr).await?;
@@ -435,4 +441,43 @@ async fn key_exchange_wiring_installs_the_default_list() -> eyre::Result<()> {
     assert_matches!(outcome, Err(QuicError::Connection(_)));
     server.abort();
     Ok(())
+}
+
+/// `key_exchange_wiring` runs the startup validation, so every swarm gets every rule. A strict
+/// config whose list carries a classical group and a list with a duplicate are both refused
+/// before the transport config is rebuilt.
+#[test]
+fn key_exchange_wiring_refuses_a_list_the_startup_validation_refuses() {
+    let wire = |quic_config: &QuicConfig| {
+        key_exchange_wiring(
+            quic_config,
+            SwarmMetrics::new_for(&NetworkType::Worker(2)),
+            QuicTransportConfig::new(&Keypair::generate_ed25519()),
+        )
+        .map(|_config| ())
+    };
+    let strict_with_classical = QuicConfig {
+        require_post_quantum_key_exchange: true,
+        key_exchange_groups: TWO_ENTRY.to_vec(),
+        ..QuicConfig::default()
+    };
+    assert_matches!(
+        wire(&strict_with_classical),
+        Err(NetworkError::KeyExchangeGroups(KeyExchangeGroupError::ClassicalInStrictMode(
+            KeyExchangeGroupName::X25519
+        )))
+    );
+    let duplicate = QuicConfig {
+        key_exchange_groups: vec![
+            KeyExchangeGroupName::X25519Mlkem768,
+            KeyExchangeGroupName::X25519Mlkem768,
+        ],
+        ..QuicConfig::default()
+    };
+    assert_matches!(
+        wire(&duplicate),
+        Err(NetworkError::KeyExchangeGroups(KeyExchangeGroupError::Duplicate(
+            KeyExchangeGroupName::X25519Mlkem768
+        )))
+    );
 }

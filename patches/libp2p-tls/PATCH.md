@@ -33,9 +33,10 @@ accept a chosen ordered list. The patch adds, next to the untouched stock builde
 
 - `make_client_config_with_kx_groups(keypair, remote_peer_id, groups)` and
   `make_server_config_with_kx_groups(keypair, groups)`, both returning `Result<_, ConfigError>`.
-  The groups are offered and accepted in order, most preferred first. An empty list or a list
-  rustls cannot use with TLS 1.3 is `ConfigError::Builder`. The stock builders keep the rustls
-  default list.
+  The client builder offers the groups in order, most preferred first. The server builder
+  accepts only the groups in the list, and the order of the client decides among them. An
+  empty list or a list rustls cannot use with TLS 1.3 is `ConfigError::Builder`. The stock
+  builders keep the rustls default list.
 - `ConfigError`, the error type of the new builders: `Certificate` (the libp2p certificate
   could not be generated), `Builder` (rustls rejected the key exchange group list for TLS
   1.3) and `CertResolver` (rustls rejected the certificate key).
@@ -55,12 +56,21 @@ five new tests: `kx_group_list_restricts_the_offered_groups`,
 because the crates.io package excludes `src/test_assets` (the `exclude` line in
 `patches/libp2p-tls/Cargo.toml`), so the lib test target of the carried crate cannot compile.
 The tests run from the repository root with
-`cargo test --locked --manifest-path patches/libp2p-tls/Cargo.toml --test kx_groups`, and CI
-runs that command in `.github/workflows/pr.yaml` and `.github/workflows/main-compiles.yaml`
-(step name `Test the carried TLS key exchange group lists`). The crate has its own
-`Cargo.lock` for that `--locked` run. That lock resolves rustls 0.23.49, rustls-webpki
-0.103.17 and AWS-LC 1.20.0 / 0.48.0, a newer stack than the node build in the resolved-stack
-bullet above; the node stack is covered by the tests in `crates/network-libp2p`.
+`cargo test --locked --manifest-path patches/libp2p-tls/Cargo.toml --test kx_groups --test smoke`,
+and CI runs that command in `.github/workflows/pr.yaml` and
+`.github/workflows/main-compiles.yaml` (step name
+`Test the carried TLS key exchange group lists`). The crate has its own `Cargo.lock` for that
+`--locked` run. That lock pins the provider stack of the node build in the resolved-stack
+bullet above: rustls 0.23.46, rustls-webpki 0.103.16, AWS-LC 1.18.1 / 0.45.0,
+libp2p-identity 0.3.0 and tokio 1.53.1. The carried tests therefore run on the stack the node
+ships.
+
+Key logging: the list builders set `key_log` to `rustls::KeyLogFile`, exactly as the stock
+builders do since 0.6.3. The effective configuration of the node is therefore unchanged:
+rustls writes TLS secrets to the file that an inherited `SSLKEYLOGFILE` names, and writes
+nothing when the variable is unset. This carry makes no production key-logging decision. To
+drop `KeyLogFile` from the list builders is a separate decision, and no check in this carry
+proves that `SSLKEYLOGFILE` is unset on a node.
 
 Upstream PR libp2p/rust-libp2p#6854 adds a boolean `require_post_quantum` instead of a list.
 The carried builders are the list-shaped superset, and the patch goes away once upstream
