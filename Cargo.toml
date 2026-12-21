@@ -193,6 +193,9 @@ reth-metrics = { path = "vendor/reth/crates/metrics" }
 alloy = { version = "1.6.3", features = ["full", "rand"] }
 alloy-rlp = "0.3.13"
 alloy-evm = { version = "0.27.2" }
+# ML-DSA-65 verification for the EIP-8051 precompile. Default features are off: `ring-io` and
+# `ring-sig-verify` pull `untrusted` 0.7.1, a package that Cargo.lock does not hold.
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 # Same requirement as vendor/reth/Cargo.toml; tn-reth names it only to set features.
 revm = { version = "34.0.0", default-features = false }
 # Same requirement and features as reth-network-api's (vendor/reth); tn-reth names its secp256k1.

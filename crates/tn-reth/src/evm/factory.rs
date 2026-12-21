@@ -8,9 +8,14 @@
 //! how an EVM was obtained. That uniformity is a determinism requirement: if a simulation or
 //! read-only EVM saw a different precompile set than consensus execution, the same
 //! transaction could produce different results on different paths and fork the chain.
+//!
+//! The ML-DSA-65 precompile depends on the spec. Both constructors add it from Osaka through
+//! the same `ml_dsa_precompile_active` gate, so the precompile set still matches on every path.
 
 use super::{
-    bls_precompile::add_bls_precompile, tel_precompile::add_telcoin_precompile,
+    bls_precompile::add_bls_precompile,
+    ml_dsa_precompile::{add_ml_dsa_precompile, ml_dsa_precompile_active},
+    tel_precompile::add_telcoin_precompile,
     TNBlockExecutionCtx, TNBlockExecutor, TNContext as _, TNContextBuilder as _, TNEvm,
     TNEvmContext,
 };
@@ -66,6 +71,9 @@ impl EvmFactory for TNEvmFactory {
                     ));
                     add_telcoin_precompile(&mut map);
                     add_bls_precompile(&mut map);
+                    if ml_dsa_precompile_active(spec_id) {
+                        add_ml_dsa_precompile(&mut map);
+                    }
                     map
                 }),
             inspect: false,
@@ -91,6 +99,9 @@ impl EvmFactory for TNEvmFactory {
                     ));
                     add_telcoin_precompile(&mut map);
                     add_bls_precompile(&mut map);
+                    if ml_dsa_precompile_active(spec_id) {
+                        add_ml_dsa_precompile(&mut map);
+                    }
                     map
                 }),
             inspect: true,

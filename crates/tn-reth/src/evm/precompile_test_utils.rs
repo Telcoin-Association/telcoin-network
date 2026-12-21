@@ -14,6 +14,7 @@ use crate::{
     evm::{
         bls_precompile::add_bls_precompile,
         context::{TNEvmContext, TelcoinEvm},
+        ml_dsa_precompile::add_ml_dsa_precompile,
         tel_precompile::{add_telcoin_precompile, TELCOIN_PRECOMPILE_ADDRESS},
     },
     system_calls::PRECOMPILE_GENESIS_BYTECODE,
@@ -176,10 +177,12 @@ impl TestEnv {
         let block = BlockEnv { timestamp: U256::from(1000), ..Default::default() };
         let context = Context::mainnet().with_db(db).with_block(block);
 
-        // Register both native precompiles, mirroring the production factory.
+        // Register the native precompiles. ML-DSA-65 is always on here; the factory gates it
+        // on Osaka.
         let mut precompiles = PrecompilesMap::from(EthPrecompiles::default());
         add_telcoin_precompile(&mut precompiles);
         add_bls_precompile(&mut precompiles);
+        add_ml_dsa_precompile(&mut precompiles);
 
         let evm = Evm {
             ctx: context,

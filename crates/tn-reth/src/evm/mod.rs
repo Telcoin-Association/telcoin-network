@@ -44,6 +44,7 @@ mod config;
 mod context;
 mod factory;
 mod handler;
+mod ml_dsa_precompile;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod precompile_test_utils;
 mod tel_precompile;
@@ -54,6 +55,9 @@ pub use bls_precompile::{add_bls_precompile, BLS_G1_PRECOMPILE_ADDRESS};
 pub(crate) use config::*;
 pub(crate) use context::*;
 pub(crate) use factory::*;
+pub use ml_dsa_precompile::{
+    add_ml_dsa_precompile, ml_dsa_precompile_active, ML_DSA_65_PRECOMPILE_ADDRESS,
+};
 #[cfg(feature = "faucet")]
 pub use tel_precompile::faucet_mint_role_slot;
 #[cfg(not(feature = "faucet"))]
