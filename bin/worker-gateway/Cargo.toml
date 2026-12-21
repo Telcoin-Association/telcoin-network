@@ -64,9 +64,10 @@ serde_yaml = { workspace = true }
 url = { workspace = true }
 humantime = { workspace = true }
 
-# telcoin
+# telcoin: the two workspace crates that build without the node's crates. Not tn-types, which
+# brings in libp2p, reth and the consensus types (#1676).
 tn-metrics = { workspace = true }
-tn-types = { workspace = true }
+tn-primitives = { workspace = true }
 
 # `TCP_USER_TIMEOUT` on accepted connections (see `server::set_tcp_user_timeout`);
 # the socket option is Linux-family only, so the dependency is too.
@@ -75,7 +76,7 @@ socket2 = { workspace = true }
 
 [dev-dependencies]
 # transaction bodies of every EIP-2718 type (and the blob sidecar) for the
-# screen tests' fixtures; `tn-types` re-exports only some of them.
+# screen tests' fixtures, and the signing and hashing they need.
 alloy = { workspace = true }
 # the worker's JSON-RPC request types (jsonrpsee 0.26, already in the
 # workspace), for the test that checks the scan against how the worker parses

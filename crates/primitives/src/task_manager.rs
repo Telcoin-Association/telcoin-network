@@ -1,7 +1,9 @@
 //! Task manager interface to spawn tasks to the tokio runtime.
 
 use crate::{error::NodeForked, ShutdownNotifier};
-use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
+#[cfg(any(test, feature = "reth"))]
+use futures::future::BoxFuture;
+use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use std::{
     fmt::{Debug, Display},
     future::Future,
@@ -247,6 +249,7 @@ impl TaskSpawner {
 
     /// Internal method to spawn and manage tasks. Critical and blocking bools are used to spawn and
     /// track the correct type.
+    #[cfg(any(test, feature = "reth"))]
     fn spawn_reth_task(
         &self,
         name: &str,
@@ -376,7 +379,8 @@ impl TaskManager {
         self.tasks.push(TaskHandle::new(name, handle, critical));
     }
 
-    /// Return a clonable spawner (also implements Reth's TaskSpawner trait).
+    /// Return a clonable spawner. With the `reth` feature it also implements reth's
+    /// `TaskSpawner` trait.
     pub fn get_spawner(&self) -> TaskSpawner {
         TaskSpawner {
             new_task_tx: self.new_task_tx.clone(),
@@ -785,6 +789,7 @@ impl Debug for TaskManager {
     }
 }
 
+#[cfg(any(test, feature = "reth"))]
 impl reth_tasks::TaskSpawner for TaskSpawner {
     fn spawn_task(&self, fut: BoxFuture<'static, ()>) -> JoinHandle<()> {
         self.spawn_reth_task("reth-task", fut, false, false)
@@ -818,9 +823,11 @@ impl reth_tasks::TaskSpawner for TaskSpawner {
 /// ran untracked, and a panic left the RPC cache dead with the node running; tracked, they
 /// release what they hold (the provider, so the database) when the node's tasks shut down, and
 /// a panic still only ends them. [`TaskSpawner::non_critical`] makes one.
+#[cfg(any(test, feature = "reth"))]
 #[derive(Clone, Debug)]
 pub struct NonCriticalTaskSpawner(TaskSpawner);
 
+#[cfg(any(test, feature = "reth"))]
 impl TaskSpawner {
     /// A reth spawner on this manager whose critical tasks are tracked as non-critical
     /// ([`NonCriticalTaskSpawner`]).
@@ -829,6 +836,7 @@ impl TaskSpawner {
     }
 }
 
+#[cfg(any(test, feature = "reth"))]
 impl reth_tasks::TaskSpawner for NonCriticalTaskSpawner {
     fn spawn_task(&self, fut: BoxFuture<'static, ()>) -> JoinHandle<()> {
         self.0.spawn_reth_task("reth-task", fut, false, false)
@@ -870,10 +878,13 @@ pub struct TasksStopped {
 /// Indicate a non-normal exit on a a taskmanager join.
 #[derive(Debug, Error)]
 pub enum TaskJoinError {
+    /// The named critical task returned `Ok`.
     #[error("Critical task {0} has exited unexpectedly: OK")]
     CriticalExitOk(String),
+    /// The named critical task panicked or was cancelled.
     #[error("Critical task {0} has exited unexpectedly (join error): {1}")]
     CriticalJoinError(String, JoinError),
+    /// The named critical task returned an error.
     #[error("Critical task {0} has exited unexpectedly: {1}")]
     CriticalExitError(String, TaskError),
 }

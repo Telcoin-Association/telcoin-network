@@ -9944,6 +9944,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-process",
+ "tn-primitives",
  "tn-types",
  "tokio",
  "tracing",
@@ -10126,6 +10127,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tn-primitives"
+version = "1.0.1"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "eyre",
+ "futures",
+ "parking_lot",
+ "reth-tasks",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "tn-reth"
 version = "1.0.1"
 dependencies = [
@@ -10295,7 +10312,6 @@ dependencies = [
  "bs58",
  "clap",
  "eyre",
- "futures",
  "hex",
  "indexmap 2.13.0",
  "libp2p",
@@ -10305,7 +10321,6 @@ dependencies = [
  "reth-chainspec",
  "reth-ethereum-primitives",
  "reth-primitives-traits",
- "reth-tasks",
  "roaring 0.10.12",
  "secp256k1 0.31.1",
  "serde",
@@ -10314,6 +10329,7 @@ dependencies = [
  "serde_with 2.3.3",
  "serde_yaml",
  "thiserror 1.0.69",
+ "tn-primitives",
  "tn-storage",
  "tn-test-utils-committee",
  "tokio",
@@ -10390,7 +10406,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tn-metrics",
- "tn-types",
+ "tn-primitives",
  "tokio",
  "tokio-rustls",
  "tower-http",

@@ -14,11 +14,15 @@ eyre = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 metrics-process = { workspace = true }
-tn-types = { workspace = true }
+# the task spawner the scrape server runs on; not tn-types, so that the worker gateway, which
+# serves metrics, does not build the node's crates
+tn-primitives = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "macros"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# the batch limits the histogram bucket tests check the layouts against
+tn-types = { workspace = true }
 tokio = { workspace = true, features = [
     "rt-multi-thread",
     "net",

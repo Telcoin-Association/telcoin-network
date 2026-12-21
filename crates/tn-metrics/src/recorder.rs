@@ -85,7 +85,7 @@ const GAS_BUCKETS: &[f64] = &[
 /// uses at least 21,000 gas. That is 30,000,000 / 21,000 = 1,428 today. The bounds at 750 and
 /// 1,250 resolve the band between a half full batch and a full batch.
 ///
-/// [`tn_types::max_batch_gas`] takes an epoch so that a fork can raise it. A fork that raises it
+/// `tn_types::max_batch_gas` takes an epoch so that a fork can raise it. A fork that raises it
 /// must also raise the top bucket here. `test_batch_transactions_buckets_cover_full_batch` fails
 /// until it does.
 const BATCH_TRANSACTIONS_BUCKETS: &[f64] =
@@ -101,7 +101,7 @@ const BATCH_TRANSACTIONS_BUCKETS: &[f64] =
 /// n = 4 commit 5 + 8 + 8 = 21 certificates.
 ///
 /// The layout is sized for a 50-authority committee at full headers: 50 authorities * 2
-/// certificates * [`tn_types::MAX_HEADER_NUM_OF_BATCHES`] (10) = 1,000 batches. These are the
+/// certificates * `tn_types::MAX_HEADER_NUM_OF_BATCHES` (10) = 1,000 batches. These are the
 /// same bounds as before #1511, so this series keeps its `le` label set across the upgrade.
 ///
 /// A larger committee, a deeper sub-DAG after a skipped leader, or a higher

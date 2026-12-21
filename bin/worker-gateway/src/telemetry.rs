@@ -79,7 +79,7 @@ use std::{
 };
 
 use metrics::{counter, gauge, histogram, Gauge};
-use tn_types::{Noticer, TaskError};
+use tn_primitives::{Noticer, TaskError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
@@ -821,7 +821,7 @@ mod tests {
         // the first event is logged, the second only counted
         assert_eq!(THROTTLE.admit(), Some(0));
         assert_eq!(THROTTLE.admit(), None);
-        let shutdown = tn_types::Notifier::new();
+        let shutdown = tn_primitives::Notifier::new();
         let noticer = shutdown.subscribe();
         shutdown.notify();
         tokio::time::timeout(Duration::from_secs(1), run_throttle_summaries(&THROTTLES, noticer))

@@ -1,0 +1,42 @@
+[package]
+name = "tn-primitives"
+version.workspace = true
+edition = "2021"
+# Split out of tn-types, so it keeps that crate's license and authors.
+license = "Apache-2.0"
+authors = [
+    "Grant Kee <grant@telcoin.org>",
+    "Steven Stanfield <steve@telcoin.org>",
+    "Markus Osterlund <markus@telcoin.org>",
+    "Mysten Labs <build@mystenlabs.com>",
+]
+description = "The part of tn-types that needs no node crate: the task manager and the transaction types the worker gateway screens with."
+publish = false
+
+[dependencies]
+alloy-consensus = { workspace = true, features = ["std"] }
+alloy-eips = { workspace = true, features = ["std"] }
+alloy-primitives = { workspace = true, features = ["std"] }
+eyre = { workspace = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "signal", "time"] }
+tracing = { workspace = true }
+
+# `reth` feature: the reth task-spawner implementations for the node.
+reth-tasks = { workspace = true, optional = true }
+
+[dev-dependencies]
+# the reth task-spawner implementations are compiled for the tests without the feature
+reth-tasks = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[features]
+default = []
+# Implements reth's `TaskSpawner` for the task manager's spawner. The node enables it through
+# `tn-types`; the worker gateway leaves it off, which keeps reth out of its build.
+reth = ["dep:reth-tasks"]
+
+[lints]
+workspace = true

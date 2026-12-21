@@ -76,7 +76,7 @@ use serde::{
     Deserialize, Deserializer,
 };
 use serde_json::de::SliceRead;
-use tn_types::{Decodable2718, PooledTransaction, Typed2718, B256};
+use tn_primitives::{Decodable2718, PooledTransaction, Typed2718, B256};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -2778,7 +2778,7 @@ fn screen_transaction(raw: &RawTransaction<'_>) -> Result<PooledTransaction, Gat
     // a typed envelope starts with its type byte, 0x01..=0x7f; a legacy
     // transaction is an rlp list, from 0xc0
     let refused = raw.first().copied().filter(|&ty| {
-        (1..=0x7f).contains(&ty) && !tn_types::batch_allowlisted_tx_type(&EnvelopeType(ty))
+        (1..=0x7f).contains(&ty) && !tn_primitives::batch_allowlisted_tx_type(&EnvelopeType(ty))
     });
     if let Some(ty) = refused {
         return Err(GatewayError::UnsupportedTransactionType(ty));
@@ -2786,7 +2786,7 @@ fn screen_transaction(raw: &RawTransaction<'_>) -> Result<PooledTransaction, Gat
     let mut buf = raw.as_ref();
     match PooledTransaction::decode_2718(&mut buf) {
         Err(_) => Err(GatewayError::InvalidTransaction),
-        Ok(tx) if !tn_types::batch_allowlisted_tx_type(&tx) => {
+        Ok(tx) if !tn_primitives::batch_allowlisted_tx_type(&tx) => {
             Err(GatewayError::UnsupportedTransactionType(tx.ty()))
         }
         Ok(tx) => Ok(tx),
@@ -2794,7 +2794,7 @@ fn screen_transaction(raw: &RawTransaction<'_>) -> Result<PooledTransaction, Gat
 }
 
 /// An EIP-2718 type byte on its own, so [`screen_transaction`] can ask
-/// [`tn_types::batch_allowlisted_tx_type`] about a typed envelope before it
+/// [`tn_primitives::batch_allowlisted_tx_type`] about a typed envelope before it
 /// decodes the transaction, and the allowlist keeps one definition.
 struct EnvelopeType(u8);
 
@@ -2831,7 +2831,7 @@ fn may_name_a_routed_method(body: &[u8]) -> bool {
 /// Decode a hex string as the worker's `Bytes` parameter reads it (one
 /// lowercase `0x` prefix, or none), or `None` if the worker would refuse it.
 fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    tn_types::hex::decode(value).ok()
+    tn_primitives::hex::decode(value).ok()
 }
 
 #[cfg(test)]
@@ -2844,13 +2844,20 @@ mod tests {
         server::inflight_slots,
     };
     use alloy::{
-        consensus::{TxEip1559, TxEip2930, TxEip4844, TxEip4844WithSidecar, TxEip7702, TxLegacy},
-        eips::{eip4844::BlobTransactionSidecar, eip7594::BlobTransactionSidecarVariant},
+        consensus::{
+            SignableTransaction, TxEip1559, TxEip2930, TxEip4844, TxEip4844WithSidecar, TxEip7702,
+            TxLegacy,
+        },
+        eips::{
+            eip2718::Encodable2718, eip4844::BlobTransactionSidecar,
+            eip7594::BlobTransactionSidecarVariant,
+        },
+        primitives::{keccak256, U256},
+        signers::Signature as EthSignature,
     };
     use axum::http::StatusCode;
     use serde_json::{value::RawValue, Value};
     use std::{cell::Cell, num::NonZeroU32, sync::Mutex};
-    use tn_types::{Encodable2718, EthSignature, SignableTransaction, U256};
 
     std::thread_local! {
         /// Deserializers [`body_deserializer`] has built on this thread.
@@ -2906,7 +2913,7 @@ mod tests {
         let signature = EthSignature::new(U256::from(1), U256::from(1), false);
         let signed = TxEip7702::default().into_signed(signature);
         let encoded = PooledTransaction::Eip7702(signed).encoded_2718();
-        format!("0x{}", tn_types::hex::encode(encoded))
+        format!("0x{}", tn_primitives::hex::encode(encoded))
     }
 
     /// One transaction of every EIP-2718 type the pooled wire format carries,
@@ -2974,7 +2981,7 @@ mod tests {
         let mut buf = raw.as_slice();
         match PooledTransaction::decode_2718(&mut buf) {
             Err(_) => Some((GatewayError::InvalidTransaction, id)),
-            Ok(tx) if !tn_types::batch_allowlisted_tx_type(&tx) => {
+            Ok(tx) if !tn_primitives::batch_allowlisted_tx_type(&tx) => {
                 Some((GatewayError::UnsupportedTransactionType(tx.ty()), id))
             }
             Ok(_) => None,
@@ -3195,10 +3202,8 @@ mod tests {
         // and hands back its hash; neither names a method the shipped policy
         // denies
         let raw = decode_hex(EIP155_LEGACY_TX).expect("fixture hex");
-        let expected = [
-            (1, Calls::Queries, None, None),
-            (1, Calls::Submissions, Some(tn_types::keccak256(raw)), None),
-        ];
+        let expected =
+            [(1, Calls::Queries, None, None), (1, Calls::Submissions, Some(keccak256(raw)), None)];
         let assert_outcomes = |bodies: &[Vec<u8>; 2]| {
             for (body, expected) in bodies.iter().zip(expected) {
                 let scan = scan(body, None);
@@ -3242,7 +3247,7 @@ mod tests {
     fn valid_submission_hands_back_its_hash() {
         let raw = decode_hex(EIP155_LEGACY_TX).expect("fixture hex");
         let single = send_raw(&format!("[\"{EIP155_LEGACY_TX}\"]"));
-        assert_eq!(scan(&single, None).submitted, Some(tn_types::keccak256(raw)));
+        assert_eq!(scan(&single, None).submitted, Some(keccak256(raw)));
         let sync = format!(
             r#"{{"jsonrpc":"2.0","method":"eth_sendRawTransactionSync","params":["{EIP155_LEGACY_TX}"],"id":1}}"#
         );
@@ -3299,7 +3304,7 @@ mod tests {
     /// `crates/tn-reth/src/txn_pool.rs` (`.no_eip4844().no_eip7702()`: it
     /// admits legacy, EIP-2930 and EIP-1559 only), a crate the gateway does
     /// not link, so that set is written out here; the screen's comes from
-    /// `tn_types::batch_allowlisted_tx_type`. A change on either side fails
+    /// `tn_primitives::batch_allowlisted_tx_type`. A change on either side fails
     /// this test instead of letting the two sets drift apart by convention.
     #[test]
     fn screen_verdicts_match_the_pool_allowlist() {
@@ -3310,8 +3315,8 @@ mod tests {
         for tx in transactions {
             let ty = tx.ty();
             let admitted = POOL_ADMITS.contains(&ty);
-            assert_eq!(tn_types::batch_allowlisted_tx_type(&tx), admitted, "type {ty}");
-            let hex = format!("0x{}", tn_types::hex::encode(tx.encoded_2718()));
+            assert_eq!(tn_primitives::batch_allowlisted_tx_type(&tx), admitted, "type {ty}");
+            let hex = format!("0x{}", tn_primitives::hex::encode(tx.encoded_2718()));
             let verdict = screen_err(&send_raw(&format!("[\"{hex}\"]")));
             if admitted {
                 assert!(verdict.is_none(), "type {ty} must be forwarded: {verdict:?}");

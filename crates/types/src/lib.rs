@@ -19,12 +19,10 @@ pub mod database_traits;
 pub mod gas_accumulator;
 mod genesis;
 mod helpers;
-mod notifier;
 mod primary;
 pub mod repack_monitor;
 mod serde;
 mod sync;
-mod task_manager;
 mod worker;
 #[macro_use]
 pub mod error;
@@ -41,10 +39,11 @@ pub use database_traits::*;
 pub use gas_accumulator::MIN_PROTOCOL_BASE_FEE;
 pub use genesis::*;
 pub use helpers::*;
-pub use notifier::*;
 pub use primary::*;
 pub use sync::*;
-pub use task_manager::*;
+// The task manager and the shutdown notifier live in tn-primitives, which the worker gateway
+// depends on in place of this crate.
+pub use tn_primitives::{notifier::*, task_manager::*};
 pub use worker::*;
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
@@ -77,18 +76,16 @@ pub use alloy::{
 };
 pub use libp2p::{multiaddr::Protocol, Multiaddr};
 
-/// Whether a transaction's EIP-2718 type is on the batch executable allowlist
-/// (legacy, EIP-2930, EIP-1559).
-///
-/// One predicate shared by the batch validator, the batch builder, and the
-/// worker gateway so producers and validators can never disagree on the set.
-/// Deliberately fork-blind: uniform across chain configurations.
-pub fn batch_allowlisted_tx_type<T: Typed2718>(tx: &T) -> bool {
-    tx.is_legacy() || tx.is_eip2930() || tx.is_eip1559()
-}
-pub use reth_ethereum_primitives::{
-    EthPrimitives, PooledTransaction, Receipt, Transaction, TransactionSigned,
-};
+pub use reth_ethereum_primitives::{EthPrimitives, Receipt, Transaction, TransactionSigned};
+// The allowlist predicate and the pooled transaction type the worker gateway screens a
+// submission with. Both come from tn-primitives, so the gateway and the node share one of each.
+pub use tn_primitives::{batch_allowlisted_tx_type, PooledTransaction};
+
+// This crate used to re-export `PooledTransaction` from reth-ethereum-primitives, which re-exports
+// alloy's; tn-primitives names alloy's directly. This stops compiling if the two paths stop
+// naming one type (reth dropping its re-export, or reth and this workspace resolving two alloy
+// versions), so `tn_types::PooledTransaction` stays the type it was before the split.
+const _: fn(PooledTransaction) -> reth_ethereum_primitives::PooledTransaction = |tx| tx;
 pub use reth_primitives_traits::{
     Account, NodePrimitives, Recovered, RecoveredBlock, SealedHeader,
 };
