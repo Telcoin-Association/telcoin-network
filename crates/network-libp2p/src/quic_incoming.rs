@@ -99,29 +99,32 @@ impl QuicIncomingLimits {
     }
 }
 
+/// The size model of a ClientHello with hybrid key shares. The tests below and the measurement
+/// test in `tests/key_exchange.rs` use it.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ML_KEM_1024_ENCAPSULATION_KEY_BYTES: usize = 1568;
-    const P384_POINT_BYTES: usize = 97;
-    const ML_KEM_768_ENCAPSULATION_KEY_BYTES: usize = 1184;
-    const X25519_KEY_BYTES: usize = 32;
+pub(crate) mod client_hello_model {
+    pub(crate) const ML_KEM_1024_ENCAPSULATION_KEY_BYTES: usize = 1568;
+    pub(crate) const P384_POINT_BYTES: usize = 97;
+    pub(crate) const ML_KEM_768_ENCAPSULATION_KEY_BYTES: usize = 1184;
+    pub(crate) const X25519_KEY_BYTES: usize = 32;
     /// Upper bound of the model for the ClientHello bytes outside the key shares, QUIC transport
-    /// parameters included. The measurement test below keeps it from going stale.
-    const CLIENT_HELLO_OVERHEAD_BYTES: usize = 512;
-    const QUIC_MIN_INITIAL_DATAGRAM_BYTES: usize = 1200;
-    /// QUIC transport parameter bytes of the measured hello: the upper end of the 60 to 150
-    /// bytes a node sends.
-    const TRANSPORT_PARAMETER_BYTES: usize = 150;
+    /// parameters included. The measurement test in `tests/key_exchange.rs` keeps it from going
+    /// stale.
+    pub(crate) const CLIENT_HELLO_OVERHEAD_BYTES: usize = 512;
+    pub(crate) const QUIC_MIN_INITIAL_DATAGRAM_BYTES: usize = 1200;
 
     /// Worst case: both hybrid key shares (X25519MLKEM768 = 1184 + 32 bytes,
     /// SecP384r1MLKEM1024 = 1568 + 97 bytes) plus the fixed ClientHello overhead.
-    fn worst_case_client_hello_bytes() -> usize {
+    pub(crate) fn worst_case_client_hello_bytes() -> usize {
         (ML_KEM_768_ENCAPSULATION_KEY_BYTES + X25519_KEY_BYTES)
             + (ML_KEM_1024_ENCAPSULATION_KEY_BYTES + P384_POINT_BYTES)
             + CLIENT_HELLO_OVERHEAD_BYTES
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{client_hello_model::*, *};
 
     /// The upper bound of the model for a ClientHello with both hybrid key shares is 3393 bytes
     /// (2881 bytes of key shares plus 512 bytes of overhead). The bound is within the 5888 bytes
@@ -160,47 +163,6 @@ mod tests {
         assert!(
             after_first <= recorded,
             "the ClientHello upper bound takes {after_first} datagrams after the first but DATAGRAMS_PER_ATTEMPT is {recorded}"
-        );
-        Ok(())
-    }
-
-    /// A real ClientHello for the default hybrid-only list stays under the model. The hello is
-    /// built through the carried `libp2p-tls` client config and a rustls QUIC client connection.
-    /// The measured hello is within the upper bound of the model for that list, and the measured
-    /// bytes outside the key share are within `CLIENT_HELLO_OVERHEAD_BYTES`, so a rustls or
-    /// `libp2p-tls` change that grows the hello past the constant fails here.
-    #[test]
-    fn measured_hybrid_only_client_hello_is_within_the_model_upper_bound() -> eyre::Result<()> {
-        let groups = crate::consensus::rustls_kx_groups(
-            &tn_config::QuicConfig::default().key_exchange_groups,
-        )?;
-        let keypair = libp2p::identity::Keypair::generate_ed25519();
-        let tls = libp2p_tls::make_client_config_with_kx_groups(&keypair, None, &groups)?;
-        let mut connection = rustls::quic::ClientConnection::new(
-            Arc::new(tls),
-            rustls::quic::Version::V1,
-            rustls::pki_types::ServerName::try_from("l")?,
-            vec![0; TRANSPORT_PARAMETER_BYTES],
-        )?;
-        let mut hello = Vec::new();
-        let _keys = connection.write_hs(&mut hello);
-        let measured = hello.len();
-        let key_share = ML_KEM_768_ENCAPSULATION_KEY_BYTES + X25519_KEY_BYTES;
-        let overhead = measured
-            .checked_sub(key_share)
-            .ok_or_else(|| eyre::eyre!("the {measured}-byte hello holds no hybrid key share"))?;
-        let upper_bound = key_share + CLIENT_HELLO_OVERHEAD_BYTES;
-        assert!(
-            measured <= upper_bound,
-            "the measured ClientHello is {measured} bytes but the upper bound of the model is {upper_bound} bytes"
-        );
-        assert!(
-            CLIENT_HELLO_OVERHEAD_BYTES >= overhead,
-            "the measured overhead is {overhead} bytes but CLIENT_HELLO_OVERHEAD_BYTES is {CLIENT_HELLO_OVERHEAD_BYTES}"
-        );
-        assert!(
-            measured <= worst_case_client_hello_bytes(),
-            "the measured ClientHello is {measured} bytes, above the worst case of the model"
         );
         Ok(())
     }
