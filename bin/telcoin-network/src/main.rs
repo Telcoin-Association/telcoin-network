@@ -2,6 +2,7 @@
 
 use telcoin_network_cli::{
     cli::{exit_status, Cli},
+    hardening::harden_process,
     passphrase::get_bls_passphrase_from_env,
     NoArgs,
 };
@@ -14,6 +15,9 @@ fn main() {
     // Must be the first statement of main: reads and clears TN_BLS_PASSPHRASE
     // before any threads exist (see `get_bls_passphrase_from_env`).
     let preloaded = get_bls_passphrase_from_env();
+    // No core dumps and, on Linux, no ptrace or /proc access from other processes of the same
+    // user, before the BLS key is read (issue #1732).
+    harden_process();
     // Seeds reth's transaction pool defaults, then parses (see `Cli::parse_args`). The seeding
     // has to precede the parse: clap resolves `--txpool.max-account-slots` and
     // `--txpool.minimal-protocol-fee` against those defaults.
