@@ -3,7 +3,7 @@
 //! This network is used by workers and primaries to reliably send consensus messages.
 
 use crate::{
-    codec::{PeerExchangeCodec, TNCodec, TNMessage},
+    codec::{PeerExchangeCodec, TNCodec, TNMessage, WireRequest},
     diagnostics::{bounded_error, bounded_reply_error as error, bounded_warn},
     error::{normalize_outbound_failure, NetworkError},
     gossip_config::{gossipsub_config, GossipBehaviour, RejectGossipKey},
@@ -1768,7 +1768,7 @@ where
                         .swarm
                         .behaviour_mut()
                         .req_res
-                        .send_request_with_addresses(&peer, request, addr);
+                        .send_request_with_addresses(&peer, request.into(), addr);
                     self.track_outbound(peer, request_id, class, reply);
                 } else {
                     // Best effort to return an error to caller.
@@ -1777,7 +1777,8 @@ where
             }
             NetworkCommand::SendRequestDirect { peer, request, reply } => {
                 let class = request.service_class();
-                let request_id = self.swarm.behaviour_mut().req_res.send_request(&peer, request);
+                let request_id =
+                    self.swarm.behaviour_mut().req_res.send_request(&peer, request.into());
                 self.track_outbound(peer, request_id, class, reply);
             }
             NetworkCommand::SendRequestAny { request, reply } => {
@@ -1787,7 +1788,8 @@ where
                 }
                 if let Some(peer) = self.connected_peers.front() {
                     let class = request.service_class();
-                    let request_id = self.swarm.behaviour_mut().req_res.send_request(peer, request);
+                    let request_id =
+                        self.swarm.behaviour_mut().req_res.send_request(peer, request.into());
                     self.track_outbound(*peer, request_id, class, reply);
                 } else {
                     // Ignore error since this means other end lost interest and we don't really
@@ -2247,11 +2249,40 @@ where
     }
 
     /// Process req/res events.
-    fn process_reqres_event(&mut self, event: ReqResEvent<Req, Res>) -> NetworkResult<()> {
+    fn process_reqres_event(
+        &mut self,
+        event: ReqResEvent<WireRequest<Req>, Res>,
+    ) -> NetworkResult<()> {
         match event {
             ReqResEvent::Message { peer, message, connection_id: _ } => {
                 match message {
-                    request_response::Message::Request { request_id, request, channel } => {
+                    request_response::Message::Request {
+                        request_id,
+                        request: WireRequest::Malformed(malformed),
+                        channel: _,
+                    } => {
+                        // The codec passes bytes that are not a request up as a request, so
+                        // that they arrive with their sender (issue #250). It is a protocol
+                        // violation, charged like a response that fails to decode.
+                        //
+                        // The request was never forwarded, so it holds no class and no
+                        // occupancy. Dropping the channel answers nothing and closes the stream,
+                        // and the `ResponseOmission` that follows is ignored as untracked.
+                        bounded_warn!(Request,
+                            target: "network",
+                            ?peer, ?request_id, ?malformed,
+                            "malformed consensus request (codec violation)"
+                        );
+                        self.swarm
+                            .behaviour_mut()
+                            .peer_manager
+                            .process_penalty(peer, Penalty::Medium);
+                    }
+                    request_response::Message::Request {
+                        request_id,
+                        request: WireRequest::Decoded(request),
+                        channel,
+                    } => {
                         debug!(target: "network", ?peer, ?request, "request received");
                         // intercept peer exchange messages
                         if let Some(peers) = request.peer_exchange_msg() {
@@ -2270,9 +2301,10 @@ where
                         // We should not be able to recieve a message from an unknown peer so this
                         // should always work. It is possible (mostly in
                         // testing) to have a race where we don't know the requester YET.
-                        // If so send an error back but this should be so infrequent on a real
-                        // network that we can ignore and it should not
-                        // cause any lasting damage if triggered.
+                        // If so send an error back and charge the sender mildly, at most once
+                        // per interval: a burst before its record arrives does no lasting
+                        // damage, and a peer that keeps sending without ever identifying itself
+                        // is disconnected.
                         if let Some(bls) = self.swarm.behaviour().peer_manager.peer_to_bls(&peer) {
                             let class = request.service_class();
                             debug!(target: "network::reqres", %peer, %request_id, class = %class.label(), "inbound request");
@@ -2307,14 +2339,20 @@ where
                                 bounded_warn!(Request, target: "network", ?peer, "duplicate request id from peer");
                                 self.close_inbound(duplicate);
                             }
-                        } else if let Err(e) = self.event_stream.try_send(NetworkEvent::Error(
-                            format!("requesting peer unknown: {peer:?}"),
-                            ResponseChannel::new(peer, channel),
-                        )) {
-                            bounded_error!(Request, target: "network", topics=?self.authorized_publishers.keys(), ?request_id, ?e, "failed to forward request!");
-                            // ignore failures at the epoch boundary
-                            // During epoch change the event_stream reciever can be closed.
-                            return Ok(());
+                        } else {
+                            self.swarm
+                                .behaviour_mut()
+                                .peer_manager
+                                .penalize_unidentified_request(peer);
+                            if let Err(e) = self.event_stream.try_send(NetworkEvent::Error(
+                                format!("requesting peer unknown: {peer:?}"),
+                                ResponseChannel::new(peer, channel),
+                            )) {
+                                bounded_error!(Request, target: "network", topics=?self.authorized_publishers.keys(), ?request_id, ?e, "failed to forward request!");
+                                // ignore failures at the epoch boundary
+                                // During epoch change the event_stream reciever can be closed.
+                                return Ok(());
+                            }
                         }
                     }
                     request_response::Message::Response { request_id, response } => {
@@ -2367,6 +2405,10 @@ where
                         | ErrorKind::BrokenPipe
                         | ErrorKind::Interrupted => {
                             // transport flap on WAN — no penalty
+                        }
+                        ErrorKind::InvalidInput => {
+                            // this node's codec refused to send the request: the destination
+                            // never saw it — no penalty
                         }
                         _ => {
                             bounded_warn!(Request,
@@ -2493,7 +2535,8 @@ where
         if self.swarm.is_connected(&peer) && !self.swarm.behaviour().peer_manager.peer_banned(&peer)
         {
             if self.record_exchange.allow_request(peer) {
-                let request = self.swarm.behaviour_mut().record_exchange.send_request(&peer, ());
+                let request =
+                    self.swarm.behaviour_mut().record_exchange.send_request(&peer, ().into());
                 self.record_exchange.track(peer, request);
                 self.metrics.record_exchange("sent");
             } else {
@@ -2524,11 +2567,32 @@ where
     /// Handle authenticated record retrieval without involving consensus request queues.
     fn process_record_exchange_event(
         &mut self,
-        event: ReqResEvent<(), RecordResponse>,
+        event: ReqResEvent<WireRequest<()>, RecordResponse>,
     ) -> NetworkResult<()> {
         match event {
             ReqResEvent::Message { peer, message, .. } => match message {
-                request_response::Message::Request { channel, .. } => {
+                request_response::Message::Request {
+                    request_id,
+                    request: WireRequest::Malformed(malformed),
+                    channel: _,
+                } => {
+                    // A protocol violation, charged as on the consensus protocol. No refusal
+                    // is sent: dropping the channel closes the stream.
+                    self.metrics.record_exchange("inbound_invalid_data");
+                    self.record_exchange.track_malformed(request_id);
+                    bounded_warn!(Request,
+                        target: "network",
+                        ?peer, ?request_id, ?malformed,
+                        "malformed record request (codec violation)"
+                    );
+                    self.swarm.behaviour_mut().peer_manager.process_penalty(peer, Penalty::Medium);
+                    Ok(())
+                }
+                request_response::Message::Request {
+                    request: WireRequest::Decoded(()),
+                    channel,
+                    ..
+                } => {
                     // Rate and ban checks precede cloning or encoding the signed record.
                     let response = (!self.swarm.behaviour().peer_manager.peer_banned(&peer)
                         && self.record_exchange.allow_response(peer))
@@ -2584,25 +2648,21 @@ where
                 }
                 Ok(())
             }
-            ReqResEvent::InboundFailure { peer, error, .. } => {
+            ReqResEvent::InboundFailure { peer, request_id, error, .. } => {
+                // The codec passes a request that fails to decode up as a request, which the arm
+                // above counts as `inbound_invalid_data` and penalizes. However its stream then
+                // ends, that is not a second outcome.
+                if self.record_exchange.finish_malformed(&request_id) {
+                    return Ok(());
+                }
                 let kind = match &error {
                     ReqResInboundFailure::Timeout => "inbound_timeout",
                     ReqResInboundFailure::ConnectionClosed => "inbound_connection_closed",
                     ReqResInboundFailure::UnsupportedProtocols => "inbound_unsupported_protocols",
                     ReqResInboundFailure::ResponseOmission => "inbound_response_omission",
-                    ReqResInboundFailure::Io(error) if error.kind() == ErrorKind::InvalidData => {
-                        "inbound_invalid_data"
-                    }
                     ReqResInboundFailure::Io(_) => "inbound_io",
                 };
                 self.metrics.record_exchange(kind);
-                // libp2p-request-response 0.30 drops an inbound request that fails to decode
-                // without reporting it (issue #250), so this fires only once a later version
-                // reports one
-                if matches!(&error, ReqResInboundFailure::Io(error) if error.kind() == ErrorKind::InvalidData)
-                {
-                    self.swarm.behaviour_mut().peer_manager.process_penalty(peer, Penalty::Medium);
-                }
                 debug!(target: "network", ?peer, ?error, "record retrieval inbound failure");
                 Ok(())
             }
@@ -2675,17 +2735,39 @@ where
     /// [`Self::process_reqres_event`]: an inbound exchange updates the peer manager,
     /// receives an empty ack, and triggers a reciprocal disconnect. Failures are
     /// never penalized: a goodbye precedes a disconnect, so there is no
-    /// relationship left to protect. The one failure that changes course is
+    /// relationship left to protect. A goodbye that fails to decode is not a failure
+    /// of the exchange but a protocol violation, and it is charged like one on the
+    /// consensus protocol. The one failure that changes course is
     /// outbound `UnsupportedProtocols` (honest version skew, penalty-exempt): the
     /// exchange is re-sent as the legacy variant embedded in the consensus request
     /// enum so not-yet-upgraded peers still receive it.
     fn process_peer_exchange_event(
         &mut self,
-        event: ReqResEvent<PeerExchangeMap, PeerExchangeMap>,
+        event: ReqResEvent<WireRequest<PeerExchangeMap>, PeerExchangeMap>,
     ) -> NetworkResult<()> {
         match event {
             ReqResEvent::Message { peer, message, connection_id: _ } => match message {
-                request_response::Message::Request { request_id: _, request, channel } => {
+                request_response::Message::Request {
+                    request_id,
+                    request: WireRequest::Malformed(malformed),
+                    channel: _,
+                } => {
+                    // A frame the codec rejects: a bad prefix, bad snappy, bad BCS, or a map
+                    // over the entry or address caps. A protocol violation, charged as on the
+                    // consensus protocol. Nothing in it is applied, no ack is sent, and the
+                    // peer is not disconnected for it: the penalty decides that.
+                    bounded_warn!(Request,
+                        target: "network",
+                        ?peer, ?request_id, ?malformed,
+                        "malformed peer exchange (codec violation)"
+                    );
+                    self.swarm.behaviour_mut().peer_manager.process_penalty(peer, Penalty::Medium);
+                }
+                request_response::Message::Request {
+                    request_id: _,
+                    request: WireRequest::Decoded(request),
+                    channel,
+                } => {
                     debug!(target: "network", ?peer, ?request, "processing peer exchange (dedicated protocol)");
                     self.swarm.behaviour_mut().peer_manager.process_peer_exchange(request);
                     // send empty ack and ignore errors
@@ -2737,23 +2819,11 @@ where
                 }
             }
             ReqResEvent::InboundFailure { peer, request_id, error, connection_id: _ } => {
+                // A frame the codec rejects never fails here: it arrives as a request and is
+                // charged in the arm above. Everything left is a transport flap or honest
+                // version skew: the exchange is best-effort and both sides disconnect
+                // afterwards regardless.
                 debug!(target: "network", ?peer, ?request_id, ?error, "Inbound failure for peer exchange");
-                // A frame the codec rejects (bad prefix, bad snappy, bad BCS, or a map over
-                // the entry or address caps) is a protocol violation, charged like the same
-                // violation on the consensus req-res protocol. libp2p-request-response 0.30
-                // drops an inbound request that fails to decode without reporting it (issue
-                // #250), so this arm fires only once a later version reports one. Everything
-                // else is a transport flap or honest version skew: the exchange is best-effort
-                // and both sides disconnect afterwards regardless.
-                if matches!(&error, ReqResInboundFailure::Io(e) if e.kind() == ErrorKind::InvalidData)
-                {
-                    bounded_warn!(Request,
-                        target: "network",
-                        ?peer, ?request_id,
-                        "malformed peer exchange (codec violation)"
-                    );
-                    self.swarm.behaviour_mut().peer_manager.process_penalty(peer, Penalty::Medium);
-                }
             }
             ReqResEvent::ResponseSent { peer, .. } => {
                 trace!(target: "network", ?peer, "peer exchange ack sent");
@@ -2780,8 +2850,11 @@ where
     /// back to the embedded legacy path, which schedules its own disconnect.
     fn send_goodbye(&mut self, peer_id: PeerId, exchange: PeerExchangeMap) {
         let (notify, done) = oneshot::channel();
-        let request_id =
-            self.swarm.behaviour_mut().peer_exchange.send_request(&peer_id, exchange.clone());
+        let request_id = self
+            .swarm
+            .behaviour_mut()
+            .peer_exchange
+            .send_request(&peer_id, exchange.clone().into());
         self.pending_goodbyes.insert(request_id, PendingGoodbye { exchange, notify });
 
         let timeout = self.config.px_disconnect_timeout;
@@ -2818,7 +2891,8 @@ where
             let (reply, done) = oneshot::channel();
             let request: Req = peer_exchange.into();
             let class = request.service_class();
-            let request_id = self.swarm.behaviour_mut().req_res.send_request(&peer_id, request);
+            let request_id =
+                self.swarm.behaviour_mut().req_res.send_request(&peer_id, request.into());
             self.track_outbound(peer_id, request_id, class, reply);
 
             let timeout = self.config.px_disconnect_timeout;

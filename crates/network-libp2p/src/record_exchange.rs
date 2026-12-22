@@ -6,7 +6,10 @@
 //! through the ordinary inbound record pipeline.
 
 use crate::{codec::TNCodec, types::NodeRecord};
-use libp2p::{request_response::OutboundRequestId, PeerId};
+use libp2p::{
+    request_response::{InboundRequestId, OutboundRequestId},
+    PeerId,
+};
 use lru::LruCache;
 use std::{
     collections::{HashMap, HashSet},
@@ -32,6 +35,11 @@ pub(crate) struct RecordExchange {
     pending: HashMap<PeerId, OutboundRequestId>,
     /// Reconnects deferred by the cooldown or live-request budget, also capacity-bounded.
     deferred: HashSet<PeerId>,
+    /// Malformed inbound requests, each kept until libp2p reports how its stream ended.
+    ///
+    /// Every request libp2p passes up ends in one such report, at the latest when its connection
+    /// closes, so the live inbound streams bound this set.
+    malformed: HashSet<InboundRequestId>,
     /// Maximum simultaneous requests, derived from the configured live-peer budget.
     max_pending: usize,
     /// Minimum interval between attempts or full responses to the same peer.
@@ -50,6 +58,7 @@ impl RecordExchange {
             served: LruCache::new(capacity),
             pending: HashMap::new(),
             deferred: HashSet::new(),
+            malformed: HashSet::new(),
             max_pending,
             interval,
         }
@@ -95,6 +104,16 @@ impl RecordExchange {
         } else {
             false
         }
+    }
+
+    /// Remember a malformed inbound request, which is counted when it arrives.
+    pub(crate) fn track_malformed(&mut self, request: InboundRequestId) {
+        self.malformed.insert(request);
+    }
+
+    /// Whether an ended inbound request is a malformed one, whose outcome is counted already.
+    pub(crate) fn finish_malformed(&mut self, request: &InboundRequestId) -> bool {
+        self.malformed.remove(request)
     }
 
     /// Permit one full response per interval, without refreshing it on a refusal.

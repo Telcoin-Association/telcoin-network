@@ -19,7 +19,7 @@ async fn shed_record_response_remains_retryable() -> eyre::Result<()> {
         ));
     });
     assert!(network.record_exchange.allow_request(peer));
-    let request = network.swarm.behaviour_mut().record_exchange.send_request(&peer, ());
+    let request = network.swarm.behaviour_mut().record_exchange.send_request(&peer, ().into());
     network.record_exchange.track(peer, request);
     network.process_record_response(
         peer,
@@ -39,7 +39,7 @@ async fn shed_record_response_remains_retryable() -> eyre::Result<()> {
     tokio::time::advance(Duration::from_secs(61)).await;
     assert!(network.record_exchange.take_deferred().contains(&peer));
     assert!(network.record_exchange.allow_request(peer));
-    let retry = network.swarm.behaviour_mut().record_exchange.send_request(&peer, ());
+    let retry = network.swarm.behaviour_mut().record_exchange.send_request(&peer, ().into());
     network.record_exchange.track(peer, retry);
     network.process_record_response(peer, retry, Some((key, peer2.network.node_record)))?;
     assert!(network
@@ -63,7 +63,8 @@ async fn record_failures_score_only_invalid_data() -> eyre::Result<()> {
             let peer = register_untrusted_put_record_source(&mut network)?;
             let before = network.swarm.behaviour().peer_manager.peer_score(&peer);
             assert!(network.record_exchange.allow_request(peer));
-            let request = network.swarm.behaviour_mut().record_exchange.send_request(&peer, ());
+            let request =
+                network.swarm.behaviour_mut().record_exchange.send_request(&peer, ().into());
             network.record_exchange.track(peer, request);
             network.process_record_exchange_event(ReqResEvent::OutboundFailure {
                 peer,
@@ -83,6 +84,107 @@ async fn record_failures_score_only_invalid_data() -> eyre::Result<()> {
             eyre::Ok(())
         },
     )
+}
+
+/// A malformed record request is one outcome, however its stream ends.
+///
+/// Dropping the channel normally ends in a `ResponseOmission`. Closing the stream can fail or time
+/// out instead, which libp2p reports as another failure of the same request. The test drives the
+/// node's swarm itself, so that it can stand in for that report.
+#[tokio::test]
+async fn malformed_record_request_is_counted_once() -> eyre::Result<()> {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let TestTypes { peer1, .. } = create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let NetworkPeer { config, mut network, .. } = peer1;
+    let chain_id = config.network_config().libp2p_config().chain_id;
+    let (_, mut raw_swarm) = raw_request_swarm::<u64, u64>(
+        chain_id,
+        NetworkType::Primary.record_exchange_protocol(chain_id)?,
+    )?;
+    network.swarm.listen_on(config.primary_address())?;
+    raw_swarm.dial(config.primary_address())?;
+
+    let malformed = async {
+        loop {
+            tokio::select! {
+                event = raw_swarm.select_next_some() => {
+                    if let SwarmEvent::ConnectionEstablished { peer_id, .. } = event {
+                        let requests = &mut raw_swarm.behaviour_mut().requests;
+                        requests.send_request(&peer_id, UNDECODABLE_REQUEST.into());
+                    }
+                }
+                event = network.swarm.select_next_some() => {
+                    if let SwarmEvent::Behaviour(TNBehaviorEvent::RecordExchange(
+                        event @ ReqResEvent::Message {
+                            message: request_response::Message::Request { .. },
+                            ..
+                        },
+                    )) = event {
+                        break event;
+                    }
+                }
+            }
+        }
+    };
+    let malformed = timeout(Duration::from_secs(10), malformed).await?;
+    let ReqResEvent::Message {
+        peer,
+        connection_id,
+        message: request_response::Message::Request { request_id, .. },
+    } = &malformed
+    else {
+        return Err(eyre!("not a request: {malformed:?}"));
+    };
+    let (peer, connection_id, request_id) = (*peer, *connection_id, *request_id);
+    let failed_close = || ReqResEvent::InboundFailure {
+        peer,
+        connection_id,
+        request_id,
+        error: ReqResInboundFailure::Io(ErrorKind::ConnectionReset.into()),
+    };
+    network.process_record_exchange_event(malformed)?;
+    network.process_record_exchange_event(failed_close())?;
+    assert_eq!(
+        inbound_record_outcomes(&snapshotter),
+        BTreeMap::from([("inbound_invalid_data".to_owned(), 1)]),
+        "the failed close is not a second outcome"
+    );
+
+    // the request is forgotten once it ended, and any other request's failure still counts
+    network.process_record_exchange_event(failed_close())?;
+    assert_eq!(
+        inbound_record_outcomes(&snapshotter),
+        BTreeMap::from([("inbound_io".to_owned(), 1)]),
+    );
+    Ok(())
+}
+
+/// A consensus request that this node's own codec refuses to send does not cost its destination
+/// anything, and a codec violation still does.
+#[tokio::test]
+async fn refused_send_does_not_charge_the_destination() -> eyre::Result<()> {
+    let TestTypes { peer1, .. } = create_test_types::<TestWorkerRequest, TestWorkerResponse>();
+    let mut network = peer1.network;
+    for (kind, charge) in [(ErrorKind::InvalidInput, 0.0), (ErrorKind::InvalidData, MEDIUM_PENALTY)]
+    {
+        let peer = register_untrusted_put_record_source(&mut network)?;
+        let score = |network: &ConsensusNetworkMemoryDB<TestWorkerRequest, TestWorkerResponse>| {
+            network.swarm.behaviour().peer_manager.peer_score(&peer).expect("peer tracked")
+        };
+        let before = score(&network);
+        let request = TestWorkerRequest::MissingBatches(Vec::new());
+        let request_id = network.swarm.behaviour_mut().req_res.send_request(&peer, request.into());
+        network.process_reqres_event(ReqResEvent::OutboundFailure {
+            peer,
+            connection_id: libp2p::swarm::ConnectionId::new_unchecked(1),
+            request_id,
+            error: ReqResOutboundFailure::Io(std::io::Error::new(kind, "test failure")),
+        })?;
+        assert_eq!(before - score(&network), charge, "{kind:?}");
+    }
+    Ok(())
 }
 
 /// A confirmed legacy identity outside the tracked committees cannot start a wasted DHT query.

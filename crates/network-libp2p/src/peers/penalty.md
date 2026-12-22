@@ -50,11 +50,16 @@ the external application entry point. Class controls exemptions; severity contro
 
 ### 3.2 Request/response events (`process_reqres_event`)
 
+The malformed-request row also holds for `process_peer_exchange_event` and `process_record_exchange_event`.
+
 | Trigger | Class | Severity |
 | --- | --- | --- |
 | Outbound `DialFailure` / `ConnectionClosed` | None | None |
 | Inbound or outbound `Io` with a transport-flap error kind | None | None |
+| Outbound `Io` with kind `InvalidInput` (this node's codec refused to send) | None | None |
 | Inbound or outbound `Io` with other kinds (codec violation) | Protocol | Medium |
+| Inbound request whose bytes do not decode (`WireRequest::Malformed`) | Protocol | Medium |
+| Inbound request from a peer bound to no BLS key (`penalize_unidentified_request`), at most once per `UNIDENTIFIED_CHARGE_INTERVAL` | Protocol | Mild |
 | Outbound `Timeout` | `Load(Timeout)` | Mild |
 | Inbound or outbound `UnsupportedProtocols` (version or role skew) | None | None |
 | Inbound `Timeout` / `ConnectionClosed` / `ResponseOmission` | None | None |

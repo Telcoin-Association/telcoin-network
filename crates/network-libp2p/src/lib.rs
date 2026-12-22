@@ -37,7 +37,9 @@ mod sync;
 pub mod types;
 
 // export types
-pub use codec::{decode_message, encode_message, TNCodec, TNMessage};
+pub use codec::{
+    decode_message, encode_message, MalformedRequest, TNCodec, TNMessage, WireRequest,
+};
 pub use consensus::ConsensusNetwork;
 pub use gossip_config::gossipsub_config;
 pub use metrics::AdmissionShed;
