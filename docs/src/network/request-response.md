@@ -142,7 +142,7 @@ The read is bounded by the message size limit and the request timeout, so a malf
 A request that decodes can still be one the node cannot serve: the application needs the requester's BLS key, and the node may not hold one for the peer yet.
 The node answers such a request with an error and charges the sender a Mild penalty, at most once every five seconds.
 Requests like this are an honest race at first, because a peer can send before the node has fetched its signed record, so a burst of them costs no more than one.
-A peer that keeps sending without ever identifying itself still reaches the disconnect threshold: at the default scores that takes about two minutes, in which the node has retried the record several times.
+A peer that keeps sending without ever identifying itself still reaches the disconnect threshold: at the default scores that takes about two minutes, enough for the node to retry a failed record request at least once.
 A peer that configuration names (a committee, bootstrap or trusted peer) is not charged while its signed record is still to come.
 A committee member that configuration does not name cannot be told from any other peer until its record arrives, so it is charged like one.
 

@@ -987,19 +987,15 @@ impl RawTarget {
     }
 }
 
-/// Whether a request failed because the node closed its stream, or the whole connection, without
-/// an answer.
+/// Whether a request failed because the node answered it with something the raw peer cannot decode.
 ///
-/// An answer that the requester cannot decode is an [`ErrorKind::InvalidData`] failure instead.
-fn went_unanswered(error: &request_response::OutboundFailure) -> bool {
-    match error {
-        request_response::OutboundFailure::ConnectionClosed => true,
-        // the stream ended, or QUIC lost the connection under it
-        request_response::OutboundFailure::Io(error) => {
-            matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::NotConnected)
-        }
-        _ => false,
-    }
+/// Every other failure means no answer came. Which one it is depends on how far the node got with
+/// closing the stream, or the whole connection, so a test must not rely on the kind.
+fn failed_on_an_answer(error: &request_response::OutboundFailure) -> bool {
+    matches!(
+        error,
+        request_response::OutboundFailure::Io(error) if error.kind() == ErrorKind::InvalidData
+    )
 }
 
 /// A peer that sends requests the node cannot decode on `protocol_for` is charged for each one
@@ -1038,7 +1034,7 @@ async fn assert_malformed_requests_disconnect(
                     request_response::Event::OutboundFailure { peer, error, .. },
                 )) => {
                     eyre::ensure!(
-                        went_unanswered(&error),
+                        !failed_on_an_answer(&error),
                         "the target answered a request it could not decode: {error:?}"
                     );
                     scores.push(target.score(raw_peer_id).await?);
@@ -1073,11 +1069,14 @@ async fn assert_malformed_requests_disconnect(
     );
     let disconnect_threshold =
         target.config.network_config().peer_config().score_config.min_score_before_disconnect;
-    // a heartbeat can decay the score between the last penalty and this read
-    let last = scores.last().copied().expect("at least one request failed");
+    // The close can overtake the last request's failure, so read the score again. Heartbeats may
+    // have decayed it since the disconnect, by far less than the one penalty that tells the
+    // threshold from the score before it.
+    let last = target.score(raw_peer_id).await?;
+    let lowest = scores.iter().copied().fold(last, f64::min);
     assert!(
-        last <= disconnect_threshold + SCORE_DECAY_SLACK,
-        "the target disconnects at the threshold {disconnect_threshold}: {scores:?}"
+        lowest <= disconnect_threshold + MEDIUM_PENALTY / 2.0,
+        "the target disconnects at the threshold {disconnect_threshold}: {scores:?}, then {last}"
     );
     assert!(
         !target.is_connected(raw_peer_id).await?,
@@ -1311,9 +1310,10 @@ async fn test_malformed_record_requests_disconnect_their_sender() -> eyre::Resul
     }
     let outcomes = inbound_record_outcomes(&snapshotter);
     let invalid = outcomes.get("inbound_invalid_data").copied().unwrap_or_default();
-    // the last request to each network can cross the disconnect and never be read
+    // the last request to each network can cross the disconnect, so that it fails unread
+    let read = dropped - NETWORK_TYPES.len();
     assert!(
-        (dropped as u64..=sent as u64).contains(&invalid),
+        (read as u64..=sent as u64).contains(&invalid),
         "{dropped} of {sent} requests dropped: {outcomes:?}"
     );
     assert_eq!(outcomes.len(), 1, "a malformed request has one outcome: {outcomes:?}");

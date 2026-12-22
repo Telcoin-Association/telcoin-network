@@ -105,9 +105,10 @@ struct TrustedDial {
 ///
 /// An honest peer can send many requests before this node holds its signed record, so the charge
 /// follows how long the peer stays unidentified and not how many requests it sends. The node pulls
-/// the record when the connection opens and retries once per heartbeat. At the default scores a
-/// peer that sends all the time reaches the disconnect threshold after 23 charges, which take
-/// about two minutes and leave room for three retries.
+/// the record when the connection opens, and retries a failed pull one to two heartbeats after the
+/// last attempt. At the default scores a peer that sends all the time reaches the disconnect
+/// threshold after 22 or 23 charges, which take a little under two minutes and leave room for one
+/// to three retries.
 ///
 /// The value has to stay well below the score half-life. Decay gives back part of the score
 /// between charges, and at one charge per default heartbeat (30 seconds) the score levels off at
