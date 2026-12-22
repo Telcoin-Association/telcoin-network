@@ -101,9 +101,17 @@ where
 }
 
 /// Mark malformed peer bytes without reclassifying transport or local encoding failures.
+///
+/// The error carries a [`MalformedFrame`], which tells it apart from an
+/// [`ErrorKind::InvalidData`] that a transport reports on its own.
 fn invalid_data(error: impl std::fmt::Display) -> std::io::Error {
-    std::io::Error::new(ErrorKind::InvalidData, error.to_string())
+    std::io::Error::new(ErrorKind::InvalidData, MalformedFrame(error.to_string()))
 }
+
+/// What [`decode_message`] found wrong with a peer's bytes, as the source of its error.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct MalformedFrame(String);
 
 /// A request as [`TNCodec`] passes it between a request-response behaviour and the swarm.
 ///
@@ -129,7 +137,8 @@ impl<Req> From<Req> for WireRequest<Req> {
 
 /// Why the bytes of an inbound request are not a request.
 ///
-/// Only [`TNCodec`] creates one, when it reads a request, so no caller can build one to send.
+/// Only [`TNCodec`] creates one, when it reads a request. A caller that receives one can keep or
+/// clone it, but the codec refuses to write it back out.
 /// Log it with `Debug`, which escapes the reason: the text comes from decoding a peer's bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MalformedRequest {
@@ -139,18 +148,16 @@ pub struct MalformedRequest {
 
 /// Pass a frame the peer malformed up as a request, and leave every other failure an error.
 ///
-/// [`ErrorKind::InvalidData`] is how [`decode_message`] marks the peer's bytes: a length prefix
-/// over a limit, a bad snappy stream, a length that does not match, or bad BCS. Any other kind is
-/// the transport's (a reset, a stream that ends early, a timed-out read) and says nothing about
-/// what the peer meant to send.
+/// A [`MalformedFrame`] is how [`decode_message`] marks the peer's bytes: a length prefix over a
+/// limit, a bad snappy stream, a length that does not match, or bad BCS. Any other error is the
+/// transport's (a reset, a stream that ends early, a timed-out read), whatever its kind, and says
+/// nothing about what the peer meant to send.
 fn attribute_malformed<Req>(decoded: std::io::Result<Req>) -> std::io::Result<WireRequest<Req>> {
-    match decoded {
-        Ok(request) => Ok(WireRequest::Decoded(request)),
-        Err(error) if error.kind() == ErrorKind::InvalidData => {
-            Ok(WireRequest::Malformed(MalformedRequest { reason: error.to_string() }))
-        }
-        Err(error) => Err(error),
-    }
+    decoded.map(WireRequest::Decoded).or_else(|error| {
+        error
+            .downcast::<MalformedFrame>()
+            .map(|MalformedFrame(reason)| WireRequest::Malformed(MalformedRequest { reason }))
+    })
 }
 
 /// Encode a single BCS message with snappy compression and length prefixes to an async writer.
@@ -342,10 +349,12 @@ where
                 )
                 .await
             }
-            // only `read_request` builds this variant, and what it read is never sent back out
-            WireRequest::Malformed(_) => {
-                Err(std::io::Error::other("a malformed request is never sent"))
-            }
+            // Refused here, before the destination sees anything. `InvalidInput` marks a local
+            // fault, which the swarm does not charge to the destination.
+            WireRequest::Malformed(_) => Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "a malformed request is never sent",
+            )),
         }
     }
 

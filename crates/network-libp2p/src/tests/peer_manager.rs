@@ -1247,36 +1247,108 @@ async fn test_dial_failure_surfaces_real_error() {
     );
 }
 
-/// A request from a peer with no BLS key costs it one Mild penalty. A peer that configuration
-/// names is bound to its key by a stub, and is not charged while its signed record is still to
-/// come.
-#[tokio::test]
-async fn test_unidentified_request_charges_only_unbound_peers() {
+/// A burst of requests from a peer with no BLS key costs it one Mild penalty, however many arrive
+/// before its record does. Each further charge needs another interval.
+#[tokio::test(start_paused = true)]
+async fn test_unidentified_requests_are_charged_once_per_interval() {
     let mut peer_manager = create_test_peer_manager(None);
+    let peer = register_peer(&mut peer_manager, None);
+    let before = peer_manager.peer_score(&peer).expect("peer tracked");
 
-    // connected, and no key known for it
-    let unbound = register_peer(&mut peer_manager, None);
-    let before = peer_manager.peer_score(&unbound).expect("unbound peer tracked");
-    peer_manager.penalize_unidentified_request(unbound);
-    assert_eq!(peer_manager.peer_score(&unbound), Some(before - 1.0), "one Mild penalty");
-    assert!(peer_manager.is_connected(&unbound), "one request does not disconnect the peer");
+    (0..100).for_each(|_| peer_manager.penalize_unidentified_request(peer));
+    assert_eq!(peer_manager.peer_score(&peer), Some(before - 1.0), "one Mild penalty");
+    assert!(peer_manager.is_connected(&peer), "a burst does not disconnect the peer");
 
-    // named by configuration: bound to its key, and its record not confirmed yet
-    let bls = *BlsKeypair::generate(&mut StdRng::from_seed([52; 32])).public();
-    let info = random_network_info();
-    let configured: PeerId = info.pubkey.clone().into();
-    let multiaddr = info.multiaddrs[0].clone();
-    peer_manager.add_known_peer(bls, info);
-    let connection = ConnectionType::IncomingConnection { multiaddr };
-    assert!(peer_manager.register_peer_connection(&configured, connection));
-    assert_eq!(peer_manager.peer_to_bls(&configured), None, "a stub is not a confirmed identity");
-    let before = peer_manager.peer_score(&configured).expect("configured peer tracked");
-    peer_manager.penalize_unidentified_request(configured);
-    assert_eq!(
-        peer_manager.peer_score(&configured),
-        Some(before),
-        "a configured peer is not charged"
-    );
+    // one peer's charge does not cover for another
+    let other = register_peer(&mut peer_manager, None);
+    peer_manager.penalize_unidentified_request(other);
+    assert_eq!(peer_manager.peer_score(&other), Some(before - 1.0), "each peer pays for itself");
+
+    tokio::time::advance(UNIDENTIFIED_CHARGE_INTERVAL - Duration::from_millis(1)).await;
+    peer_manager.penalize_unidentified_request(peer);
+    assert_eq!(peer_manager.peer_score(&peer), Some(before - 1.0), "still the same interval");
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    (0..100).for_each(|_| peer_manager.penalize_unidentified_request(peer));
+    assert_eq!(peer_manager.peer_score(&peer), Some(before - 2.0), "one more in the next");
+}
+
+/// A peer that keeps sending without ever identifying itself is disconnected.
+///
+/// The paused clock does not drive the score's decay, so the second half checks that decay at the
+/// default scores cannot hold the score above the threshold for good. It would if the charges
+/// were as far apart as the default heartbeats.
+#[tokio::test(start_paused = true)]
+async fn test_unidentified_charges_add_up_to_a_disconnect() {
+    let mut peer_manager = create_test_peer_manager(None);
+    let peer = register_peer(&mut peer_manager, None);
+    let disconnected = |manager: &PeerManager| {
+        manager
+            .events
+            .iter()
+            .any(|event| matches!(event, PeerEvent::DisconnectPeer(id) if *id == peer))
+    };
+    let score = ScoreConfig::default();
+    let charges = (score.default_score - score.min_score_before_disconnect) as usize;
+    for charge in 1..=charges {
+        assert!(!disconnected(&peer_manager), "disconnected before charge {charge}");
+        peer_manager.penalize_unidentified_request(peer);
+        tokio::time::advance(UNIDENTIFIED_CHARGE_INTERVAL).await;
+    }
+    assert!(disconnected(&peer_manager), "disconnected at the threshold");
+
+    // with one Mild penalty per interval the score falls towards the fixed point of
+    // `score = score * kept - 1`
+    let lowest = |interval: Duration| {
+        let kept = (score.halflife_decay() * interval.as_secs_f64()).exp();
+        -1.0 / (1.0 - kept)
+    };
+    let heartbeat = Duration::from_secs(tn_config::PeerConfig::default().heartbeat_interval);
+    assert!(lowest(UNIDENTIFIED_CHARGE_INTERVAL) < score.min_score_before_disconnect);
+    assert!(lowest(heartbeat) > score.min_score_before_disconnect);
+}
+
+/// A peer that configuration names is bound to its key by a stub. It is not charged for requests
+/// it sends while its signed record is still to come, whichever way configuration names it.
+#[tokio::test(start_paused = true)]
+async fn test_configured_peers_are_not_charged_for_unidentified_requests() -> eyre::Result<()> {
+    type Configure = fn(&mut PeerManager, BlsPublicKey, tn_types::P2pNode) -> eyre::Result<()>;
+    let kinds: [(&str, Configure); 4] = [
+        ("explicit", |manager, key, node| {
+            manager.add_known_peer(key, launch_peer_info(&node));
+            Ok(())
+        }),
+        ("bootstrap", |manager, key, node| {
+            manager.add_bootstrap_peer(key, launch_peer_info(&node));
+            Ok(())
+        }),
+        ("trusted", |manager, key, node| {
+            manager.add_trusted_peers(BTreeMap::from([(key, node)]));
+            Ok(())
+        }),
+        ("committee", |manager, key, node| {
+            Ok(manager.seed_committee_peers(BTreeMap::from([(key, node)]))?)
+        }),
+    ];
+    for (seed, (kind, configure)) in (52..).zip(kinds) {
+        let mut peer_manager = create_test_peer_manager(None);
+        let (key, node) = configured_hub(seed);
+        let peer = PeerId::from(node.network_key.clone());
+        let multiaddr = node.network_address.clone();
+        configure(&mut peer_manager, key, node)?;
+        let connection = ConnectionType::IncomingConnection { multiaddr };
+        assert!(peer_manager.register_peer_connection(&peer, connection), "{kind}");
+        assert_eq!(peer_manager.peer_to_bls(&peer), None, "a {kind} stub confirms no identity");
+
+        let before = peer_manager.peer_score(&peer).expect("configured peer tracked");
+        for _ in 0..25 {
+            peer_manager.penalize_unidentified_request(peer);
+            tokio::time::advance(UNIDENTIFIED_CHARGE_INTERVAL).await;
+        }
+        assert_eq!(peer_manager.peer_score(&peer), Some(before), "a {kind} peer is not charged");
+        assert!(peer_manager.is_connected(&peer), "a {kind} peer stays connected");
+    }
+    Ok(())
 }
 
 #[tokio::test]

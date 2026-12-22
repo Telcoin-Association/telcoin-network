@@ -126,6 +126,7 @@ with several requests in flight at disconnect time, one penalty each would compo
 | Any other peer-exchange goodbye failure | None | None |
 
 A transport-flap I/O error is a connection reset, connection abort, timed-out read, unexpected end of file, broken pipe, or interrupted call.
+An outbound I/O error of kind `InvalidInput` is this node's own codec refusing to send a request, and it carries no penalty either.
 Anything else is very likely a codec violation, which is why it is the one failure kind that carries a Medium penalty.
 
 On the inbound side an I/O failure is reported only after the request was read, while the response is written or the stream is closed.
@@ -135,12 +136,13 @@ When the peer's bytes do not decode as a request (a length prefix over this node
 The node charges that peer a Medium penalty, forwards nothing to the application, and drops the response channel, which closes the stream without an answer.
 The same holds on the consensus, peer-exchange and record-exchange protocols.
 A read the transport cut short (a reset, a stream that ends early, a timed-out read) is still an error and still charges no one.
+That includes a peer that truncates a frame on purpose: a stream that ends inside a frame looks the same whether the peer or the transport ended it, so such a request stays free.
 The read is bounded by the message size limit and the request timeout, so a malformed request costs at most that read.
 
 A request that decodes can still be one the node cannot serve: the application needs the requester's BLS key, and the node may not hold one for the peer yet.
-The node answers such a request with an error and charges the sender a Mild penalty.
-One request like this is an honest race, because a peer can send before the node has fetched its signed record, so it costs little.
-A peer that keeps sending without ever identifying itself reaches the disconnect threshold: at the default scores that takes twenty requests in quick succession, and more when they are spread out, because the score decays between them.
+The node answers such a request with an error and charges the sender a Mild penalty, at most once every five seconds.
+Requests like this are an honest race at first, because a peer can send before the node has fetched its signed record, so a burst of them costs no more than one.
+A peer that keeps sending without ever identifying itself still reaches the disconnect threshold: at the default scores that takes about two minutes, in which the node has retried the record several times.
 A peer that configuration names (a committee, bootstrap or trusted peer) is not charged while its signed record is still to come.
 A committee member that configuration does not name cannot be told from any other peer until its record arrives, so it is charged like one.
 

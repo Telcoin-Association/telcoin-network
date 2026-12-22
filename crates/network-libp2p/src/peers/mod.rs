@@ -39,4 +39,5 @@ pub(crate) use public_share::PublicShareExceeded;
 #[cfg(test)]
 pub(crate) use manager::{
     MAX_PUT_RECORDS_PER_WINDOW, PUT_RECORD_DISCONNECT_THRESHOLD, PUT_RECORD_PENALTY_THRESHOLD,
+    UNIDENTIFIED_CHARGE_INTERVAL,
 };

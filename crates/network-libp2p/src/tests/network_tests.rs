@@ -8,18 +8,20 @@ use crate::{
     },
     freshness::RecordTimestamp,
     is_unsupported_protocol,
+    peers::UNIDENTIFIED_CHARGE_INTERVAL,
     types::{EpochPosition, GossipValidation, GossipVerdict, RecordDomain},
 };
 use assert_matches::assert_matches;
 use eyre::eyre;
 use futures::{AsyncReadExt as _, AsyncWriteExt as _};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use rand::{rngs::StdRng, SeedableRng as _};
-use std::num::NonZeroUsize;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 use tn_config::{ConsensusConfig, NetworkConfig};
 use tn_reth::test_utils::fixture_batch_with_transactions;
 use tn_storage::mem_db::MemDatabase;
 use tn_test_utils::{wait_until, CommitteeFixture};
-use tn_types::{BlsKeypair, Certificate, Header, TaskManager, DEFAULT_WORKER_ID};
+use tn_types::{BlsKeypair, Certificate, Header, NetworkPublicKey, TaskManager, DEFAULT_WORKER_ID};
 use tokio::{sync::mpsc, time::timeout};
 
 /// Test topic for gossip.
@@ -894,17 +896,18 @@ type RawSwarm<Req, Res> = Swarm<RawBehaviour<TNCodec<Req, Res>>>;
 /// with these types.
 ///
 /// Whatever else the node it dials tries on it fails as unsupported, which is penalty-exempt, and
-/// that node never learns a BLS key for it.
+/// that node never learns a signed record for it. The network key it returns names the swarm's
+/// identity.
 fn raw_request_swarm<Req, Res>(
     chain_id: u64,
     protocol: StreamProtocol,
-) -> eyre::Result<(PeerId, RawSwarm<Req, Res>)>
+) -> eyre::Result<(NetworkPublicKey, RawSwarm<Req, Res>)>
 where
     Req: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static,
     Res: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static,
 {
     let keypair = NetworkKeypair::generate_ed25519();
-    let peer_id: PeerId = keypair.public().into();
+    let network_key = keypair.public().into();
     let gossipsub = GossipBehaviour::new_with_transform(
         gossipsub::MessageAuthenticity::Signed(keypair.clone()),
         gossipsub_config(chain_id)?,
@@ -923,51 +926,126 @@ where
         .map_err(|e| eyre!("raw swarm behaviour: {e:?}"))?
         .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(30)))
         .build();
-    Ok((peer_id, swarm))
+    Ok((network_key, swarm))
+}
+
+/// A running network for a [`raw_request_swarm`] to dial.
+struct RawTarget {
+    /// The target's node config.
+    config: ConsensusConfig<MemDatabase>,
+    /// What the target hands to its application.
+    network_events: mpsc::Receiver<NetworkEvent<TestWorkerRequest, TestWorkerResponse>>,
+    /// Sends the target commands.
+    handle: NetworkHandle<TestWorkerRequest, TestWorkerResponse>,
+    /// Keeps the target's background tasks alive.
+    _tasks: TaskManager,
+}
+
+impl RawTarget {
+    /// Start a network of `network_type` and listen on its config's primary address.
+    async fn start(network_type: NetworkType) -> eyre::Result<Self> {
+        let mut settings = NetworkConfig::default();
+        settings.peer_config_mut().heartbeat_interval = TEST_HEARTBEAT_INTERVAL;
+        let fixture =
+            CommitteeFixture::builder(MemDatabase::default).with_network_config(settings).build();
+        let config = fixture.authorities().next().expect("first authority").consensus_config();
+        let (events, network_events) = mpsc::channel(10);
+        let tasks = TaskManager::default();
+        let network = ConsensusNetwork::new(
+            config.network_config(),
+            events,
+            config.key_config().clone(),
+            config.key_config().primary_network_keypair().clone(),
+            MemDatabase::default(),
+            tasks.get_spawner(),
+            network_type,
+            config.primary_address(),
+            None,
+        )?;
+        let handle = network.network_handle();
+        tokio::spawn(async move {
+            let res = network.run().await;
+            debug!(target: "network", ?res, "target network shutdown");
+        });
+        handle.start_listening(config.primary_address()).await?;
+        Ok(Self { config, network_events, handle, _tasks: tasks })
+    }
+
+    /// The chain id in the target's protocol names.
+    fn chain_id(&self) -> u64 {
+        self.config.network_config().libp2p_config().chain_id
+    }
+
+    /// The target's score for a peer it tracks.
+    async fn score(&self, peer: PeerId) -> eyre::Result<f64> {
+        self.handle.peer_score(peer).await?.ok_or_else(|| eyre!("{peer} is not tracked"))
+    }
+
+    /// Whether the target counts this peer as connected.
+    async fn is_connected(&self, peer: PeerId) -> eyre::Result<bool> {
+        Ok(self.handle.connected_peer_ids().await?.contains(&peer))
+    }
+}
+
+/// Whether a request failed because the node closed its stream, or the whole connection, without
+/// an answer.
+///
+/// An answer that the requester cannot decode is an [`ErrorKind::InvalidData`] failure instead.
+fn went_unanswered(error: &request_response::OutboundFailure) -> bool {
+    match error {
+        request_response::OutboundFailure::ConnectionClosed => true,
+        // the stream ended, or QUIC lost the connection under it
+        request_response::OutboundFailure::Io(error) => {
+            matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::NotConnected)
+        }
+        _ => false,
+    }
 }
 
 /// A peer that sends requests the node cannot decode on `protocol_for` is charged for each one
-/// and disconnected once they add up (issue #250).
+/// and disconnected once they add up (issue #250). Returns how many of them the node dropped and
+/// how many the peer sent.
 ///
 /// The peer is a raw swarm the node holds no BLS key for, so the penalty has to find it by peer
 /// id. It sends one request at a time, and the node's score for it is read after each: the node
 /// applies the penalty before it drops the response channel, and the peer sees the request fail
 /// only once that closes the stream. The first request costs one Medium penalty and no more, so
-/// a single malformed request does not disconnect anyone. Nothing reaches the application.
+/// a single malformed request does not disconnect anyone. The node answers none of them, and
+/// nothing reaches the application.
 async fn assert_malformed_requests_disconnect(
+    network_type: NetworkType,
     protocol_for: fn(&NetworkType, u64) -> NetworkResult<StreamProtocol>,
-) -> eyre::Result<()> {
-    let TestTypes { peer1, _task_manager, .. } =
-        create_test_types::<TestWorkerRequest, TestWorkerResponse>();
-    let NetworkPeer { config, mut network_events, network_handle: target, network } = peer1;
-    tokio::spawn(async move {
-        let res = network.run().await;
-        debug!(target: "network", ?res, "target network shutdown");
-    });
-    let target_addr = config.primary_address();
-    target.start_listening(target_addr.clone()).await?;
-
-    let chain_id = config.network_config().libp2p_config().chain_id;
-    let (raw_peer_id, mut raw_swarm) =
-        raw_request_swarm::<u64, u64>(chain_id, protocol_for(&NetworkType::Primary, chain_id)?)?;
-    raw_swarm.dial(target_addr)?;
+) -> eyre::Result<(usize, usize)> {
+    let mut target = RawTarget::start(network_type).await?;
+    let chain_id = target.chain_id();
+    let (raw_key, mut raw_swarm) =
+        raw_request_swarm::<u64, u64>(chain_id, protocol_for(&network_type, chain_id)?)?;
+    let raw_peer_id = PeerId::from(raw_key);
+    raw_swarm.dial(target.config.primary_address())?;
 
     // one score per request the target dropped, read once the raw peer saw the request fail
     let mut scores = Vec::new();
+    let mut sent = 0;
     let until_closed = async {
         loop {
             match raw_swarm.select_next_some().await {
                 SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                     let requests = &mut raw_swarm.behaviour_mut().requests;
                     requests.send_request(&peer_id, UNDECODABLE_REQUEST.into());
+                    sent += 1;
                 }
                 SwarmEvent::Behaviour(RawBehaviourEvent::Requests(
-                    request_response::Event::OutboundFailure { peer, .. },
+                    request_response::Event::OutboundFailure { peer, error, .. },
                 )) => {
-                    scores.push(target.peer_score(raw_peer_id).await?.expect("raw peer tracked"));
+                    eyre::ensure!(
+                        went_unanswered(&error),
+                        "the target answered a request it could not decode: {error:?}"
+                    );
+                    scores.push(target.score(raw_peer_id).await?);
                     if raw_swarm.is_connected(&peer) {
                         let requests = &mut raw_swarm.behaviour_mut().requests;
                         requests.send_request(&peer, UNDECODABLE_REQUEST.into());
+                        sent += 1;
                     }
                 }
                 SwarmEvent::Behaviour(RawBehaviourEvent::Requests(
@@ -994,7 +1072,7 @@ async fn assert_malformed_requests_disconnect(
         "the first malformed request costs one Medium penalty: {scores:?}"
     );
     let disconnect_threshold =
-        config.network_config().peer_config().score_config.min_score_before_disconnect;
+        target.config.network_config().peer_config().score_config.min_score_before_disconnect;
     // a heartbeat can decay the score between the last penalty and this read
     let last = scores.last().copied().expect("at least one request failed");
     assert!(
@@ -1002,50 +1080,34 @@ async fn assert_malformed_requests_disconnect(
         "the target disconnects at the threshold {disconnect_threshold}: {scores:?}"
     );
     assert!(
-        !target.connected_peer_ids().await?.contains(&raw_peer_id),
+        !target.is_connected(raw_peer_id).await?,
         "the target no longer counts the raw peer as connected"
     );
     assert!(
-        network_events.try_recv().is_err(),
+        target.network_events.try_recv().is_err(),
         "a malformed request is never forwarded to the application"
     );
-    Ok(())
+    Ok((scores.len(), sent))
 }
 
-/// A peer the node holds no BLS key for is charged a Mild penalty for each request it sends, and
-/// is disconnected only if it keeps sending.
+/// Send `count` well-formed requests that the target cannot serve, one after the other, and
+/// return its score for the sender after each.
 ///
-/// The raw peer never identifies itself, and its requests decode. The node cannot serve them,
-/// because the application needs the requester's key, so it hands each one to the application
-/// as an error to answer. The test stands in for the application and drops the channel, which
-/// fails the request on the raw peer and makes it send the next. One request costs one Mild
-/// penalty and leaves the peer connected: an honest peer can send before its record arrives.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_requests_from_unidentified_peer_are_charged_mildly() -> eyre::Result<()> {
-    let TestTypes { peer1, _task_manager, .. } =
-        create_test_types::<TestWorkerRequest, TestWorkerResponse>();
-    let NetworkPeer { config, mut network_events, network_handle: target, network } = peer1;
-    tokio::spawn(async move {
-        let res = network.run().await;
-        debug!(target: "network", ?res, "target network shutdown");
-    });
-    let target_addr = config.primary_address();
-    target.start_listening(target_addr.clone()).await?;
-
-    let chain_id = config.network_config().libp2p_config().chain_id;
-    let (raw_peer_id, mut raw_swarm) = raw_request_swarm::<TestWorkerRequest, TestWorkerResponse>(
-        chain_id,
-        NetworkType::Primary.req_res_protocol(chain_id)?,
-    )?;
-    raw_swarm.dial(target_addr)?;
+/// The raw peer never sends a signed record and its requests decode. The target cannot serve
+/// them, because the application needs the requester's confirmed key, so it hands each one to the
+/// application as an error to answer. This stands in for the application and drops the channel,
+/// which fails the request on the raw peer and makes it send the next.
+async fn send_unidentified_requests(
+    target: &mut RawTarget,
+    raw_peer_id: PeerId,
+    raw_swarm: &mut RawSwarm<TestWorkerRequest, TestWorkerResponse>,
+    count: usize,
+) -> eyre::Result<Vec<f64>> {
     let well_formed = || WireRequest::from(TestWorkerRequest::MissingBatches(Vec::new()));
-
-    // the target's score for the raw peer after each request, and whether the first request
-    // left the peer connected
+    raw_swarm.dial(target.config.primary_address())?;
     let mut scores = Vec::new();
-    let mut connected_after_first = None;
-    let until_closed = async {
-        loop {
+    let until_sent = async {
+        while scores.len() < count {
             tokio::select! {
                 event = raw_swarm.select_next_some() => match event {
                     SwarmEvent::ConnectionEstablished { peer_id, .. } => {
@@ -1057,25 +1119,21 @@ async fn test_requests_from_unidentified_peer_are_charged_mildly() -> eyre::Resu
                     )) if raw_swarm.is_connected(&peer) => {
                         raw_swarm.behaviour_mut().requests.send_request(&peer, well_formed());
                     }
-                    SwarmEvent::ConnectionClosed { .. } => return Ok(()),
+                    SwarmEvent::ConnectionClosed { cause, .. } => {
+                        return Err(eyre!("the target closed the connection: {cause:?}"))
+                    }
                     SwarmEvent::OutgoingConnectionError { error, .. } => {
                         return Err(eyre!("raw peer failed to connect: {error:?}"))
                     }
                     _ => {}
                 },
-                event = network_events.recv() => match event {
+                event = target.network_events.recv() => match event {
                     Some(NetworkEvent::Error(message, channel)) => {
                         eyre::ensure!(
                             message.contains("requesting peer unknown"),
                             "unexpected error for the application: {message}"
                         );
-                        scores.push(
-                            target.peer_score(raw_peer_id).await?.expect("raw peer tracked"),
-                        );
-                        if connected_after_first.is_none() {
-                            let connected = target.connected_peer_ids().await?;
-                            connected_after_first = Some(connected.contains(&raw_peer_id));
-                        }
+                        scores.push(target.score(raw_peer_id).await?);
                         // answer nothing: the raw peer sees the request fail and sends the next
                         drop(channel);
                     }
@@ -1087,49 +1145,198 @@ async fn test_requests_from_unidentified_peer_are_charged_mildly() -> eyre::Resu
                 },
             }
         }
+        Ok(())
     };
-    timeout(Duration::from_secs(20), until_closed)
-        .await
-        .map_err(|_| eyre!("the target never closed the connection: scores {scores:?}"))??;
+    let outcome = timeout(Duration::from_secs(20), until_sent).await;
+    outcome.map_err(|_| eyre!("not every request arrived: scores {scores:?}"))??;
+    Ok(scores)
+}
+
+/// More well-formed requests than Mild penalties fit between a new peer and a disconnect.
+const UNIDENTIFIED_BURST: usize = 25;
+
+/// A peer the node holds no BLS key for is charged a Mild penalty for the requests it sends, once
+/// per interval and not once per request.
+///
+/// An honest peer can send any number before its record arrives, so a burst that would reach the
+/// disconnect threshold at one penalty each leaves the peer connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_requests_from_unidentified_peer_are_charged_mildly() -> eyre::Result<()> {
+    let mut target = RawTarget::start(NetworkType::Primary).await?;
+    let chain_id = target.chain_id();
+    let (raw_key, mut raw_swarm) =
+        raw_request_swarm(chain_id, NetworkType::Primary.req_res_protocol(chain_id)?)?;
+    let raw_peer_id = PeerId::from(raw_key);
+    let started = std::time::Instant::now();
+    let scores =
+        send_unidentified_requests(&mut target, raw_peer_id, &mut raw_swarm, UNIDENTIFIED_BURST)
+            .await?;
 
     let first = scores.first().copied().expect("at least one request reached the application");
     assert!(
         (-MILD_PENALTY..=-MILD_PENALTY + SCORE_DECAY_SLACK).contains(&first),
         "the first request costs one Mild penalty: {scores:?}"
     );
-    assert_eq!(connected_after_first, Some(true), "one request does not disconnect the peer");
-    let disconnect_threshold =
-        config.network_config().peer_config().score_config.min_score_before_disconnect;
-    // a heartbeat can decay the score between the last penalty and this read
+    // one charge at the start and one for each full interval since, however slow the host is
+    let intervals = started.elapsed().as_secs() / UNIDENTIFIED_CHARGE_INTERVAL.as_secs();
     let last = scores.last().copied().expect("at least one request reached the application");
     assert!(
-        last <= disconnect_threshold + SCORE_DECAY_SLACK,
-        "the target disconnects at the threshold {disconnect_threshold}: {scores:?}"
+        last >= -MILD_PENALTY * (1 + intervals) as f64,
+        "a burst costs one Mild penalty per interval ({intervals} passed): {scores:?}"
     );
-    assert!(
-        scores.len() as f64 >= -disconnect_threshold / MILD_PENALTY,
-        "no fewer requests than Mild penalties to the threshold: {scores:?}"
-    );
-    assert!(
-        !target.connected_peer_ids().await?.contains(&raw_peer_id),
-        "the target no longer counts the raw peer as connected"
-    );
+    assert!(target.is_connected(raw_peer_id).await?, "a burst does not disconnect the peer");
+    Ok(())
+}
+
+/// A peer that configuration names pays nothing for the requests it sends while its signed record
+/// is still to come. The node knows its key and cannot serve it yet either.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_requests_from_configured_peer_are_free_before_its_record() -> eyre::Result<()> {
+    let mut target = RawTarget::start(NetworkType::Primary).await?;
+    let chain_id = target.chain_id();
+    let (raw_key, mut raw_swarm) =
+        raw_request_swarm(chain_id, NetworkType::Primary.req_res_protocol(chain_id)?)?;
+    let raw_peer_id = PeerId::from(raw_key.clone());
+    let raw_bls = *BlsKeypair::generate(&mut StdRng::from_seed([53; 32])).public();
+    let endpoint = tn_types::P2pNode {
+        network_key: raw_key,
+        network_address: create_multiaddr(None),
+        rpc: None,
+    };
+    target.handle.add_bootstrap_peers([(raw_bls, endpoint)].into_iter().collect()).await?;
+
+    let scores =
+        send_unidentified_requests(&mut target, raw_peer_id, &mut raw_swarm, UNIDENTIFIED_BURST)
+            .await?;
+    assert_eq!(scores, vec![0.0; UNIDENTIFIED_BURST], "a configured peer is never charged");
+    assert_eq!(target.handle.verified_peer_bls(raw_peer_id).await?, None, "it stays unconfirmed");
+    assert!(target.is_connected(raw_peer_id).await?, "a configured peer stays connected");
+    Ok(())
+}
+
+/// A peer the node holds no BLS key for can ask for the node's record without a charge, whether
+/// the node serves the record or refuses it. That request is part of how two peers identify
+/// each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_record_requests_from_unidentified_peer_are_free() -> eyre::Result<()> {
+    let target = RawTarget::start(NetworkType::Primary).await?;
+    let chain_id = target.chain_id();
+    let (raw_key, mut raw_swarm) = raw_request_swarm::<(), RecordResponse>(
+        chain_id,
+        NetworkType::Primary.record_exchange_protocol(chain_id)?,
+    )?;
+    let raw_peer_id = PeerId::from(raw_key);
+    raw_swarm.dial(target.config.primary_address())?;
+
+    // whether the target served its record, for each request
+    let mut served = Vec::new();
+    let until_answered = async {
+        while served.len() < UNIDENTIFIED_BURST {
+            match raw_swarm.select_next_some().await {
+                SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                    raw_swarm.behaviour_mut().requests.send_request(&peer_id, ().into());
+                }
+                SwarmEvent::Behaviour(RawBehaviourEvent::Requests(
+                    request_response::Event::Message {
+                        peer,
+                        message: request_response::Message::Response { response, .. },
+                        ..
+                    },
+                )) => {
+                    served.push(response.is_some());
+                    raw_swarm.behaviour_mut().requests.send_request(&peer, ().into());
+                }
+                SwarmEvent::Behaviour(RawBehaviourEvent::Requests(
+                    request_response::Event::OutboundFailure { error, .. },
+                )) => return Err(eyre!("the target did not answer a record request: {error:?}")),
+                SwarmEvent::ConnectionClosed { cause, .. } => {
+                    return Err(eyre!("the target closed the connection: {cause:?}"))
+                }
+                SwarmEvent::OutgoingConnectionError { error, .. } => {
+                    return Err(eyre!("raw peer failed to connect: {error:?}"))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    let outcome = timeout(Duration::from_secs(20), until_answered).await;
+    outcome.map_err(|_| eyre!("not every record request was answered: {served:?}"))??;
+
+    assert_eq!(served.first(), Some(&true), "the first request is served");
+    assert!(served.contains(&false), "the serving budget refuses some: {served:?}");
+    assert_eq!(target.score(raw_peer_id).await?, 0.0, "a record request is never charged");
+    assert!(target.is_connected(raw_peer_id).await?, "and never costs the connection");
+    Ok(())
+}
+
+/// The networks a raw peer sends malformed requests to.
+const NETWORK_TYPES: [NetworkType; 2] =
+    [NetworkType::Primary, NetworkType::Worker(DEFAULT_WORKER_ID)];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_malformed_consensus_requests_disconnect_their_sender() -> eyre::Result<()> {
+    for network_type in NETWORK_TYPES {
+        assert_malformed_requests_disconnect(network_type, NetworkType::req_res_protocol).await?;
+    }
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_malformed_consensus_requests_disconnect_their_sender() -> eyre::Result<()> {
-    assert_malformed_requests_disconnect(NetworkType::req_res_protocol).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_malformed_record_requests_disconnect_their_sender() -> eyre::Result<()> {
-    assert_malformed_requests_disconnect(NetworkType::record_exchange_protocol).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_malformed_goodbyes_disconnect_their_sender() -> eyre::Result<()> {
-    assert_malformed_requests_disconnect(NetworkType::peer_exchange_protocol).await
+    for network_type in NETWORK_TYPES {
+        assert_malformed_requests_disconnect(network_type, NetworkType::peer_exchange_protocol)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Each malformed record request is one `inbound_invalid_data` outcome and no other.
+///
+/// The recorder is local to this thread, so the test keeps the target on it.
+#[tokio::test]
+async fn test_malformed_record_requests_disconnect_their_sender() -> eyre::Result<()> {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let (mut dropped, mut sent) = (0, 0);
+    for network_type in NETWORK_TYPES {
+        let counts = assert_malformed_requests_disconnect(
+            network_type,
+            NetworkType::record_exchange_protocol,
+        )
+        .await?;
+        dropped += counts.0;
+        sent += counts.1;
+    }
+    let outcomes = inbound_record_outcomes(&snapshotter);
+    let invalid = outcomes.get("inbound_invalid_data").copied().unwrap_or_default();
+    // the last request to each network can cross the disconnect and never be read
+    assert!(
+        (dropped as u64..=sent as u64).contains(&invalid),
+        "{dropped} of {sent} requests dropped: {outcomes:?}"
+    );
+    assert_eq!(outcomes.len(), 1, "a malformed request has one outcome: {outcomes:?}");
+    Ok(())
+}
+
+/// The `record_exchange_total` outcomes of inbound record requests since the last snapshot, summed
+/// over the networks that share the recorder.
+fn inbound_record_outcomes(snapshotter: &Snapshotter) -> BTreeMap<String, u64> {
+    let mut outcomes = BTreeMap::new();
+    for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+        let key = key.key();
+        let outcome = key.labels().find(|label| label.key() == "outcome").map(|l| l.value());
+        if let (Some(outcome), DebugValue::Counter(count)) = (outcome, value) {
+            if key.name() == "tn_network.record_exchange_total"
+                && outcome.starts_with("inbound_")
+                && count > 0
+            {
+                *outcomes.entry(outcome.to_owned()).or_default() += count;
+            }
+        }
+    }
+    outcomes
 }
 
 #[tokio::test]

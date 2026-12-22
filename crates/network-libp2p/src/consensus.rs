@@ -2301,9 +2301,10 @@ where
                         // We should not be able to recieve a message from an unknown peer so this
                         // should always work. It is possible (mostly in
                         // testing) to have a race where we don't know the requester YET.
-                        // If so send an error back and charge the sender mildly: one such
-                        // request does no lasting damage, and a peer that keeps sending without
-                        // ever identifying itself is disconnected.
+                        // If so send an error back and charge the sender mildly, at most once
+                        // per interval: a burst before its record arrives does no lasting
+                        // damage, and a peer that keeps sending without ever identifying itself
+                        // is disconnected.
                         if let Some(bls) = self.swarm.behaviour().peer_manager.peer_to_bls(&peer) {
                             let class = request.service_class();
                             debug!(target: "network::reqres", %peer, %request_id, class = %class.label(), "inbound request");
@@ -2404,6 +2405,10 @@ where
                         | ErrorKind::BrokenPipe
                         | ErrorKind::Interrupted => {
                             // transport flap on WAN — no penalty
+                        }
+                        ErrorKind::InvalidInput => {
+                            // this node's codec refused to send the request: the destination
+                            // never saw it — no penalty
                         }
                         _ => {
                             bounded_warn!(Request,
@@ -2574,6 +2579,7 @@ where
                     // A protocol violation, charged as on the consensus protocol. No refusal
                     // is sent: dropping the channel closes the stream.
                     self.metrics.record_exchange("inbound_invalid_data");
+                    self.record_exchange.track_malformed(request_id);
                     bounded_warn!(Request,
                         target: "network",
                         ?peer, ?request_id, ?malformed,
@@ -2642,17 +2648,18 @@ where
                 }
                 Ok(())
             }
-            ReqResEvent::InboundFailure { peer, error, .. } => {
-                // A request that fails to decode never fails here: the codec passes it up as a
-                // request, which the arm above counts as `inbound_invalid_data` and penalizes.
-                // What is left happens after the read, or is the transport's.
+            ReqResEvent::InboundFailure { peer, request_id, error, .. } => {
+                // The codec passes a request that fails to decode up as a request, which the arm
+                // above counts as `inbound_invalid_data` and penalizes. However its stream then
+                // ends, that is not a second outcome.
+                if self.record_exchange.finish_malformed(&request_id) {
+                    return Ok(());
+                }
                 let kind = match &error {
                     ReqResInboundFailure::Timeout => "inbound_timeout",
                     ReqResInboundFailure::ConnectionClosed => "inbound_connection_closed",
                     ReqResInboundFailure::UnsupportedProtocols => "inbound_unsupported_protocols",
-                    // Only a malformed request goes unanswered: a decoded one is answered at
-                    // once. The request arm has counted it, so this is not a second outcome.
-                    ReqResInboundFailure::ResponseOmission => return Ok(()),
+                    ReqResInboundFailure::ResponseOmission => "inbound_response_omission",
                     ReqResInboundFailure::Io(_) => "inbound_io",
                 };
                 self.metrics.record_exchange(kind);

@@ -1,6 +1,10 @@
 //! TNCodec tests used by the consensus network libp2p req/res protocol.
 
 use super::*;
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 /// One frame for each way a peer can malform a `bool` message under a 1024-byte limit: a length
 /// prefix over the limit, a compressed length over the snappy bound, a bad snappy stream, a length
@@ -83,7 +87,53 @@ async fn test_read_request_passes_malformed_frames_up_as_requests() -> std::io::
     Ok(())
 }
 
-/// A malformed request carries the codec's reason, and the codec never sends one.
+/// A transport whose every read fails with this kind.
+struct FailingTransport(ErrorKind);
+
+impl AsyncRead for FailingTransport {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(self.0.into()))
+    }
+}
+
+/// A read that the transport fails stays an error of the transport's kind, so it charges no one,
+/// wherever in the frame it happens. That includes a transport that reports `InvalidData` itself:
+/// the codec's own marker makes a request malformed, and the kind alone does not.
+#[tokio::test]
+async fn test_failed_transport_reads_are_not_malformed_requests() {
+    let protocol = StreamProtocol::new("/tn-test");
+    let mut codec = TNCodec::<bool, bool>::new(1024);
+    // both length prefixes and the first of three body bytes
+    let frame =
+        1u32.to_le_bytes().into_iter().chain(3u32.to_le_bytes()).chain([1]).collect::<Vec<_>>();
+
+    for kind in [
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::NotConnected,
+        ErrorKind::TimedOut,
+        ErrorKind::BrokenPipe,
+        ErrorKind::InvalidData,
+        ErrorKind::Other,
+    ] {
+        // before the frame, between its prefixes, and inside its body
+        for arrived in [0, 4, frame.len()] {
+            let mut io = AsyncReadExt::chain(&frame[..arrived], FailingTransport(kind));
+            let request = codec.read_request(&protocol, &mut io).await;
+            assert!(
+                matches!(&request, Err(error) if error.kind() == kind),
+                "{kind:?} after {arrived} bytes is the transport's: {request:?}"
+            );
+        }
+    }
+}
+
+/// A malformed request carries the codec's reason, and the codec never sends one. The refusal is
+/// `InvalidInput`, a local fault that the swarm does not charge to the destination.
 #[tokio::test]
 async fn test_malformed_request_is_never_written() -> std::io::Result<()> {
     let protocol = StreamProtocol::new("/tn-test");
@@ -97,7 +147,10 @@ async fn test_malformed_request_is_never_written() -> std::io::Result<()> {
 
     let mut written = Vec::new();
     let sent = codec.write_request(&protocol, &mut written, malformed).await;
-    assert!(sent.is_err(), "a malformed request is refused");
+    assert!(
+        sent.is_err_and(|error| error.kind() == ErrorKind::InvalidInput),
+        "a malformed request is refused as a local fault"
+    );
     assert!(written.is_empty(), "and nothing reaches the wire");
     Ok(())
 }
