@@ -203,6 +203,8 @@ test:
 # latched once per process, so under a single-process `cargo test` those tests fail loudly.
 # The worker gateway's throttled-warning log tests rely on the same model (their throttles
 # are process-wide statics) and skip themselves with a message outside it.
+# The CLI's `hardening_disables_core_dumps` marks its own process non-dumpable with a core
+# limit of 0; it passes under `cargo test`, but leaves the rest of its test binary that way.
 test-cargo:
 	cargo test --workspace --no-fail-fast -- --show-output ;
 
