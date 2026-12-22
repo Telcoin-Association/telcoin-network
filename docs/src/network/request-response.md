@@ -135,8 +135,9 @@ The codec's request type is `WireRequest`, which is either the decoded request o
 When the peer's bytes do not decode as a request (a length prefix over this node's message size limit, a compressed length over the snappy bound, a bad snappy stream, a length that does not match, bad BCS), the codec returns the marker in place of an error, so the request reaches the node with its sender like any other.
 The node charges that peer a Medium penalty, forwards nothing to the application, and drops the response channel, which closes the stream without an answer.
 The same holds on the consensus, peer-exchange and record-exchange protocols.
-A read the transport cut short (a reset, a stream that ends early, a timed-out read) is still an error and still charges no one.
-That includes a peer that truncates a frame on purpose: a stream that ends inside a frame looks the same whether the peer or the transport ended it, so such a request stays free.
+A request that stops before its frame is complete (a reset, a stream that ends early, a timed-out read) is still an error and still charges no one.
+It is an aborted request and not a malformed one, and the node decodes nothing of it.
+An honest peer leaves the same partial frame when its own request timeout passes while it is still sending, so charging for one would penalize slow links.
 The read is bounded by the message size limit and the request timeout, so a malformed request costs at most that read.
 
 A request that decodes can still be one the node cannot serve: the application needs the requester's BLS key, and the node may not hold one for the peer yet.
