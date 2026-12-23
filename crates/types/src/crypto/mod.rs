@@ -14,12 +14,15 @@ mod bls_public_key;
 mod bls_signature;
 mod intent;
 mod network;
+mod signature_envelope;
 
 pub use bls_keypair::*;
 pub use bls_public_key::*;
 pub use bls_signature::*;
 pub use intent::*;
 pub use network::*;
+pub use signature_envelope::*;
+
 use serde::{Deserialize, Serialize};
 
 /// Represents a digest of `DIGEST_LEN` bytes.
