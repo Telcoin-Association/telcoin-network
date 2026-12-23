@@ -10,6 +10,10 @@
   `X25519MLKEM768` under `Config::require_post_quantum_key_exchange`, with the application
   close code `0x4b58` and `Error::KeyExchangeDowngrade` (telcoin-network #1941).
 
+- Log a handshake that did not negotiate `X25519MLKEM768` at `debug` when inbound and at `warn`
+  when outbound, so that a remote host cannot write `warn` lines before peer admission; the
+  observer stays the production signal (telcoin-network #1951).
+
 ## 0.14.0
 
 - Prefer and advertise the X25519MLKEM768 key exchange group for QUIC.

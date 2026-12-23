@@ -52,6 +52,26 @@ const KEY_EXCHANGE_DOWNGRADE_CODE: u32 = 0x4b58;
 /// Reason bytes of the CONNECTION_CLOSE frame sent on a key exchange downgrade.
 const KEY_EXCHANGE_DOWNGRADE_REASON: &[u8] = b"post-quantum key exchange required";
 
+/// Which side opened the QUIC connection whose handshake completed. The log
+/// level of a non post-quantum key exchange depends on it: an inbound line is
+/// under remote control before peer admission, an outbound line names a peer
+/// this node chose to dial (telcoin-network #1951).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandshakeDirection {
+    /// The remote dialed this node: the listener accepted the connection.
+    Inbound,
+    /// This node dialed the remote.
+    Outbound,
+}
+
+impl HandshakeDirection {
+    /// The direction of a handshake from its inbound observation: the guard is
+    /// held only while an inbound handshake runs, so its absence means a dial.
+    fn of(incoming: Option<crate::incoming::HandshakeGuard>) -> Self {
+        incoming.map_or(Self::Outbound, |_guard| Self::Inbound)
+    }
+}
+
 /// A QUIC connection currently being negotiated.
 #[derive(Debug)]
 pub struct Connecting {
@@ -110,23 +130,45 @@ impl Connecting {
         Ok(p2p_cert.peer_id())
     }
 
-    /// Log the completed handshake with the peer and the key exchange group it
-    /// negotiated: the required hybrid at `debug`, any other outcome at `warn`,
-    /// so the `warn` lines list the peers that downgraded. Kept out of `poll`
-    /// so that the tracing expansion stays in one small function.
-    fn report_key_exchange(peer_id: &PeerId, group: Option<NamedGroup>) {
-        if group == Some(REQUIRED_KEY_EXCHANGE_GROUP) {
-            tracing::debug!(
-                peer = %peer_id,
-                key_exchange_group = ?group,
-                "QUIC handshake complete"
-            );
-        } else {
-            tracing::warn!(
-                peer = %peer_id,
-                key_exchange_group = ?group,
-                "QUIC handshake negotiated a non post-quantum key exchange group"
-            );
+    /// Log the completed handshake with the peer, the negotiated key exchange
+    /// group and the handshake direction. The required hybrid is logged at
+    /// `debug`. Any other group is logged at `warn` for an outbound handshake,
+    /// where this node chose the peer and the line is actionable, and at
+    /// `debug` for an inbound handshake, which runs before peer admission and
+    /// so must not let any remote host write `warn` lines at will
+    /// (telcoin-network #1951). The observer carries the production signal in
+    /// both directions. Kept out of `poll` so that the tracing expansion stays
+    /// in one small function.
+    fn report_key_exchange(
+        peer_id: &PeerId,
+        group: Option<NamedGroup>,
+        direction: HandshakeDirection,
+    ) {
+        match direction {
+            HandshakeDirection::Outbound if group != Some(REQUIRED_KEY_EXCHANGE_GROUP) => {
+                tracing::warn!(
+                    peer = %peer_id,
+                    key_exchange_group = ?group,
+                    direction = ?direction,
+                    "QUIC handshake negotiated a non post-quantum key exchange group"
+                );
+            }
+            HandshakeDirection::Inbound if group != Some(REQUIRED_KEY_EXCHANGE_GROUP) => {
+                tracing::debug!(
+                    peer = %peer_id,
+                    key_exchange_group = ?group,
+                    direction = ?direction,
+                    "QUIC handshake negotiated a non post-quantum key exchange group"
+                );
+            }
+            HandshakeDirection::Inbound | HandshakeDirection::Outbound => {
+                tracing::debug!(
+                    peer = %peer_id,
+                    key_exchange_group = ?group,
+                    direction = ?direction,
+                    "QUIC handshake complete"
+                );
+            }
         }
     }
 
@@ -164,7 +206,7 @@ impl Future for Connecting {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let outcome = futures::ready!(self.connecting.poll_unpin(cx));
-        self.incoming.take();
+        let direction = HandshakeDirection::of(self.incoming.take());
         let connection = match outcome {
             Either::Right(_) => return Poll::Ready(Err(Error::HandshakeTimedOut)),
             Either::Left((connection, _)) => connection.map_err(ConnectionError)?,
@@ -173,7 +215,7 @@ impl Future for Connecting {
         let peer_id = Self::remote_peer_id(&connection)?;
         let group = Self::negotiated_key_exchange_group(&connection);
         self.key_exchange.observe(&peer_id, group);
-        Self::report_key_exchange(&peer_id, group);
+        Self::report_key_exchange(&peer_id, group, direction);
         if self.key_exchange.require_post_quantum {
             Self::enforce_post_quantum_key_exchange(&connection, group)?;
         }
