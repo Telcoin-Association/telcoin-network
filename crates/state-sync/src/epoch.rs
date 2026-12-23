@@ -789,6 +789,7 @@ async fn collect_epoch_records(
                         epoch,
                         Ok(pending.into_answer()),
                         consensus_chain,
+                        primary_handle,
                         consensus_bus,
                         collection,
                     ))
@@ -891,7 +892,8 @@ async fn fetch_epoch_record(
     collection: &Collection<'_>,
 ) -> eyre::Result<Fetched> {
     let answer = primary_handle.request_epoch_cert(Some(epoch), None).await;
-    store_epoch_record(epoch, answer, consensus_chain, consensus_bus, collection).await
+    store_epoch_record(epoch, answer, consensus_chain, primary_handle, consensus_bus, collection)
+        .await
 }
 
 /// Validate a peer's `answer` to a request for `epoch`'s record and certificate against this
@@ -899,11 +901,14 @@ async fn fetch_epoch_record(
 ///
 /// Fails only where [`Collection::refused`] does: our own store failing, or a certified record
 /// that conflicts with this node's own. A stored pair is published on
-/// [`ConsensusBusApp::certified_record_epoch`].
+/// [`ConsensusBusApp::certified_record_epoch`]. A peer whose pair fails validation in a way only a
+/// false record does is charged for it
+/// ([`PrimaryNetworkHandle::penalize_false_epoch_record`]).
 async fn store_epoch_record(
     epoch: Epoch,
     answer: Result<(EpochRecord, EpochCertificate, BlsPublicKey), NetworkError>,
     consensus_chain: &ConsensusChain,
+    primary_handle: &PrimaryNetworkHandle,
     consensus_bus: &ConsensusBusApp,
     collection: &Collection<'_>,
 ) -> eyre::Result<Fetched> {
@@ -914,7 +919,11 @@ async fn store_epoch_record(
     // Validate the downloaded record against the locally-trusted committee using the same routine
     // the failed-quorum recovery path uses (see crates/node epoch_votes.rs), so a record cannot be
     // accepted under weaker rules on one path than the other.
-    match consensus_chain.epochs().validate_downloaded_record(epoch, &epoch_rec, &cert).await {
+    let validation =
+        consensus_chain.epochs().validate_downloaded_record(epoch, &epoch_rec, &cert).await;
+    let sender_fault = validation.is_sender_fault();
+    primary_handle.penalize_false_epoch_record(peer, &validation).await;
+    match validation {
         EpochRecordValidation::Valid => {
             match collection.local_chain(epoch, &epoch_rec, consensus_bus, consensus_chain).await {
                 LocalChain::Beyond => {
@@ -971,6 +980,7 @@ async fn store_epoch_record(
             parents_match,
             committee_valid,
             cert_valid,
+            ..
         } => {
             error!(
                 target: "epoch-manager",
@@ -978,6 +988,7 @@ async fn store_epoch_record(
                 ?parents_match,
                 ?committee_valid,
                 ?cert_valid,
+                sender_fault,
                 %peer,
                 "got an invalid epoch record, epoch {epoch}",
             );
@@ -1047,6 +1058,7 @@ async fn retry_gaps(
             epoch,
             answer,
             consensus_chain,
+            primary_handle,
             consensus_bus,
             collection,
         )
@@ -1227,7 +1239,10 @@ mod tests {
         collections::{HashMap, VecDeque},
         num::NonZeroUsize,
     };
-    use tn_network_libp2p::types::{NetworkCommand, NetworkResponseMessage};
+    use tn_network_libp2p::{
+        types::{NetworkCommand, NetworkResponseMessage},
+        Penalty,
+    };
     use tn_primary::{
         network::{PrimaryRequest, PrimaryResponse},
         ConsensusBus,
@@ -1451,6 +1466,116 @@ mod tests {
 
         // The rejected record was never saved.
         assert!(consensus_chain.epochs().get_epoch_by_number(1).await.is_none());
+    }
+
+    /// Ask one peer, `peer`, for `epoch`'s record while it answers `answer`, and return the
+    /// penalties this node charged for that answer.
+    async fn penalties_for(
+        epoch: Epoch,
+        answer: (EpochRecord, EpochCertificate),
+        peer: BlsPublicKey,
+        chain: &ConsensusChain,
+    ) -> eyre::Result<Vec<(BlsPublicKey, Penalty)>> {
+        let (tx, mut rx) = mpsc::channel(100);
+        let network = tokio::spawn(async move {
+            let mut charged = Vec::new();
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    NetworkCommand::SendRequestAny { reply, .. } => {
+                        let (record, certificate) = answer.clone();
+                        let result = PrimaryResponse::EpochRecord { record, certificate };
+                        let _ = reply.send(Ok(NetworkResponseMessage { peer, result }));
+                    }
+                    NetworkCommand::ReportPenalty { peer, penalty } => {
+                        charged.push((peer, penalty));
+                    }
+                    _ => {}
+                }
+            }
+            charged
+        });
+        let handle = PrimaryNetworkHandle::new_for_test(tx);
+        fetch_epoch_record(epoch, chain, &handle, ConsensusBus::new().app(), &new_collection())
+            .await?;
+        // the last sender: the mock network ends once it has taken every command sent before
+        drop(handle);
+        Ok(network.await?)
+    }
+
+    /// A record for `epoch` naming `parent_hash`, whose committee is the whole of `fixture`'s and
+    /// is certified by a super-quorum of it.
+    fn self_certified(
+        epoch: Epoch,
+        parent_hash: tn_types::EpochDigest,
+        fixture: &CommitteeFixture<MemDatabase>,
+    ) -> (EpochRecord, EpochCertificate) {
+        let (keys, signers) = keys_and_signers(fixture);
+        let record = EpochRecord {
+            epoch,
+            committee: keys.clone(),
+            next_committee: keys,
+            parent_hash,
+            ..Default::default()
+        };
+        let cert = make_cert(&record, &signers, &[0, 1, 2]);
+        (record, cert)
+    }
+
+    /// A peer whose answer no honest node could give is charged for it: another epoch than the one
+    /// asked for, a certificate that does not verify, or a committee other than the one this
+    /// node's certified record of the epoch before hands over to, whatever parent it names.
+    #[tokio::test]
+    async fn test_a_false_epoch_record_is_charged_to_its_sender() -> eyre::Result<()> {
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let (keys, signers) = keys_and_signers(&fixture);
+        let records = certified_chain(&keys, &signers, 2);
+        let directory = tempfile::TempDir::new()?;
+        let chain =
+            ConsensusChain::new_for_test(directory.path().to_owned(), fixture.committee()).await?;
+        let (record0, cert0) = records[0].clone();
+        chain.epochs().save(record0.clone(), cert0).await?;
+        let strangers = CommitteeFixture::builder(MemDatabase::default).build();
+
+        let answers = [
+            ("another epoch", records[2].clone()),
+            ("short certificate", (records[1].0.clone(), make_cert(&records[1].0, &signers, &[0]))),
+            ("another record's certificate", (records[1].0.clone(), records[2].1.clone())),
+            ("another committee", self_certified(1, record0.digest(), &strangers)),
+            ("another committee and parent", self_certified(1, Default::default(), &strangers)),
+        ];
+        for (answer, pair) in answers {
+            let charged = penalties_for(1, pair, keys[1], &chain).await?;
+            assert_eq!(charged, [(keys[1], Penalty::Severe)], "{answer}");
+            assert!(chain.epochs().get_epoch_by_number(1).await.is_none(), "{answer} was stored");
+        }
+        Ok(())
+    }
+
+    /// A refusal that may be this node's own doing charges nobody: the answer names another parent
+    /// than this node's uncertified record of the epoch before, or there is no such record to
+    /// check it against. Nor does a record that is stored.
+    #[tokio::test]
+    async fn test_a_record_this_node_cannot_judge_charges_nobody() -> eyre::Result<()> {
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let (keys, _) = keys_and_signers(&fixture);
+        let (_directory, chain, records) = own_uncertified_epoch1(&fixture, 3).await?;
+        // the network's epoch 1 differs from this node's own and handed over to a committee this
+        // node does not know of
+        let successors = CommitteeFixture::builder(MemDatabase::default).build();
+        let mut theirs1 = records[1].0.clone();
+        theirs1.final_state.number = 7;
+        let answers = [
+            ("another parent", 2, self_certified(2, theirs1.digest(), &fixture)),
+            ("another parent and committee", 2, self_certified(2, theirs1.digest(), &successors)),
+            ("no record to check against", 3, records[3].clone()),
+            ("a valid record", 2, records[2].clone()),
+        ];
+        for (answer, epoch, pair) in answers {
+            let charged = penalties_for(epoch, pair, keys[1], &chain).await?;
+            assert_eq!(charged, [], "{answer}");
+        }
+        assert!(chain.epochs().get_epoch_by_number(2).await.is_some(), "the valid record is kept");
+        Ok(())
     }
 
     /// The consensus number of the header that closes epoch 0 in the held-member tests: the first

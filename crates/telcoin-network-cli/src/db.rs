@@ -2132,13 +2132,16 @@ fn verify_record_chain_in_memory<'records>(
                 )
             })?;
 
-            match validate_record_against_anchor(slot, record, cert, parent_hash, &committee) {
+            // every record this walk anchors on has passed this check itself
+            match validate_record_against_anchor(slot, record, cert, parent_hash, &committee, true)
+            {
                 EpochRecordValidation::Valid => Ok(Some(record)),
                 EpochRecordValidation::Invalid {
                     epoch_matches,
                     parents_match,
                     committee_valid,
                     cert_valid,
+                    ..
                 } => Err(eyre!(
                     "epoch {slot} record failed certificate verification (slot: {epoch_matches}, \
                      parent link: {parents_match}, committee anchored to local genesis: \

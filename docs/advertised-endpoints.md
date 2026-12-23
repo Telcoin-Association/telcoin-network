@@ -122,7 +122,7 @@ label. Prometheus normalizes the dot in the `tn_network.*` names to an underscor
 | `tn_network_committee_unresolved_members{network,slot}` | Required identities without a learned record. Configuration and bootstrap stubs remain unresolved. |
 | `tn_network_committee_observed_timestamp_seconds{network}` | Unix time of the latest resolution observation on the swarm loop. |
 | `tn_worker_submit_expected_members{network}` | All current committee identities in an observer's atomic membership snapshot. |
-| `tn_worker_submit_usable_members{network}` | Current members with at least one fresh, verified advertisement admitted by the forwarder's actual endpoint policy and demotion state. A member counts once. |
+| `tn_worker_submit_usable_members{network}` | Current members with at least one fresh, verified advertisement admitted by the forwarder's actual endpoint policy, demotion state and busy pauses. A member counts once. |
 | `tn_worker_submit_observed_timestamp_seconds{network}` | Unix time of the latest successful observer snapshot, or zero when unavailable. |
 
 The scheduled and eligible keys a swarm tracks for export have their own gauges, so the label set of the three committee slots, which dashboards sum over, stays fixed.
@@ -148,9 +148,11 @@ republishes; these observations impose no new age threshold on signed timestamps
 
 Observer monitors run immediately and every five seconds on each active worker's epoch task spawner,
 even with no transactions. Each snapshot reads membership and advertisements on one swarm iteration,
-then applies the same URL policy, provider cache, and transport-demotion checks as forwarding.
-Demotion and successful-delivery recovery update coverage at the consumer mutation. Cooldown expiry,
-record changes, and rotation appear on the next snapshot. Unresolved or missing members remain in
+then applies the same URL policy, provider cache, transport-demotion and busy-pause checks as forwarding.
+Demotion and successful-delivery recovery update coverage at the consumer mutation, and so does a
+busy pause: an endpoint that answers HTTP 429 or 503 is not usable for the next 1 to 4 seconds, so
+the numerator can dip for one snapshot under load. Cooldown and pause expiry, record changes, and
+rotation appear on the next snapshot. Unresolved or missing members remain in
 the denominator; previous/next members and pinned non-members never enter submit coverage. Observers
 are outside the current committee, so their submit denominator needs no self exclusion. These
 observations describe admission eligibility under existing policy, without an additional HTTP probe.

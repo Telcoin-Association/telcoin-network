@@ -485,7 +485,8 @@ JSON-RPC endpoints** (`WorkerRpcForwarder`, `src/forward.rs`). Routing pins each
 validator slot (first 8 bytes of the sender address, little-endian, mod committee size) so nonce
 ordering converges, with fallback to every other advertised endpoint. Bounds: 5s per endpoint,
 15s total per transaction. Error classification matters: answers that say a validator could not
-judge the transaction (`-32003` "txpool is full", `-32603` internal, an inactive worker lane),
+judge the transaction (`-32003` "txpool is full", `-32603` internal, an inactive worker lane, HTTP
+429 or 503 from an endpoint over a limit),
 node-local `-32000` refusals (underpriced for that operator, a replacement in its pool, its fee
 cap) and reth's other `-32003` answers fall through to the next validator; "already known" counts
 as delivered; any other JSON-RPC rejection is a considered verdict, held until a second validator
@@ -495,7 +496,18 @@ worker's pool, counted as dropped with reason `unconfirmed`, on at most
 `MAX_UNCONFIRMED_REQUEUES` (8) walks, after which the next such walk drops it as `rejected`. A
 node-local refusal is a judgment its validator repeats on every walk, so it leaves a lone
 rejection standing. A requeue the pool refuses is counted on
-`tn_reth.forwarded_txns_requeue_refused_total`. The advertised endpoint may be `http` or `https`
+`tn_reth.forwarded_txns_requeue_refused_total`.
+
+An endpoint that cannot be reached (send timeout, transport error, any other HTTP error status) is
+demoted for `UNREACHABLE_COOLDOWN` (30 s): no walk uses it, and a batch is refused while no other
+endpoint is usable. An endpoint that answers HTTP 429 or 503 is alive, so it is only paused, for
+`BUSY_PAUSE` (1 s) and up to `BUSY_PAUSE_CAP` (4 s) when it keeps answering so, and is skipped to
+the end of every batch that met it busy. While paused it is sent nothing but still counts as a
+validator that could not judge the transaction. The status alone decides, because the worker
+gateway's own JSON-RPC error codes overlap reth's, and the body is not read. Pauses are counted on
+`tn_reth.forward_endpoint_pauses_total`, demotions on `tn_reth.forward_endpoints_demoted_total`.
+
+The advertised endpoint may be `http` or `https`
 (`RpcInfo::validate` in `tn-types` `committee.rs` accepts both), so raw signed transactions can
 transit plaintext HTTP if a validator advertises it; TN adds no authentication or encryption of
 its own on this path.
