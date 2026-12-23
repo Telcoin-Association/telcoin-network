@@ -11,7 +11,7 @@
 //! traffic spreads across the committee instead of concentrating on the lowest-keyed
 //! validator.
 //!
-//! Four properties worth knowing at this boundary:
+//! Five properties worth knowing at this boundary:
 //!
 //! - Transport security is whatever the validator advertised. Endpoint validation accepts both `https://`
 //!   and plain `http://` URLs, and the forwarder adds no encryption of its own, so a plain-HTTP
@@ -29,13 +29,13 @@
 //!   contents or admission config, an inactive worker) fall through to the next advertised
 //!   validator, and "already known" counts as accepted. A lone rejection is no verdict when another
 //!   validator answered that it could not judge the transaction (a full pool, an internal error, an
-//!   inactive worker): that validator might have accepted, so the transaction returns to the pool,
-//!   up to [`MAX_UNCONFIRMED_REQUEUES`] times before the rejection is final. A node-local refusal
-//!   is a judgment its validator would repeat, so it leaves a lone rejection standing. The first
-//!   acceptance ends this walk. The observer retains the signed transaction and watches canonical
-//!   inclusion: after three newer consensus outputs omit it, the pool makes a retry to a different
-//!   validator eligible (issue #1366). Accepting validators are remembered across retries.
-//!   Retention uses the pool's count and byte limits and expires after
+//!   inactive worker, an endpoint over a limit): that validator might have accepted, so the
+//!   transaction returns to the pool, up to [`MAX_UNCONFIRMED_REQUEUES`] times before the rejection
+//!   is final. A node-local refusal is a judgment its validator would repeat, so it leaves a lone
+//!   rejection standing. The first acceptance ends this walk. The observer retains the signed
+//!   transaction and watches canonical inclusion: after three newer consensus outputs omit it, the
+//!   pool makes a retry to a different validator eligible (issue #1366). Accepting validators are
+//!   remembered across retries. Retention uses the pool's count and byte limits and expires after
 //!   [`FORWARD_PENDING_LIFETIME`]. Inclusion still depends on a reachable honest validator and
 //!   protocol progress; an acknowledgement alone cannot establish it.
 //! - The dial target is chosen by a committee member, not by this node. The endpoint arrives inside
@@ -52,6 +52,11 @@
 //!   caller's pool) instead of being admitted against a dead endpoint; and a transaction that got
 //!   no verdict is returned to the worker's own pool, so the batch builder repackages it instead of
 //!   losing it.
+//! - An endpoint over a limit is not a dead one. HTTP 429 and 503 are what a gateway in front of a
+//!   validator answers while it is over a rate limit or a capacity limit, some of which every
+//!   client of that gateway shares, so other clients' traffic can cause them. Such an endpoint is
+//!   paused ([`BUSY_PAUSE`], growing to [`BUSY_PAUSE_CAP`]) rather than demoted, and while it is
+//!   paused it still counts as a validator that could not judge the transaction.
 //!
 //! [`submit_txn_if_mine`]: tn_types::BatchValidation::submit_txn_if_mine
 
@@ -194,7 +199,8 @@ const MAX_UNCONFIRMED_REQUEUES: u8 = 8;
 const ALREADY_KNOWN_MESSAGE: &str = "already known";
 
 /// How long an endpoint that failed at the connection level (send timeout, or a transport error
-/// with no server response) is held out of admission.
+/// with no server response) is held out of admission. An HTTP error status counts as such a
+/// failure, except 429 and 503, which only pause the endpoint ([`BUSY_PAUSE`]).
 ///
 /// Admission ([`TxnForwarder::forward_txns`]) counts an endpoint as usable the moment its URL
 /// resolves, because the lazy HTTP client never dials until the first send. This cooldown is the
@@ -209,6 +215,28 @@ const ALREADY_KNOWN_MESSAGE: &str = "already known";
 /// costs one cooldown of pooled (not lost) transactions, while a dead endpoint is probed at a
 /// rate the forward budget absorbs without stacking tasks.
 const UNREACHABLE_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// How long an endpoint that answers HTTP 429 or 503 is paused at first: it is sent nothing, and
+/// each walk that would have asked it counts it as a validator that could not judge the
+/// transaction ([`Disposition::Unjudged`]).
+///
+/// The endpoint answered, so it is alive and costs no send timeout, which is what
+/// [`UNREACHABLE_COOLDOWN`] is sized for. A rate or capacity limit usually frees up within a
+/// second, and one second is what the worker gateway asks for when it is over its capacity
+/// (`Retry-After: 1`). There is still a pause, because without one every transaction of every
+/// batch would be sent to an endpoint that has just said it is over its limit.
+const BUSY_PAUSE: Duration = Duration::from_secs(1);
+
+/// The longest pause for an endpoint that keeps answering HTTP 429 or 503. Each busy answer after
+/// a pause doubles the next one up to this cap, and any other answer after a pause ends the series.
+///
+/// Kept well under the time a lone rejection is requeued for ([`MAX_UNCONFIRMED_REQUEUES`] walks,
+/// each at least [`REQUEUE_GRACE`] after the one before), so that an endpoint which recovers is
+/// found out in that time. A longer pause could outlast every one of those walks, and the single
+/// rejecting validator would decide after all. That can still happen when each of those walks finds
+/// the endpoint skipped: every walk that skips it counts, and a batch that met it busy once skips
+/// it to the batch's end ([`SkippedEndpoints`]).
+const BUSY_PAUSE_CAP: Duration = Duration::from_secs(4);
 
 /// How long a forward task waits after its start before its first requeue.
 ///
@@ -481,6 +509,22 @@ struct EndpointCache {
     /// endpoint leaves the advertisement set, whichever comes first. Bounded the same way as
     /// `providers`: entries for endpoints no longer advertised are evicted on each forward.
     unreachable: BTreeMap<String, Instant>,
+    /// Endpoints whose last answer was HTTP 429 or 503, with the pause that answer started.
+    /// Unlike an entry in `unreachable`, a paused endpoint stays in
+    /// [`WorkerRpcForwarder::cached_providers`], so a walk counts it as a validator that could not
+    /// judge the transaction. Shared by every forward task, so one busy answer holds them all
+    /// back. An entry outlives its pause by [`BUSY_PAUSE_CAP`], so a further busy answer extends
+    /// the series, and is evicted then or once the endpoint is no longer advertised.
+    busy: BTreeMap<String, BusyPause>,
+}
+
+/// One endpoint's pause after an HTTP 429 or 503 answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BusyPause {
+    /// When the endpoint may be asked again.
+    until: Instant,
+    /// The length of this pause, which the next one doubles.
+    length: Duration,
 }
 
 /// Current committee coverage derived from the same providers admission uses.
@@ -505,6 +549,7 @@ impl EndpointCache {
                         && endpoints.iter().any(|endpoint| {
                             self.providers.contains_key(endpoint)
                                 && !self.unreachable.contains_key(endpoint)
+                                && !self.is_paused(endpoint)
                         })
                 })
                 .count();
@@ -527,6 +572,37 @@ impl EndpointCache {
     fn recover_endpoint(&mut self, endpoint: &str) {
         self.unreachable.remove(endpoint);
         self.publish_coverage();
+    }
+
+    /// Whether `endpoint` answered HTTP 429 or 503 and its pause has not passed yet.
+    fn is_paused(&self, endpoint: &str) -> bool {
+        self.busy.get(endpoint).is_some_and(|pause| Instant::now() < pause.until)
+    }
+
+    /// Pause `endpoint` after an HTTP 429 or 503 answer: for [`BUSY_PAUSE`], or for twice its last
+    /// pause, up to [`BUSY_PAUSE_CAP`], when it answered the same after that one. Answers to sends
+    /// that were already under way when a pause began belong to that pause and change nothing.
+    fn pause_endpoint(&mut self, endpoint: &str) {
+        if self.is_paused(endpoint) {
+            return;
+        }
+        let length = self
+            .busy
+            .get(endpoint)
+            .map_or(BUSY_PAUSE, |last| last.length.saturating_mul(2).min(BUSY_PAUSE_CAP));
+        self.busy.insert(endpoint.to_owned(), BusyPause { until: Instant::now() + length, length });
+        ForwarderMetrics::record_endpoint_paused();
+        self.publish_coverage();
+    }
+
+    /// End `endpoint`'s series of pauses after any answer that is not HTTP 429 or 503. A pause that
+    /// is still running stays: nothing is sent during one, so the answer is to an earlier send. A
+    /// gateway at its capacity refuses at once and serves what it admitted later, so without this
+    /// each such late answer would cut the pause short.
+    fn resume_endpoint(&mut self, endpoint: &str) {
+        if !self.is_paused(endpoint) && self.busy.remove(endpoint).is_some() {
+            self.publish_coverage();
+        }
     }
 }
 
@@ -666,6 +742,9 @@ impl WorkerRpcForwarder {
         cache.unreachable.retain(|url, demoted| {
             advertised.contains(url) && demoted.elapsed() < UNREACHABLE_COOLDOWN
         });
+        cache.busy.retain(|url, pause| {
+            advertised.contains(url) && pause.until.elapsed() < BUSY_PAUSE_CAP
+        });
         let providers = validator_rpcs
             .iter()
             .filter_map(|(key, rpc)| {
@@ -773,9 +852,10 @@ impl WorkerRpcForwarder {
             // still walking stops counting the endpoint at once, and the set doubles as the
             // within-batch skip list, so later transactions here do not re-pay the send
             // timeout against a proven-dead endpoint. A later delivery through the same
-            // endpoint clears both. Mutex-wrapped like the held rejection: the walk holds
-            // only a shared reference ([`walk_fallback_chain`]).
-            let unreachable_endpoints: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+            // endpoint clears both. Endpoints that answered they are over a limit are skipped
+            // for the rest of the batch too. Mutex-wrapped like the held rejection: the walk
+            // holds only a shared reference ([`walk_fallback_chain`]).
+            let skipped_endpoints = Mutex::new(SkippedEndpoints::default());
             // How many transactions the loop pulled before the batch deadline ended it;
             // everything at and past this index is the abandoned (also undelivered) tail.
             let mut pulled = 0_usize;
@@ -819,7 +899,7 @@ impl WorkerRpcForwarder {
                         ordered,
                         &providers,
                         &held_verdict,
-                        &unreachable_endpoints,
+                        &skipped_endpoints,
                         &cache,
                     ),
                 )
@@ -917,10 +997,14 @@ impl WorkerRpcForwarder {
                         no_verdict += 1;
                         requeue = requeue
                             .add(requeue_one(requeue_pool.as_ref(), requeue_ready, tx.clone()).await);
-                        warn!(
-                            target: "worker::forward",
-                            "could not forward transaction to any advertised validator RPC"
-                        )
+                        // Behind busy endpoints this repeats for every transaction of every
+                        // batch, so the batch's one line below stands for it.
+                        if lock(&skipped_endpoints).busy.is_empty() {
+                            warn!(
+                                target: "worker::forward",
+                                "could not forward transaction to any advertised validator RPC"
+                            )
+                        }
                     }
                 }
             }
@@ -971,10 +1055,18 @@ impl WorkerRpcForwarder {
             // Report the endpoints this task demoted. Each was already published to admission
             // at its failure; an endpoint that later delivered was cleared again and is not
             // counted here.
-            let demoted = unreachable_endpoints
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len();
+            let (demoted, busy) = {
+                let skipped = lock(&skipped_endpoints);
+                (skipped.unreachable.len(), skipped.busy.len())
+            };
+            if busy > 0 {
+                info!(
+                    target: "worker::forward",
+                    busy,
+                    unreached,
+                    "validator RPC endpoints are over a limit; skipped them for this batch"
+                );
+            }
             if demoted > 0 {
                 warn!(
                     target: "worker::forward",
@@ -1091,10 +1183,14 @@ impl TxnForwarder for WorkerRpcForwarder {
         }
         let discovered =
             (queued > 0 && targets_known).then(|| self.cached_providers(&validator_rpcs));
-        // Endpoints were advertised but none of them resolved to a usable provider. That is a
-        // fault, and the batch is refused for it so the caller keeps its transactions.
+        // Endpoints were advertised but none of them resolved to a provider that may be asked now
+        // (every one refused, demoted or paused). That is a fault, and the batch is refused for it
+        // so the caller keeps its transactions.
         let admissible = discovered.filter(|providers| {
-            let usable = !providers.is_empty();
+            let usable = {
+                let cache = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                providers.values().any(|(endpoint, _)| !cache.is_paused(endpoint))
+            };
             if !usable {
                 warn!(
                     target: "worker::forward",
@@ -1231,17 +1327,17 @@ fn owning_validator(
 /// A rejection that reaches the end of the chain unconfirmed stands only when no other
 /// validator answered that it could not judge the transaction ([`Disposition::Unjudged`]): then
 /// no other validator was able to confirm or contradict it, and the one verdict there is
-/// decides. A validator whose pool was full, that failed internally or whose worker lane is
-/// inactive was reachable and might have accepted the transaction with room or an active lane,
-/// so its answer leaves the lone rejection without a verdict: the walk reports
-/// [`ForwardOutcome::Unconfirmed`] and the caller returns the transaction to the pool, at most
-/// [`MAX_UNCONFIRMED_REQUEUES`] times. Without this, every honest validator's pool being full
-/// handed the decision back to whichever single validator answered `-32000`, byzantine or merely
-/// serving from an inactive worker. Two answers do not have this effect. A node-local refusal
-/// ([`Disposition::TryNext`], such as "transaction underpriced" under that operator's minimum
-/// fee) is a judgment its validator would repeat on every walk, so returning the transaction
-/// would only loop it. An unreachable validator's endpoint is demoted at the failure, so the
-/// next walk would not dial it either and would end on the same lone rejection.
+/// decides. A validator whose pool was full, that failed internally, whose worker lane is
+/// inactive or whose endpoint is over a limit was reachable and might have accepted the
+/// transaction at another moment, so its answer leaves the lone rejection without a verdict: the
+/// walk reports [`ForwardOutcome::Unconfirmed`] and the caller returns the transaction to the
+/// pool, at most [`MAX_UNCONFIRMED_REQUEUES`] times. Without this, every honest validator's pool
+/// being full handed the decision back to whichever single validator answered `-32000`, byzantine
+/// or merely serving from an inactive worker. Two answers do not have this effect. A node-local
+/// refusal ([`Disposition::TryNext`], such as "transaction underpriced" under that operator's
+/// minimum fee) is a judgment its validator would repeat on every walk, so returning the
+/// transaction would only loop it. An unreachable validator's endpoint is demoted at the failure,
+/// so the next walk would not dial it either and would end on the same lone rejection.
 ///
 /// The same rule survives the caller's per-transaction budget cancelling the walk mid-chain: the
 /// held verdict is mirrored into `held`, with what the walk heard before the cut, and
@@ -1259,16 +1355,19 @@ fn owning_validator(
 /// expires after its overall lifetime, so inclusion still requires progress and a reachable honest
 /// validator within that bound.
 ///
-/// The walk also carries the endpoint demotion of issue #1145: an endpoint already recorded in
-/// `unreachable` is skipped, a send that produced no JSON-RPC verdict demotes its endpoint -
-/// into `unreachable` and into the admission side of `cache`, at the failure itself - and a
-/// later delivery through the same endpoint lifts a demotion this batch recorded.
+/// The walk also carries the endpoint demotion of issue #1145: an endpoint already recorded as
+/// unreachable in `skipped` is passed over, a send that produced no JSON-RPC verdict demotes its
+/// endpoint - into `skipped` and into the admission side of `cache`, at the failure itself - and a
+/// later delivery through the same endpoint lifts a demotion this batch recorded. An endpoint that
+/// answers that it is over a limit ([`Disposition::Busy`]) is paused in `cache` instead: this
+/// batch asks it nothing more and other batches ask it nothing until the pause ends, and each walk
+/// that passes over it counts it as a validator that could not judge the transaction.
 async fn walk_fallback_chain(
     tx: &[u8],
     ordered: impl Iterator<Item = BlsPublicKey>,
     providers: &BTreeMap<BlsPublicKey, (String, RootProvider)>,
     held: &Mutex<Option<HeldVerdict>>,
-    unreachable: &Mutex<BTreeSet<String>>,
+    skipped: &Mutex<SkippedEndpoints>,
     cache: &Mutex<EndpointCache>,
 ) -> ForwardOutcome {
     use futures::TryStreamExt as _;
@@ -1281,9 +1380,7 @@ async fn walk_fallback_chain(
     let targets = ordered
         .filter(|key| tried.insert(*key))
         .filter_map(|key| providers.get(&key).map(|(endpoint, provider)| (key, endpoint, provider)))
-        .filter(|(_, endpoint, _)| {
-            !unreachable.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(*endpoint)
-        });
+        .filter(|(_, endpoint, _)| !lock(skipped).unreachable.contains(*endpoint));
     // A short-circuiting fold: `Ok` carries the first verdict between attempts, with whether any
     // validator answered that it could not judge the transaction so far, and `Err` carries a
     // terminal verdict out of the walk. A delivery dominates any rejection.
@@ -1292,6 +1389,15 @@ async fn walk_fallback_chain(
         .try_fold(
             (None::<HeldVerdict>, false),
             |(pending_verdict, unjudged_seen), (key, endpoint, provider)| async move {
+                // Over a limit, by its answer to this batch or to another one: not asked, but its
+                // validator might have accepted the transaction, so it counts as one that could
+                // not judge it. It stays skipped for the rest of the batch even if its pause ends
+                // first, so that one account's transactions do not move back and forth between
+                // two validators.
+                let paused = lock(cache).is_paused(endpoint);
+                if lock(skipped).skip_busy(endpoint, paused) {
+                    return Ok((hold_unjudged(pending_verdict, held), true));
+                }
                 // Bound each validator's round-trip: an endpoint that accepts the connection but
                 // never answers must not stall the whole fallback chain.
                 let disposition = timeout(FORWARD_SEND_TIMEOUT, provider.send_raw_transaction(tx))
@@ -1300,6 +1406,17 @@ async fn walk_fallback_chain(
                         |_elapsed| Disposition::Unreachable("send timed out".to_string()),
                         |res| res.err().map_or(Disposition::Delivered, classify_error),
                     );
+                match disposition {
+                    Disposition::Busy(_) => {
+                        lock(cache).pause_endpoint(endpoint);
+                        lock(skipped).skip_busy(endpoint, true);
+                    }
+                    Disposition::Delivered
+                    | Disposition::Rejected(_)
+                    | Disposition::TryNext(_)
+                    | Disposition::Unjudged(_)
+                    | Disposition::Unreachable(_) => lock(cache).resume_endpoint(endpoint),
+                }
 
                 match disposition {
                     Disposition::Delivered => {
@@ -1307,11 +1424,7 @@ async fn walk_fallback_chain(
                         // task recorded, locally and in admission, so a single earlier blip (one
                         // timed-out send against an otherwise healthy validator) cannot hold a
                         // delivering endpoint out (issue #1145).
-                        if unreachable
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .remove(endpoint)
-                        {
+                        if lock(skipped).unreachable.remove(endpoint) {
                             cache
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1376,21 +1489,16 @@ async fn walk_fallback_chain(
                         Ok((pending_verdict, unjudged_seen))
                     }
                     // Endpoint-local, but the server answered (full pool, internal error, inactive
-                    // worker): reachable, so not demoted, and the transaction's fate is unknown
-                    // here; try the next validator. A held rejection can no longer stand alone,
-                    // since this validator might have accepted the transaction.
-                    Disposition::Unjudged(reason) => {
+                    // worker, over a limit): reachable, so not demoted, and the transaction's fate
+                    // is unknown here; try the next validator. A held rejection can no longer stand
+                    // alone, since this validator might have accepted the transaction.
+                    Disposition::Unjudged(reason) | Disposition::Busy(reason) => {
                         debug!(
                             target: "worker::forward",
                             reason = %reason,
                             "validator RPC could not judge the forwarded transaction; trying next"
                         );
-                        let pending_verdict = pending_verdict.map(HeldVerdict::after_unjudged);
-                        if let Some(verdict) = &pending_verdict {
-                            *held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                Some(verdict.clone());
-                        }
-                        Ok((pending_verdict, true))
+                        Ok((hold_unjudged(pending_verdict, held), true))
                     }
                     // The endpoint gave no verdict: publish the demotion at the failure itself,
                     // not at task end, so batches sealed while this task is still walking already
@@ -1398,11 +1506,7 @@ async fn walk_fallback_chain(
                     // failure (issue #1145). No verdict is no confirmation either: the held
                     // verdict, if any, walks on unchanged.
                     Disposition::Unreachable(reason) => {
-                        if unreachable
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .insert(endpoint.clone())
-                        {
+                        if lock(skipped).unreachable.insert(endpoint.clone()) {
                             cache
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1424,6 +1528,47 @@ async fn walk_fallback_chain(
             pending_verdict.map_or(ForwardOutcome::NoEndpointReached, HeldVerdict::into_outcome)
         })
         .unwrap_or_else(|verdict| verdict)
+}
+
+/// The endpoints one forward task no longer asks, by why.
+#[derive(Debug, Default)]
+struct SkippedEndpoints {
+    /// Endpoints whose send produced no verdict, each demoted in the shared cache as well. Their
+    /// validators count for nothing in a walk.
+    unreachable: BTreeSet<String>,
+    /// Endpoints that were over a limit when this task came to them. Their validators count as
+    /// ones that could not judge the transaction.
+    busy: BTreeSet<String>,
+}
+
+impl SkippedEndpoints {
+    /// Whether to skip `endpoint` as busy: it is paused now, or was when this task last came to
+    /// it.
+    fn skip_busy(&mut self, endpoint: &str, paused: bool) -> bool {
+        if paused {
+            self.busy.insert(endpoint.to_owned());
+        }
+        paused || self.busy.contains(endpoint)
+    }
+}
+
+/// Lock `mutex`, also after a panic elsewhere while it was held: what it guards here is whole
+/// after every step.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Note that a validator could not judge the transaction: the verdict to walk on with, mirrored
+/// into `held` so that it survives the caller's budget cancelling the walk.
+fn hold_unjudged(
+    pending_verdict: Option<HeldVerdict>,
+    held: &Mutex<Option<HeldVerdict>>,
+) -> Option<HeldVerdict> {
+    let pending_verdict = pending_verdict.map(HeldVerdict::after_unjudged);
+    if let Some(verdict) = &pending_verdict {
+        *lock(held) = Some(verdict.clone());
+    }
+    pending_verdict
 }
 
 /// A verdict retained while a rejected transaction seeks a second validator's opinion.
@@ -1511,6 +1656,10 @@ enum Disposition {
     /// by another validator, and a lone rejection elsewhere in the walk is no verdict, since
     /// this validator might have accepted the transaction with room or an active lane.
     Unjudged(String),
+    /// This endpoint answered HTTP 429 or 503: it is over a limit, or has nothing ready behind
+    /// it, and sent the transaction nowhere. It counts as [`Self::Unjudged`] does, and the
+    /// endpoint is paused ([`BUSY_PAUSE`]) rather than demoted.
+    Busy(String),
     /// This endpoint produced no JSON-RPC verdict (send timeout, transport failure, or a
     /// response that carries none). The transaction may still be accepted by another
     /// validator, and the endpoint is demoted from admission for [`UNREACHABLE_COOLDOWN`]
@@ -1530,11 +1679,13 @@ enum ForwardOutcome {
     Rejected(String),
     /// One validator rejected the transaction and no second validator confirmed or contradicted
     /// it, but some validator answered that it could not judge the transaction
-    /// ([`Disposition::Unjudged`]: a full pool, an internal error, an inactive worker). That
-    /// validator might have accepted the transaction, so the walk ended without a verdict and
-    /// the transaction goes back to the pool, at most [`MAX_UNCONFIRMED_REQUEUES`] times.
+    /// ([`Disposition::Unjudged`]: a full pool, an internal error, an inactive worker; or
+    /// [`Disposition::Busy`]). That validator might have accepted the transaction, so the walk
+    /// ended without a verdict and the transaction goes back to the pool, at most
+    /// [`MAX_UNCONFIRMED_REQUEUES`] times.
     Unconfirmed(String),
-    /// No advertised validator gave a verdict (all timed out or were unreachable).
+    /// No advertised validator accepted or rejected the transaction (each timed out, was
+    /// unreachable or busy, could not judge it, or refused it for a reason of its own).
     NoEndpointReached,
 }
 
@@ -1559,10 +1710,11 @@ struct CappedHttp {
 impl CappedHttp {
     /// One JSON-RPC round trip with the response read capped.
     ///
-    /// Follows the stock reqwest transport step for step - post the request, keep the body
-    /// regardless of status so a JSON-RPC verdict in an error-status body still classifies,
-    /// map non-success statuses to HTTP errors, then deserialize - except the body arrives
-    /// through [`collect_capped`].
+    /// Follows the stock reqwest transport step for step - post the request, read the body
+    /// regardless of status, map non-success statuses to HTTP errors that carry it as text, then
+    /// deserialize - except the body arrives through [`collect_capped`]. A JSON-RPC error in an
+    /// error-status body is not a verdict: [`classify_error`] goes by the status alone, since a
+    /// gateway's own error codes overlap the codes a validator uses.
     async fn send_capped(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
         use futures::TryStreamExt as _;
         let resp = self
@@ -1683,6 +1835,14 @@ fn classify_error(err: RpcError<TransportErrorKind>) -> Disposition {
         // the endpoint, so try the next validator without demoting this one.
         RpcError::SerError(err) => Disposition::TryNext(clamp_reason(err.to_string())),
         RpcError::LocalUsageError(err) => Disposition::TryNext(clamp_reason(err.to_string())),
+        // The endpoint answered that it cannot take the request now. The status decides, not the
+        // body: a gateway with no worker ready answers 503 with `-32000`, reth's code for a
+        // considered rejection.
+        RpcError::Transport(TransportErrorKind::HttpError(err))
+            if err.is_rate_limit_err() || err.is_temporarily_unavailable() =>
+        {
+            Disposition::Busy(clamp_reason(err.to_string()))
+        }
         // No usable verdict from the remote side: a transport failure, a response that does
         // not parse, an empty response, or a capability the endpoint lacks. All demote.
         RpcError::Transport(err) => Disposition::Unreachable(clamp_reason(err.to_string())),
@@ -1815,6 +1975,19 @@ mod tests {
                 .recover_endpoint(second.http.as_str());
             refresh();
             assert_eq!(gauge("tn_worker_submit_usable_members", "worker-0"), Some(1.0));
+            // A paused endpoint is not usable until its pause ends. The other member's endpoint
+            // stays, since a gauge nothing has set again also reads zero.
+            let advertised = [(member, second.clone()), (missing, rpc.clone())];
+            forwarder.observe_submit_coverage(0, &members, &advertised, &advertised);
+            refresh();
+            assert_eq!(gauge("tn_worker_submit_usable_members", "worker-0"), Some(2.0));
+            lock(&forwarder.cache).pause_endpoint(second.http.as_str());
+            refresh();
+            assert_eq!(gauge("tn_worker_submit_usable_members", "worker-0"), Some(1.0));
+            lock(&forwarder.cache).busy.values_mut().for_each(|pause| pause.until = Instant::now());
+            lock(&forwarder.cache).resume_endpoint(second.http.as_str());
+            refresh();
+            assert_eq!(gauge("tn_worker_submit_usable_members", "worker-0"), Some(2.0));
             let advertised = [(member, rpc.clone()), (missing, rpc.clone()), (refused, rpc)];
             forwarder.observe_submit_coverage(0, &members, &advertised, &advertised);
             refresh();
@@ -1866,6 +2039,7 @@ mod tests {
             Disposition::Delivered
             | Disposition::TryNext(_)
             | Disposition::Unjudged(_)
+            | Disposition::Busy(_)
             | Disposition::Unreachable(_) => String::new(),
         };
         assert!(!reason.is_empty());
@@ -1881,10 +2055,37 @@ mod tests {
             Disposition::Delivered
             | Disposition::Rejected(_)
             | Disposition::TryNext(_)
-            | Disposition::Unjudged(_) => String::new(),
+            | Disposition::Unjudged(_)
+            | Disposition::Busy(_) => String::new(),
         };
         assert!(!reason.is_empty());
         assert!(reason.len() <= MAX_REASON_BYTES + 64, "reason kept {} bytes", reason.len());
+    }
+
+    /// HTTP 429 and 503 mean busy whatever the body says; every other HTTP error stays a failure
+    /// to reach the validator, whose own answers all carry status 200.
+    #[test]
+    fn classify_error_reads_busy_from_the_status_alone() {
+        let body = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"no upstream"}}"#;
+        for status in [429, 503] {
+            for body in [body, "", "plain text"] {
+                let disposition =
+                    classify_error(TransportErrorKind::http_error(status, body.into()));
+                assert!(matches!(disposition, Disposition::Busy(_)), "{status}: {disposition:?}");
+            }
+        }
+        for status in [400, 403, 404, 413, 500, 502, 504] {
+            let disposition = classify_error(TransportErrorKind::http_error(status, body.into()));
+            assert!(
+                matches!(disposition, Disposition::Unreachable(_)),
+                "{status}: {disposition:?}"
+            );
+        }
+        let huge = classify_error(TransportErrorKind::http_error(429, "x".repeat(1024 * 1024)));
+        assert!(
+            matches!(&huge, Disposition::Busy(reason) if reason.len() <= MAX_REASON_BYTES + 64),
+            "the reason must stay bounded"
+        );
     }
 
     /// Chunks up to the cap accumulate; the first chunk that would push past it aborts.
@@ -2083,14 +2284,18 @@ mod tests {
         String::from_utf8_lossy(&raw).into_owned()
     }
 
-    /// Serve one HTTP request on `stream` with the canned JSON-RPC `payload`, echoing the
-    /// request's id, then close the connection.
-    fn serve_one(mut stream: std::net::TcpStream, payload: &str) -> std::io::Result<()> {
+    /// Serve one HTTP request on `stream` with `status` and the canned JSON-RPC `payload`,
+    /// echoing the request's id, then close the connection.
+    fn serve_one(
+        mut stream: std::net::TcpStream,
+        status: &str,
+        payload: &str,
+    ) -> std::io::Result<()> {
         use std::io::Write as _;
         let request = read_http_request(&mut stream);
         let body = payload.replace("__ID__", &request_id(&request));
         let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: \
              {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
@@ -2106,13 +2311,32 @@ mod tests {
         payload: impl Into<String>,
         hits: Arc<AtomicUsize>,
     ) -> eyre::Result<String> {
-        let payload = payload.into();
+        scripted_status_endpoint("200 OK", payload, hits)
+    }
+
+    /// [`scripted_endpoint`], answering with the HTTP `status` line given.
+    fn scripted_status_endpoint(
+        status: &'static str,
+        payload: impl Into<String>,
+        hits: Arc<AtomicUsize>,
+    ) -> eyre::Result<String> {
+        scripted_answers(vec![(status, payload.into())], hits)
+    }
+
+    /// An endpoint that gives one of `answers`, each an HTTP status line and a payload, per
+    /// request in order, and then the last one for good.
+    fn scripted_answers(
+        answers: Vec<(&'static str, String)>,
+        hits: Arc<AtomicUsize>,
+    ) -> eyre::Result<String> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         std::thread::spawn(move || {
             listener.incoming().map_while(Result::ok).for_each(|stream| {
-                hits.fetch_add(1, Ordering::SeqCst);
-                let _ = serve_one(stream, &payload);
+                let request = hits.fetch_add(1, Ordering::SeqCst);
+                if let Some((status, payload)) = answers.get(request).or(answers.last()) {
+                    let _ = serve_one(stream, status, payload);
+                }
             });
         });
         Ok(format!("http://{addr}"))
@@ -2491,7 +2715,7 @@ mod tests {
                     keys.iter().cloned(),
                     &providers,
                     &Mutex::new(None),
-                    &Mutex::new(BTreeSet::new()),
+                    &Mutex::new(SkippedEndpoints::default()),
                     &Mutex::new(EndpointCache::default()),
                 ))
             })
@@ -2525,7 +2749,7 @@ mod tests {
             keys.iter().cloned(),
             &providers,
             &Mutex::new(None),
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
@@ -2559,7 +2783,7 @@ mod tests {
             keys.iter().cloned(),
             &providers,
             &held,
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
@@ -2606,7 +2830,7 @@ mod tests {
                 keys.iter().copied(),
                 &providers,
                 &held,
-                &Mutex::new(BTreeSet::new()),
+                &Mutex::new(SkippedEndpoints::default()),
                 &Mutex::new(EndpointCache::default()),
             )
             .await;
@@ -2650,7 +2874,7 @@ mod tests {
                 keys.iter().copied(),
                 &providers,
                 &held,
-                &Mutex::new(BTreeSet::new()),
+                &Mutex::new(SkippedEndpoints::default()),
                 &Mutex::new(EndpointCache::default()),
             )
             .await;
@@ -2685,7 +2909,7 @@ mod tests {
             keys.iter().copied(),
             &providers,
             &Mutex::new(None),
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
@@ -2745,12 +2969,246 @@ mod tests {
             keys.iter().cloned(),
             &providers,
             &Mutex::new(None),
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
 
         assert!(matches!(outcome, ForwardOutcome::Delivered(_)));
+        Ok(())
+    }
+
+    /// The answers a worker gateway gives while it is over one of its own limits or has no worker
+    /// ready, and the plain-text refusal of a worker's own RPC server at its connection limit. The
+    /// JSON-RPC codes are the gateway's own and overlap reth's: `-32000` is also reth's code for a
+    /// verdict on the transaction.
+    const BUSY_ANSWERS: [(&str, &str); 5] = [
+        (
+            "429 Too Many Requests",
+            r#"{"jsonrpc":"2.0","id":__ID__,"error":{"code":-32006,"message":"rate limit exceeded; slow down and retry"}}"#,
+        ),
+        (
+            "503 Service Unavailable",
+            r#"{"jsonrpc":"2.0","id":__ID__,"error":{"code":-32009,"message":"gateway overloaded; retry later"}}"#,
+        ),
+        (
+            "503 Service Unavailable",
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32010,"message":"gateway is holding too many request bytes; retry shortly"}}"#,
+        ),
+        (
+            "503 Service Unavailable",
+            r#"{"jsonrpc":"2.0","id":__ID__,"error":{"code":-32000,"message":"no upstream worker is ready"}}"#,
+        ),
+        ("429 Too Many Requests", "Too many connections. Please try again later."),
+    ];
+
+    /// An endpoint that answers but is over a limit is not unreachable: the walk goes on to the
+    /// next validator and the endpoint is not demoted for [`UNREACHABLE_COOLDOWN`].
+    #[tokio::test]
+    async fn a_busy_endpoint_is_not_demoted_as_unreachable() -> eyre::Result<()> {
+        for (status, body) in BUSY_ANSWERS {
+            let endpoints = vec![
+                scripted_status_endpoint(status, body, Arc::new(AtomicUsize::new(0)))?,
+                scripted_endpoint(DELIVERY_BODY, Arc::new(AtomicUsize::new(0)))?,
+            ];
+            let (keys, providers) = scripted_chain(&endpoints)?;
+            let skipped = Mutex::new(SkippedEndpoints::default());
+            let cache = Mutex::new(EndpointCache::default());
+            let outcome = walk_fallback_chain(
+                &[0_u8; 32],
+                keys.iter().cloned(),
+                &providers,
+                &Mutex::new(None),
+                &skipped,
+                &cache,
+            )
+            .await;
+
+            assert!(
+                matches!(outcome, ForwardOutcome::Delivered(_)),
+                "{status} {body}: {outcome:?}"
+            );
+            let skipped = skipped.into_inner()?;
+            assert!(skipped.unreachable.is_empty(), "{status} {body}: {skipped:?}");
+            assert_eq!(skipped.busy.len(), 1, "{status} {body}: {skipped:?}");
+            let demoted = cache.into_inner()?.unreachable;
+            assert!(demoted.is_empty(), "{status} {body}: {demoted:?}");
+        }
+        Ok(())
+    }
+
+    /// A validator behind a busy endpoint might have accepted the transaction, so one other
+    /// validator's rejection is no verdict, whichever of the two is asked first.
+    #[tokio::test]
+    async fn a_rejection_beside_a_busy_endpoint_is_unconfirmed() -> eyre::Result<()> {
+        for (status, body) in BUSY_ANSWERS {
+            let endpoints = vec![
+                scripted_status_endpoint(status, body, Arc::new(AtomicUsize::new(0)))?,
+                scripted_endpoint(REJECTION_BODY, Arc::new(AtomicUsize::new(0)))?,
+            ];
+            let (keys, providers) = scripted_chain(&endpoints)?;
+            for order in [vec![keys[0], keys[1]], vec![keys[1], keys[0]]] {
+                let outcome = walk_fallback_chain(
+                    &[0_u8; 32],
+                    order.into_iter(),
+                    &providers,
+                    &Mutex::new(None),
+                    &Mutex::new(SkippedEndpoints::default()),
+                    &Mutex::new(EndpointCache::default()),
+                )
+                .await;
+                assert!(
+                    matches!(outcome, ForwardOutcome::Unconfirmed(_)),
+                    "{status} {body}: {outcome:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// While an endpoint is paused no walk sends it anything, and each one still counts it as a
+    /// validator that could not judge the transaction. Once the pause has passed it is asked
+    /// again, and its delivery is the verdict.
+    #[tokio::test]
+    async fn a_paused_endpoint_is_passed_over_until_its_pause_ends() -> eyre::Result<()> {
+        let paused_hits = Arc::new(AtomicUsize::new(0));
+        let endpoints = vec![
+            scripted_endpoint(DELIVERY_BODY, Arc::clone(&paused_hits))?,
+            scripted_endpoint(REJECTION_BODY, Arc::new(AtomicUsize::new(0)))?,
+        ];
+        let (keys, providers) = scripted_chain(&endpoints)?;
+        let (paused, _) = providers.get(&keys[0]).ok_or_else(|| eyre::eyre!("no provider"))?;
+        let cache = Mutex::new(EndpointCache::default());
+        cache.lock().unwrap_or_else(|p| p.into_inner()).pause_endpoint(paused);
+        let walk = |order: Vec<BlsPublicKey>| {
+            let (cache, providers) = (&cache, &providers);
+            async move {
+                walk_fallback_chain(
+                    &[0_u8; 32],
+                    order.into_iter(),
+                    providers,
+                    &Mutex::new(None),
+                    &Mutex::new(SkippedEndpoints::default()),
+                    cache,
+                )
+                .await
+            }
+        };
+
+        for order in [vec![keys[0], keys[1]], vec![keys[1], keys[0]]] {
+            let outcome = walk(order).await;
+            assert!(matches!(outcome, ForwardOutcome::Unconfirmed(_)), "{outcome:?}");
+        }
+        assert_eq!(walk(vec![keys[0]]).await, ForwardOutcome::NoEndpointReached);
+        assert_eq!(paused_hits.load(Ordering::SeqCst), 0, "a paused endpoint must not be sent to");
+
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .busy
+            .values_mut()
+            .for_each(|pause| pause.until = Instant::now());
+        let outcome = walk(vec![keys[1], keys[0]]).await;
+        assert!(matches!(outcome, ForwardOutcome::Delivered(_)), "{outcome:?}");
+        assert_eq!(paused_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            cache.into_inner()?.busy.is_empty(),
+            "an answer that is not busy must end the series of pauses"
+        );
+        Ok(())
+    }
+
+    /// Each busy answer after a pause doubles the next pause up to the cap; answers inside a pause
+    /// belong to it and change nothing; any other answer starts over.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_busy_answers_lengthen_the_pause_up_to_the_cap() {
+        const URL: &str = "https://validator.example.com/";
+        let mut cache = EndpointCache::default();
+        for seconds in [1, 2, 4, 4, 4] {
+            let length = Duration::from_secs(seconds);
+            cache.pause_endpoint(URL);
+            let started = BusyPause { until: Instant::now() + length, length };
+            assert_eq!(cache.busy.get(URL), Some(&started));
+
+            tokio::time::advance(length - Duration::from_millis(1)).await;
+            assert!(cache.is_paused(URL));
+            cache.pause_endpoint(URL);
+            cache.resume_endpoint(URL);
+            assert_eq!(cache.busy.get(URL), Some(&started), "a late answer must change nothing");
+
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(!cache.is_paused(URL));
+        }
+        cache.resume_endpoint(URL);
+        cache.pause_endpoint(URL);
+        assert_eq!(cache.busy.get(URL).map(|pause| pause.length), Some(BUSY_PAUSE));
+        assert!(cache.unreachable.is_empty(), "a pause is not a demotion");
+    }
+
+    /// A lone rejection is requeued often enough to outlast the longest pause, so an endpoint that
+    /// recovers is asked again before that one rejection becomes final.
+    #[test]
+    fn a_lone_rejection_outlasts_the_longest_pause() {
+        assert!(BUSY_PAUSE_CAP < REQUEUE_GRACE * u32::from(MAX_UNCONFIRMED_REQUEUES));
+        assert!(BUSY_PAUSE_CAP < UNREACHABLE_COOLDOWN);
+    }
+
+    /// An endpoint that was busy once in a batch is asked nothing more in that batch, even when its
+    /// pause has passed, so one account's later transactions do not return to a validator that is
+    /// missing the ones before them. The next batch asks it again.
+    #[tokio::test]
+    async fn a_batch_does_not_return_to_an_endpoint_that_was_busy() -> eyre::Result<()> {
+        let (owner_hits, other_hits) = <(Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
+        let (status, body) = BUSY_ANSWERS[0];
+        let endpoints = vec![
+            scripted_answers(
+                vec![(status, body.to_owned()), ("200 OK", DELIVERY_BODY.to_owned())],
+                Arc::clone(&owner_hits),
+            )?,
+            scripted_endpoint(DELIVERY_BODY, Arc::clone(&other_hits))?,
+        ];
+        let (keys, providers) = scripted_chain(&endpoints)?;
+        let cache = Mutex::new(EndpointCache::default());
+        let batches = [Mutex::new(SkippedEndpoints::default()), Mutex::default()];
+        for (batch, owner, other) in [(0, 1, 1), (0, 1, 2), (1, 2, 2)] {
+            let outcome = walk_fallback_chain(
+                &[0_u8; 32],
+                keys.iter().cloned(),
+                &providers,
+                &Mutex::new(None),
+                &batches[batch],
+                &cache,
+            )
+            .await;
+            assert!(matches!(outcome, ForwardOutcome::Delivered(_)), "{outcome:?}");
+            assert_eq!(owner_hits.load(Ordering::SeqCst), owner);
+            assert_eq!(other_hits.load(Ordering::SeqCst), other);
+            // the pause ends before the next walk
+            lock(&cache).busy.values_mut().for_each(|pause| pause.until = Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Two validators behind one busy endpoint cost one request, and one other validator's
+    /// rejection stays unconfirmed.
+    #[tokio::test]
+    async fn two_validators_on_one_busy_endpoint_are_asked_once() -> eyre::Result<()> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (status, body) = BUSY_ANSWERS[0];
+        let shared = scripted_status_endpoint(status, body, Arc::clone(&hits))?;
+        let rejecting = scripted_endpoint(REJECTION_BODY, Arc::new(AtomicUsize::new(0)))?;
+        let (keys, providers) = scripted_chain(&[shared.clone(), shared, rejecting])?;
+        let outcome = walk_fallback_chain(
+            &[0_u8; 32],
+            keys.iter().cloned(),
+            &providers,
+            &Mutex::new(None),
+            &Mutex::new(SkippedEndpoints::default()),
+            &Mutex::new(EndpointCache::default()),
+        )
+        .await;
+        assert!(matches!(outcome, ForwardOutcome::Unconfirmed(_)), "{outcome:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
@@ -2780,7 +3238,7 @@ mod tests {
             keys.iter().cloned(),
             &providers,
             &held,
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
@@ -2835,7 +3293,7 @@ mod tests {
             ordered,
             &providers,
             &held,
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
@@ -2876,7 +3334,7 @@ mod tests {
             remaining_targets(keys.first().copied(), &keys, &accepted_by),
             &providers,
             &Mutex::new(None),
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
@@ -2904,7 +3362,7 @@ mod tests {
             remaining_targets(keys.first().copied(), &keys, &accepted_by),
             &providers,
             &Mutex::new(None),
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
@@ -3076,6 +3534,109 @@ mod tests {
         assert_eq!(dropped_counter(&snapshot, "rejected"), Some(0));
         assert_eq!(dropped_counter(&snapshot, "unconfirmed"), Some(1));
         assert_eq!(counter(&snapshot, "tn_reth.forwarded_txns_requeued_total"), Some(1));
+        Ok(())
+    }
+
+    /// The same with the other validators' gateways busy instead of their pools full: the observer
+    /// returns the transaction to its pool, and once the gateways take requests again the next
+    /// walk delivers it. Neither gateway is held to be unreachable in between. Between the walks
+    /// the test removes the requeued transaction from the pool, as the batch builder's prune does.
+    #[tokio::test]
+    async fn a_lone_rejection_among_busy_gateways_is_requeued_not_dropped() -> eyre::Result<()> {
+        use crate::TxPool as _;
+        use tn_types::MIN_PROTOCOL_BASE_FEE;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        // the forward task runs on this current-thread runtime, so it records here too
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let manager = TaskManager::default();
+        let mut factory = crate::test_utils::TransactionFactory::new();
+        let (_directory, _environment, chain, mut pool) = funded_pool(&factory, &manager)?;
+        let (bytes, hash) = signed_transfer(&mut factory, chain, MIN_PROTOCOL_BASE_FEE.into());
+        let keys: Vec<BlsPublicKey> = (1..=3).map(test_key).collect();
+        let hits: [Arc<AtomicUsize>; 3] = Default::default();
+        let recovering = |(status, body): (&'static str, &str), hits: &Arc<AtomicUsize>| {
+            let answers = vec![(status, body.to_owned()), ("200 OK", DELIVERY_BODY.to_owned())];
+            scripted_answers(answers, Arc::clone(hits))
+        };
+        let rpcs = [
+            scripted_endpoint(REJECTION_BODY, Arc::clone(&hits[0]))?,
+            recovering(BUSY_ANSWERS[0], &hits[1])?,
+            recovering(BUSY_ANSWERS[1], &hits[2])?,
+        ]
+        .iter()
+        .zip(&keys)
+        .map(|(url, key)| test_rpc(url).map(|rpc| (*key, rpc)))
+        .collect::<eyre::Result<Vec<_>>>()?;
+        let forwarder = WorkerRpcForwarder::new(
+            manager.get_spawner(),
+            ForwardTargetPolicy::AllowPrivate,
+            Some(pool.clone()),
+        );
+
+        assert!(forwarder.forward_txns(vec![bytes.clone()], keys.clone(), rpcs.clone()));
+        forwards_finished(&forwarder).await?;
+
+        assert!(hits.iter().all(|hits| hits.load(Ordering::SeqCst) == 1));
+        assert!(pool.get(&hash).is_some(), "the transaction must be back in the worker's pool");
+        assert!(pool.pending_forwards().accepted_by(&hash).is_empty());
+
+        pool.remove_unsupported_txs(vec![hash]);
+        lock(&forwarder.cache).busy.values_mut().for_each(|pause| pause.until = Instant::now());
+        assert!(forwarder.forward_txns(vec![bytes], keys, rpcs));
+        forwards_finished(&forwarder).await?;
+
+        assert_eq!(pool.pending_forwards().accepted_by(&hash).len(), 1, "the next walk delivers");
+        assert!(demoted_urls(&forwarder).is_empty());
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(dropped_counter(&snapshot, "rejected"), Some(0));
+        assert_eq!(dropped_counter(&snapshot, "unconfirmed"), Some(1));
+        assert_eq!(counter(&snapshot, "tn_reth.forwarded_txns_requeued_total"), Some(1));
+        assert_eq!(counter(&snapshot, "tn_reth.forward_endpoints_demoted_total"), Some(0));
+        assert_eq!(counter(&snapshot, "tn_reth.forward_endpoint_pauses_total"), Some(2));
+        Ok(())
+    }
+
+    /// A batch keeps skipping an endpoint that was busy when the batch met it, over all of its
+    /// transactions: the account's later transactions follow the first to the other validator even
+    /// though every pause here ends at once.
+    #[tokio::test]
+    async fn a_batch_skips_a_busy_endpoint_to_its_end() -> eyre::Result<()> {
+        use tn_types::MIN_PROTOCOL_BASE_FEE;
+
+        let manager = TaskManager::default();
+        let mut factory = crate::test_utils::TransactionFactory::new();
+        let (_directory, _environment, chain, _pool) = funded_pool(&factory, &manager)?;
+        let batch: Vec<Vec<u8>> = (0..3)
+            .map(|_| signed_transfer(&mut factory, chain.clone(), MIN_PROTOCOL_BASE_FEE.into()).0)
+            .collect();
+        let (owner_hits, other_hits) = <(Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
+        let (status, body) = BUSY_ANSWERS[0];
+        let owner = scripted_answers(
+            vec![(status, body.to_owned()), ("200 OK", DELIVERY_BODY.to_owned())],
+            Arc::clone(&owner_hits),
+        )?;
+        let other = scripted_endpoint(DELIVERY_BODY, Arc::clone(&other_hits))?;
+        let rpcs = vec![(test_key(1), test_rpc(&owner)?), (test_key(2), test_rpc(&other)?)];
+        let forwarder =
+            WorkerRpcForwarder::new(manager.get_spawner(), ForwardTargetPolicy::AllowPrivate, None);
+
+        // the one committee slot makes the busy endpoint's validator the owner of every sender
+        assert!(forwarder.forward_txns(batch, vec![test_key(1)], rpcs));
+        let end_every_pause = async {
+            loop {
+                lock(&forwarder.cache).busy.values_mut().for_each(|p| p.until = Instant::now());
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            finished = forwards_finished(&forwarder) => finished?,
+            () = end_every_pause => {}
+        }
+
+        assert_eq!(owner_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 3);
         Ok(())
     }
 
@@ -3303,7 +3864,7 @@ mod tests {
             keys.iter().copied(),
             &providers,
             &held,
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
@@ -3316,7 +3877,7 @@ mod tests {
             keys.iter().take(keys.len().saturating_sub(1)).copied(),
             &providers,
             &Mutex::new(None),
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
@@ -3334,7 +3895,7 @@ mod tests {
             keys.iter().copied(),
             &providers,
             &Mutex::new(None),
-            &Mutex::new(BTreeSet::new()),
+            &Mutex::new(SkippedEndpoints::default()),
             &Mutex::new(EndpointCache::default()),
         )
         .await;
@@ -3363,14 +3924,14 @@ mod tests {
         ];
         let (keys, providers) = scripted_chain(&endpoints)?;
         let held = Mutex::new(None);
-        let unreachable = Mutex::new(BTreeSet::new());
+        let skipped = Mutex::new(SkippedEndpoints::default());
         let cache = Mutex::new(EndpointCache::default());
         let walk = walk_fallback_chain(
             &[0_u8; 32],
             keys.iter().copied(),
             &providers,
             &held,
-            &unreachable,
+            &skipped,
             &cache,
         );
         tokio::pin!(walk);
@@ -3717,6 +4278,60 @@ mod tests {
         // Past the cooldown the demotion expires and the same advertisement is admitted.
         tokio::time::advance(UNREACHABLE_COOLDOWN + Duration::from_secs(1)).await;
         assert!(forwarder.forward_txns(vec![vec![0_u8; 32]], vec![test_key(1)], rpcs));
+        Ok(())
+    }
+
+    /// A batch is refused, so the caller keeps its transactions, only while every endpoint is
+    /// paused. Another endpoint, or the end of the pause, admits it again. The endpoints are never
+    /// dialed: each forward task is dropped unpolled.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_is_refused_only_while_every_endpoint_is_paused() -> eyre::Result<()> {
+        let manager = TaskManager::default();
+        let busy = test_rpc("http://busy.example.com:8545")?;
+        let other = test_rpc("http://other.example.com:8545")?;
+        let keys = vec![test_key(1), test_key(2)];
+        let only = vec![(keys[0], busy.clone())];
+        let both = vec![(keys[0], busy.clone()), (keys[1], other)];
+        let batch = || vec![vec![0_u8; 32]];
+        let forwarder =
+            WorkerRpcForwarder::new(manager.get_spawner(), ForwardTargetPolicy::PublicOnly, None);
+
+        lock(&forwarder.cache).pause_endpoint(busy.http.as_str());
+        assert!(!forwarder.forward_txns(batch(), keys.clone(), only.clone()));
+        assert_eq!(cached_urls(&forwarder), [busy.http.to_string()], "a paused endpoint is kept");
+        tokio::time::advance(BUSY_PAUSE).await;
+        assert!(forwarder.forward_txns(batch(), keys.clone(), only));
+
+        lock(&forwarder.cache).pause_endpoint(busy.http.as_str());
+        assert!(forwarder.forward_txns(batch(), keys, both));
+        Ok(())
+    }
+
+    /// A pause outlives its end for a while, for a further busy answer to extend, and then is
+    /// forgotten, as it is when the endpoint is no longer advertised.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_is_forgotten_when_long_over_or_no_longer_advertised() -> eyre::Result<()> {
+        let forwarder = test_forwarder();
+        let busy = test_rpc("https://busy.example.com:8545")?;
+        let other = test_rpc("https://other.example.com:8545")?;
+        let both = [(test_key(1), busy.clone()), (test_key(2), other)];
+        let pause = || lock(&forwarder.cache).pause_endpoint(busy.http.as_str());
+        let pauses = || {
+            forwarder.cached_providers(&both);
+            lock(&forwarder.cache).busy.values().map(|pause| pause.length).collect::<Vec<_>>()
+        };
+
+        pause();
+        tokio::time::advance(BUSY_PAUSE).await;
+        assert_eq!(pauses(), [BUSY_PAUSE], "the pause must outlive its end to be extended");
+        pause();
+        assert_eq!(pauses(), [BUSY_PAUSE * 2]);
+        tokio::time::advance(BUSY_PAUSE * 2 + BUSY_PAUSE_CAP).await;
+        assert!(pauses().is_empty(), "a pause long over must be forgotten");
+
+        pause();
+        forwarder.cached_providers(&both[1..]);
+        assert!(pauses().is_empty(), "an endpoint no longer advertised must be forgotten");
         Ok(())
     }
 
