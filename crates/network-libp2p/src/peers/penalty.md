@@ -157,6 +157,13 @@ code constructs them today, only tests
 | `crates/consensus/primary/src/network/mod.rs:1343` | `process_vote_request`                     | `(&PrimaryNetworkError).into() -> Option<Penalty>` |
 | `crates/consensus/primary/src/network/mod.rs:1401` | `process_epoch_record_request`             | `(&PrimaryNetworkError).into()`                    |
 | `crates/consensus/primary/src/network/mod.rs:1440` | `process_gossip`                           | `(&PrimaryNetworkError).into()`                    |
+| `penalize_false_epoch_record` | epoch-record answers (`request_epoch_cert`) in `crates/state-sync/src/epoch.rs` and `crates/node/src/manager/epoch_votes.rs` | `Severe` when `EpochRecordValidation::is_sender_fault()` |
+
+An epoch-record answer charges its sender only when the failed checks prove the answer false: the
+wrong epoch, a certificate that does not verify, or a committee that the previous epoch's record
+does not hand over to. That last one needs a certain anchor: the answer names the same parent as
+this node, or this node holds the parent's certificate. For epoch 0 the anchor is the genesis
+committee, or this node's own record 0 once it is certified.
 
 The epoch-pack sync import charges a penalty ONLY for a fault attributable solely to the peer's
 streamed bytes — a structural/framing/over-a-resource-bound `PackError` — as decided by
@@ -303,6 +310,7 @@ These are deliberate tolerances for benign failures. Changing any of these from
 - The worker sync-batch stream applies no penalty on either side: a requester that opens with a non-`Req` frame or never sends a readable request is warned and dropped after a bounded error write (`crates/consensus/worker/src/network/mod.rs:430-437,467-471`), and the responder signals its own failures with `SyncFrame::Err` rather than charging them (`crates/consensus/worker/src/network/handler.rs:317-320`).
 - `fetch_certificates` — the primary's certificate fetch is penalty-exempt end to end; a failed exchange only advances the staggered fan-out to the next peer. `crates/consensus/primary/src/network/mod.rs:454,457`.
 - Epoch-pack sync import — a peer-caused stream fault (a structural/framing/over-a-resource-bound `PackError`) IS penalised via `consensus_chain_error_to_penalty`, gated by `import_fault_is_peer_caused`; a local/ambiguous error raised while importing (IO/Append/Persist/Open/EpochDb, `CorruptPack`, or a local chain-state mismatch) is NOT (it would ban an honest peer for this node's own storage failure). Either way the pack is still classified `EpochPackAttempt::Failed` so the probe tries the next peer.
+- Epoch-record answers that this node cannot judge — another parent than this node's own uncertified record of the previous epoch (that record may be the wrong one, and so may an own uncertified record 0), no such record at all, or a record whose super-quorum certificate verifies but which conflicts with this node's chain. The answer is refused without a penalty. `EpochRecordValidation::is_sender_fault`, `crates/storage/src/epoch_records.rs`.
 - `process_inbound_sync_stream` — an unexpected opening sync frame is signalled with `SyncFrame::Err(Malformed)` and dropped, metrics-only. `crates/consensus/primary/src/network/mod.rs:1558-1559`, `crates/consensus/primary/src/network/handler.rs:1403-1404`.
 - `PrimaryNetworkError::UnavailableEpoch` / `UnavailableEpochDigest` — a peer "might not have this yet" during sync. `crates/consensus/primary/src/error/network.rs:196-197`.
 - `PrimaryNetworkError::UnknownConsensusOutput` — a benign miss: observers legitimately request outputs this node has not served yet, so honest catch-up sync is not banned. `crates/consensus/primary/src/error/network.rs:188`.
