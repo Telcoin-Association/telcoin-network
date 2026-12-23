@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parent
 HASHES = {
-    "lib.rs": "68756a696cf400a753aa08c87ac9c52b9aaee2b4006ebfcb9bce3547c0ad25ed",
+    "lib.rs": "169fa86991a3e526ecf531ac02d75676a18135eeb638ec583ede5995cbb7faa1",
     "certificate.rs": "cc2235283eaffd86d75b302f568d08045e32b218a8fb9f7da418cc636bec5c0d",
     "verifier.rs": "18f4313e6de34a84153ef9b064dee3df6e5f116663bf2bc32d73d499a63ae860",
 }
