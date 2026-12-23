@@ -893,8 +893,8 @@ pub(crate) enum ForwardDropReason {
     /// another validator answered that it could not judge it (a full pool, an internal error,
     /// an inactive worker, an endpoint over a limit). The transaction went back to the pool. After
     /// eight such walks of one transaction the next one counts it as `Rejected` instead. A
-    /// sustained rate means the committee's pools are full while one validator keeps
-    /// rejecting.
+    /// sustained rate means the committee's pools are full, or its endpoints over their limits,
+    /// while one validator keeps rejecting.
     Unconfirmed,
     /// The whole fallback chain was tried inside the transaction's budget and no validator
     /// accepted or rejected the transaction: each was unreachable, over a limit, could not judge

@@ -185,11 +185,10 @@ const INTERNAL_ERROR_RPC_CODE: i64 = -32603;
 /// ([`ForwardOutcome::Unconfirmed`]) and return it to the pool. The next such walk makes the
 /// rejection final, so a validator that keeps rejecting while the others keep answering that
 /// they could not judge the transaction does not cycle it through the pool without end. The
-/// count lives on
-/// the transaction's retained entry ([`PendingForwards`]), whose lifetime and count bounds cap
-/// its memory. An entry that expires first takes its count with it, so a loop slower than this
-/// many walks per [`FORWARD_PENDING_LIFETIME`] (one walk per 30 s) is only held to that rate; a
-/// pass costs about one batch delay plus [`REQUEUE_GRACE`], far less.
+/// count lives on the transaction's retained entry ([`PendingForwards`]), whose lifetime and
+/// count bounds cap its memory. An entry that expires first takes its count with it, so a loop
+/// slower than this many walks per [`FORWARD_PENDING_LIFETIME`] (one walk per 30 s) is only held
+/// to that rate; a pass costs about one batch delay plus [`REQUEUE_GRACE`], far less.
 ///
 /// [`PendingForwards`]: crate::forward_pending::PendingForwards
 const MAX_UNCONFIRMED_REQUEUES: u8 = 8;
@@ -1691,13 +1690,14 @@ enum ForwardOutcome {
 
 /// The forwarder's HTTP transport: alloy's reqwest transport with a response-size cap.
 ///
-/// Mirrors the service `alloy_transport_http::Http<Client>` provides, with one difference: the
+/// Mirrors the service `alloy_transport_http::Http<Client>` provides, with two differences. The
 /// body is pulled chunk by chunk and refused the moment it exceeds
 /// [`MAX_FORWARD_RESPONSE_BYTES`], where the stock transport buffers the entire body before
 /// any parse (issue #1275). reqwest's `Client` has no response-size knob of its own, so the
 /// bound has to live at this layer. An oversized body surfaces as a transport error, which
 /// [`classify_error`] maps to [`Disposition::Unreachable`]: the endpoint is demoted like any
-/// other endpoint that produced no verdict.
+/// other endpoint that produced no verdict. And the body of a busy answer is not read at all
+/// (see [`Self::send_capped`]).
 #[derive(Clone, Debug)]
 struct CappedHttp {
     /// The HTTP client, alloy's own re-exported `reqwest::Client`, so the TLS backend is
@@ -1710,11 +1710,16 @@ struct CappedHttp {
 impl CappedHttp {
     /// One JSON-RPC round trip with the response read capped.
     ///
-    /// Follows the stock reqwest transport step for step - post the request, read the body
-    /// regardless of status, map non-success statuses to HTTP errors that carry it as text, then
-    /// deserialize - except the body arrives through [`collect_capped`]. A JSON-RPC error in an
-    /// error-status body is not a verdict: [`classify_error`] goes by the status alone, since a
-    /// gateway's own error codes overlap the codes a validator uses.
+    /// Follows the stock reqwest transport step for step - post the request, read the body, map
+    /// non-success statuses to HTTP errors that carry it as text, then deserialize - except that
+    /// the body arrives through [`collect_capped`], and that a busy answer ([`is_busy_status`])
+    /// returns before its body is read. A JSON-RPC error in an error-status body is not a verdict:
+    /// [`classify_error`] goes by the status alone, since a gateway's own error codes overlap the
+    /// codes a validator uses.
+    ///
+    /// Reading a busy answer's body could fail after the status is known (an error page over the
+    /// cap, a body that stalls or breaks off), and that failure would replace the status and
+    /// demote an endpoint that did answer.
     async fn send_capped(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
         use futures::TryStreamExt as _;
         let resp = self
@@ -1726,6 +1731,9 @@ impl CappedHttp {
             .await
             .map_err(TransportErrorKind::custom)?;
         let status = resp.status();
+        if is_busy_status(status.as_u16()) {
+            return Err(TransportErrorKind::http_error(status.as_u16(), "(not read)".to_string()));
+        }
         let chunks = futures::stream::try_unfold(resp, |mut resp| async move {
             resp.chunk().await.map(|next| next.map(|bytes| (bytes.to_vec(), resp)))
         })
@@ -1800,6 +1808,11 @@ async fn collect_capped(
         .await
 }
 
+/// Whether an HTTP `status` says that the endpoint is over a limit ([`Disposition::Busy`]).
+const fn is_busy_status(status: u16) -> bool {
+    matches!(status, 429 | 503)
+}
+
 /// Clamp one remote-controlled reason string to [`MAX_REASON_BYTES`].
 ///
 /// The cut lands on a `char` boundary at or below the cap, and a clamped reason says how much
@@ -1838,9 +1851,7 @@ fn classify_error(err: RpcError<TransportErrorKind>) -> Disposition {
         // The endpoint answered that it cannot take the request now. The status decides, not the
         // body: a gateway with no worker ready answers 503 with `-32000`, reth's code for a
         // considered rejection.
-        RpcError::Transport(TransportErrorKind::HttpError(err))
-            if err.is_rate_limit_err() || err.is_temporarily_unavailable() =>
-        {
+        RpcError::Transport(TransportErrorKind::HttpError(err)) if is_busy_status(err.status) => {
             Disposition::Busy(clamp_reason(err.to_string()))
         }
         // No usable verdict from the remote side: a transport failure, a response that does
@@ -3033,6 +3044,51 @@ mod tests {
             assert_eq!(skipped.busy.len(), 1, "{status} {body}: {skipped:?}");
             let demoted = cache.into_inner()?.unreachable;
             assert!(demoted.is_empty(), "{status} {body}: {demoted:?}");
+        }
+        Ok(())
+    }
+
+    /// A busy status counts even when its body cannot be read: one over the response cap, and one
+    /// that never arrives.
+    #[tokio::test]
+    async fn a_busy_answer_with_an_unreadable_body_is_not_demoted() -> eyre::Result<()> {
+        use std::io::Write as _;
+
+        let oversized = "x".repeat(MAX_FORWARD_RESPONSE_BYTES + 1);
+        let too_long =
+            scripted_status_endpoint("503 Service Unavailable", oversized, Default::default())?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let stalled = format!("http://{}", listener.local_addr()?);
+        std::thread::spawn(move || {
+            // each connection is kept open, so the promised body neither arrives nor ends
+            let _open: Vec<_> = listener
+                .incoming()
+                .map_while(Result::ok)
+                .map(|mut stream| {
+                    read_http_request(&mut stream);
+                    let head = "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 10\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes());
+                    stream
+                })
+                .collect();
+        });
+
+        for endpoint in [too_long, stalled] {
+            let (keys, providers) = scripted_chain(std::slice::from_ref(&endpoint))?;
+            let skipped = Mutex::new(SkippedEndpoints::default());
+            let cache = Mutex::new(EndpointCache::default());
+            let outcome = walk_fallback_chain(
+                &[0_u8; 32],
+                keys.iter().cloned(),
+                &providers,
+                &Mutex::new(None),
+                &skipped,
+                &cache,
+            )
+            .await;
+            assert_eq!(outcome, ForwardOutcome::NoEndpointReached);
+            assert_eq!(skipped.into_inner()?.busy.len(), 1, "{endpoint}");
+            assert!(cache.into_inner()?.unreachable.is_empty(), "{endpoint}");
         }
         Ok(())
     }

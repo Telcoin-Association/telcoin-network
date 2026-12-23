@@ -504,7 +504,7 @@ endpoint is usable. An endpoint that answers HTTP 429 or 503 is alive, so it is 
 `BUSY_PAUSE` (1 s) and up to `BUSY_PAUSE_CAP` (4 s) when it keeps answering so, and is skipped to
 the end of every batch that met it busy. While paused it is sent nothing but still counts as a
 validator that could not judge the transaction. The status alone decides, because the worker
-gateway's own JSON-RPC error codes overlap reth's. Pauses are counted on
+gateway's own JSON-RPC error codes overlap reth's, and the body is not read. Pauses are counted on
 `tn_reth.forward_endpoint_pauses_total`, demotions on `tn_reth.forward_endpoints_demoted_total`.
 
 The advertised endpoint may be `http` or `https`

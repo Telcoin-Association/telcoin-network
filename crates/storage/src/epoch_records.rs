@@ -1258,12 +1258,11 @@ impl EpochRecordDb {
     /// The trusted committee and expected parent hash are derived from local state only, never
     /// from the downloaded record itself: for epoch 0 the genesis committee, or this node's own
     /// record 0's once it holds one, otherwise the previous epoch record's `next_committee`. The
-    /// record is accepted
-    /// ([`EpochRecordValidation::Valid`]) only when it is actually for `epoch`, has the expected
-    /// parent hash, its committee is anchored to that trusted committee, and its certificate
-    /// carries a super-quorum of signatures from that committee. Anchoring against the requested
-    /// `epoch` (rather than the record's self-declared epoch) prevents a peer from satisfying a
-    /// request for one slot with a self-consistent record for a different slot.
+    /// record is accepted ([`EpochRecordValidation::Valid`]) only when it is actually for `epoch`,
+    /// has the expected parent hash, its committee is anchored to that trusted committee, and its
+    /// certificate carries a super-quorum of signatures from that committee. Anchoring against the
+    /// requested `epoch` (rather than the record's self-declared epoch) prevents a peer from
+    /// satisfying a request for one slot with a self-consistent record for a different slot.
     ///
     /// This is the single validation routine shared by the state-sync ingest path and the
     /// failed-quorum recovery path, so a downloaded record cannot be accepted under weaker rules

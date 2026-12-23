@@ -148,7 +148,7 @@ republishes; these observations impose no new age threshold on signed timestamps
 
 Observer monitors run immediately and every five seconds on each active worker's epoch task spawner,
 even with no transactions. Each snapshot reads membership and advertisements on one swarm iteration,
-then applies the same URL policy, provider cache, and transport-demotion checks as forwarding.
+then applies the same URL policy, provider cache, transport-demotion and busy-pause checks as forwarding.
 Demotion and successful-delivery recovery update coverage at the consumer mutation, and so does a
 busy pause: an endpoint that answers HTTP 429 or 503 is not usable for the next 1 to 4 seconds, so
 the numerator can dip for one snapshot under load. Cooldown and pause expiry, record changes, and
