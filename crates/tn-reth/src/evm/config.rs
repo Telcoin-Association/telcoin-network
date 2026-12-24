@@ -45,7 +45,10 @@
 //! execution) pin [`TN_BLOB_EXCESS_GAS_AND_PRICE`] instead of deriving the price from the header,
 //! so `BLOBBASEFEE` reads the same value in simulation, in re-execution and on chain.
 
-use super::{TNBlockAssembler, TNBlockExecutionCtx, TNBlockExecutorFactory, TNEvmFactory};
+use super::{
+    MlDsaActivation, MlDsaActivationError, TNBlockAssembler, TNBlockExecutionCtx,
+    TNBlockExecutorFactory, TNEvmFactory,
+};
 use crate::{error::TnRethError, payload::TNPayload, TNPrimitives};
 use alloy::consensus::Sealable;
 use reth_chainspec::{ChainSpec, EthChainSpec as _};
@@ -92,16 +95,22 @@ pub struct TnEvmConfig {
 
 impl TnEvmConfig {
     /// Creates a new TN EVM configuration with the given chain spec.
-    pub fn new(chain_spec: Arc<ChainSpec>, gas_accumulator: GasAccumulator) -> Self {
-        Self {
+    ///
+    /// Reads the activation time of the ML-DSA-65 precompile from the genesis of `chain_spec`. A
+    /// malformed value is an error.
+    pub fn new(
+        chain_spec: Arc<ChainSpec>,
+        gas_accumulator: GasAccumulator,
+    ) -> Result<Self, MlDsaActivationError> {
+        MlDsaActivation::from_chain_spec(&chain_spec).map(|ml_dsa_activation| Self {
             block_assembler: TNBlockAssembler::new(chain_spec.clone()),
             executor_factory: TNBlockExecutorFactory::new(
                 RethReceiptBuilder::default(),
                 chain_spec,
-                TNEvmFactory::default(),
+                TNEvmFactory::new(ml_dsa_activation),
             ),
             gas_accumulator,
-        }
+        })
     }
 
     /// Returns the chain spec associated with this configuration.
@@ -321,7 +330,8 @@ mod tests {
     #[test]
     fn test_blobbasefee_opcode_reads_pinned_price_under_both_envs() {
         let chain: Arc<ChainSpec> = Arc::new(tn_types::test_genesis().into());
-        let config = TnEvmConfig::new(chain.clone(), GasAccumulator::default());
+        let config =
+            TnEvmConfig::new(chain.clone(), GasAccumulator::default()).expect("evm config");
         let genesis = chain.sealed_genesis_header();
         let read = config.evm_env(&genesis).expect("evm env");
         let executed = config
@@ -338,7 +348,8 @@ mod tests {
     #[test]
     fn test_evm_env_blob_gasprice_matches_next_evm_env() {
         let chain: Arc<ChainSpec> = Arc::new(tn_types::test_genesis().into());
-        let config = TnEvmConfig::new(chain.clone(), GasAccumulator::default());
+        let config =
+            TnEvmConfig::new(chain.clone(), GasAccumulator::default()).expect("evm config");
         // every TN header carries `excess_blob_gas: Some(0)` (see `TNBlockAssembler`); the
         // genesis header does too because Cancun is active at genesis
         let genesis = chain.sealed_genesis_header();
@@ -366,10 +377,48 @@ mod tests {
     #[test]
     fn test_evm_env_blob_gasprice_none_without_header_excess_blob_gas() {
         let chain: ChainSpec = tn_types::test_genesis().into();
-        let config = TnEvmConfig::new(Arc::new(chain), GasAccumulator::default());
+        let config =
+            TnEvmConfig::new(Arc::new(chain), GasAccumulator::default()).expect("evm config");
         let header = ExecHeader { excess_blob_gas: None, ..Default::default() };
         let env = config.evm_env(&header).expect("evm env");
         assert!(env.block_env.blob_excess_gas_and_price.is_none());
+    }
+
+    /// Builds the config of a test genesis that holds `value` under `mlDsaPrecompileTime`.
+    fn config_with_ml_dsa_time(
+        value: serde_json::Value,
+    ) -> Result<TnEvmConfig, MlDsaActivationError> {
+        let mut genesis = tn_types::test_genesis();
+        genesis
+            .config
+            .extra_fields
+            .insert_value("mlDsaPrecompileTime".to_string(), value)
+            .expect("json value");
+        TnEvmConfig::new(Arc::new(genesis.into()), GasAccumulator::default())
+    }
+
+    /// The genesis key reaches the EVMs that the config builds: `0x25` is a precompile from the
+    /// configured timestamp and not one second before it.
+    #[test]
+    fn test_ml_dsa_genesis_key_reaches_the_evm() {
+        let config = config_with_ml_dsa_time(serde_json::json!(1_000)).expect("evm config");
+        let registered = |timestamp: u64| {
+            let block = BlockEnv { timestamp: U256::from(timestamp), ..Default::default() };
+            config
+                .evm_factory()
+                .create_evm(InMemoryDB::default(), EvmEnv::new(CfgEnv::default(), block))
+                .precompiles()
+                .addresses()
+                .any(|address| *address == crate::evm::ML_DSA_65_PRECOMPILE_ADDRESS)
+        };
+        assert!(!registered(999), "before the switch time");
+        assert!(registered(1_000), "at the switch time");
+    }
+
+    /// A malformed genesis key fails the config, so a node with a typo does not start.
+    #[test]
+    fn test_malformed_ml_dsa_genesis_key_fails_the_config() {
+        assert!(config_with_ml_dsa_time(serde_json::json!("1000")).is_err());
     }
 
     /// Replay-path `extra_data` decode: empty → no epoch close, 32 bytes → the closing-epoch
@@ -377,7 +426,8 @@ mod tests {
     #[test]
     fn test_context_for_block_extra_data_lengths() {
         let chain: ChainSpec = tn_types::test_genesis().into();
-        let config = TnEvmConfig::new(Arc::new(chain), GasAccumulator::default());
+        let config =
+            TnEvmConfig::new(Arc::new(chain), GasAccumulator::default()).expect("evm config");
         let block_with_extra = |extra_data: Bytes| {
             SealedBlock::seal_slow(Block {
                 header: ExecHeader { extra_data, ..Default::default() },

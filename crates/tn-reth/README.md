@@ -200,6 +200,14 @@ TN repurposes several Ethereum header fields for protocol data. Assembly happens
   block 0 and `shanghai_time`/`cancun_time`/`prague_time` at timestamp 0; `osaka_time = None`
   (`set_genesis_defaults` in `tn-types` `genesis.rs`). The chain is post-merge from genesis.
   `TnEvmConfig` (`src/evm/config.rs`) resolves the revm spec from that schedule.
+- **The ML-DSA-65 precompile has its own switch:** the genesis `config` key `mlDsaPrecompileTime`, a
+  block timestamp in whole seconds, written as a plain integer. `TnEvmConfig::new` reads it
+  (`MlDsaActivation::from_chain_spec` in `src/evm/ml_dsa_precompile/mod.rs`), and `TNEvmFactory`
+  registers the precompile for each block at or after that time. No genesis in `chain-configs/` sets
+  the key, so the precompile is dormant on every network. The switch does not depend on Osaka. A
+  malformed value stops the node at startup. A misspelled key reads as unset. The key is not part of
+  the genesis hash, so every node of a network must use the same value. Nodes with different values
+  compute different state from the first transaction that touches `0x25`.
 - **EIP-4844 blob transactions are economically disabled, not fork-disabled.** The block
   environment prices blob gas at `u128::MAX` on every path (`TN_BLOB_EXCESS_GAS_AND_PRICE` in
   `src/evm/config.rs`, shared by `next_evm_env` for block building and execution and by `evm_env`
@@ -405,9 +413,10 @@ All fee handling lives in `TNEvmHandler` (`src/evm/handler.rs`); system calls by
 
 ## Precompiles
 
-`TNEvmFactory` (`src/evm/factory.rs`) installs both TN precompiles on **every** EVM instance it
-creates — both `create_evm` and `create_evm_with_inspector`, which covers block production,
-replay, and read-only/RPC EVMs alike:
+`TNEvmFactory` (`src/evm/factory.rs`) installs the TEL and BLS precompiles on **every** EVM instance
+it creates — both `create_evm` and `create_evm_with_inspector`, which covers block production,
+replay, and read-only/RPC EVMs alike. Both constructors add the ML-DSA-65 precompile through one
+gate, for blocks at or after its switch time:
 
 - **TEL precompile at `0x…07e1`** (`TELCOIN_PRECOMPILE_ADDRESS`,
   `src/evm/tel_precompile/mod.rs`): native token issuance operating directly on native account
@@ -420,9 +429,14 @@ replay, and read-only/RPC EVMs alike:
   consensus layer signs with, for 150,000 gas plus 12 gas per 32-byte word of the ABI-encoded
   arguments, charged before the arguments are decoded. `ConsensusRegistry` staticcalls it for
   proof-of-possession checks; the message is otherwise opaque.
-- Both precompile accounts carry a single `0xfe` (INVALID) byte of genesis code
+- **ML-DSA-65 verify precompile at `0x25`** (`ML_DSA_65_PRECOMPILE_ADDRESS`,
+  `src/evm/ml_dsa_precompile/mod.rs`): verifies one ML-DSA-65 signature (EIP-8051 draft) over raw
+  calldata for a flat 17,000 gas. A call with nonzero value fails. It is dormant on every network
+  until a genesis sets `mlDsaPrecompileTime` (see "Fork and EVM configuration").
+- The TEL and BLS precompile accounts carry a single `0xfe` (INVALID) byte of genesis code
   (`PRECOMPILE_GENESIS_BYTECODE`, `src/system_calls.rs`) so they are never state-pruned and any
-  call bypassing precompile dispatch reverts.
+  call bypassing precompile dispatch reverts. `0x25` has no genesis account, like the standard
+  Ethereum precompiles.
 
 **Feature-flag hazard:** the `faucet` feature replaces the timelocked mint with an instant,
 role-gated `mint(address,uint256)` and **must never ship in mainnet builds**. Note
@@ -1819,11 +1833,12 @@ Block production must be a pure function of certified consensus output. Concrete
 | `src/evm/block.rs` | `TNBlockExecutor` (pre-block system contracts, epoch-close sequence, registry and governance-Safe forks) and `TNBlockAssembler` (header assembly); committee assembly. |
 | `src/evm/config.rs` | `TnEvmConfig`: EVM env derivation, difficulty packing, `extra_data` decode for replay. |
 | `src/evm/context.rs` | revm context type aliases and builder traits. |
-| `src/evm/factory.rs` | `TNEvmFactory` / `TNBlockExecutorFactory`; installs TEL + BLS precompiles on every EVM instance. |
+| `src/evm/factory.rs` | `TNEvmFactory` / `TNBlockExecutorFactory`; installs TEL + BLS precompiles on every EVM instance, and ML-DSA-65 from its switch time. |
 | `src/evm/handler.rs` | `TNEvmHandler`: base-fee crediting and the gas-limit penalty. |
 | `src/evm/utils.rs` | `calculate_gas_penalty`. |
 | `src/evm/tel_precompile/` | Native TEL issuance at `0x…07e1` (see its README). |
 | `src/evm/bls_precompile/` | BLS12-381 signature verification at `0x…b151`. |
+| `src/evm/ml_dsa_precompile/` | ML-DSA-65 signature verification at `0x25` and its switch, `mlDsaPrecompileTime`. |
 | `src/forward.rs` | `WorkerRpcForwarder`: observer → committee transaction forwarding. |
 | `src/metrics.rs` | Block-building drop counters (`unrecoverable` alertable, `invalid` expected), the per-block stage timings, the epoch-close system-call gas gauges, the `--forward-txs` submission counters, and the series of transactions stored by position (`tx_body_*`). |
 | `src/payload.rs` | `TNPayload` and `BuildArguments`: consensus data shaped for execution. |

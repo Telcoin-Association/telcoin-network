@@ -8,7 +8,8 @@
 //!   from `TNPayload` and threads the epoch-close digest between the execution context and the
 //!   header's `extra_data`.
 //! - `factory`: `TNEvmFactory`, the single construction point for EVM instances; installs the TEL
-//!   and BLS G1 precompiles on top of the spec's stock set for every EVM it creates.
+//!   and BLS G1 precompiles on top of the spec's stock set for every EVM it creates, and the
+//!   ML-DSA-65 precompile for blocks at or after its switch time (unset on every network today).
 //! - `handler`: `TNEvmHandler`, post-execution overrides — the base fee is credited to the chain's
 //!   basefee address instead of burned, plus a quadratic penalty on grossly over-estimated gas
 //!   limits.
@@ -18,6 +19,8 @@
 //!   system calls (rewards, committee shuffle, `concludeEpoch`), and header assembly.
 //! - `tel_precompile` / `bls_precompile`: the TEL native-token precompile and the BLS12-381 G1
 //!   precompile (proof-of-possession verification).
+//! - `ml_dsa_precompile`: the ML-DSA-65 signature verification precompile (EIP-8051 draft) and its
+//!   switch, the genesis `config` key `mlDsaPrecompileTime`.
 //!
 //! Anything not listed above follows stock revm mainnet semantics. [`TNEvm`] itself is the
 //! revm wrapper tying these together; its `transact_system_call` is how protocol system calls
@@ -44,6 +47,7 @@ mod config;
 mod context;
 mod factory;
 mod handler;
+mod ml_dsa_precompile;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod precompile_test_utils;
 mod tel_precompile;
@@ -54,6 +58,10 @@ pub use bls_precompile::{add_bls_precompile, BLS_G1_PRECOMPILE_ADDRESS};
 pub(crate) use config::*;
 pub(crate) use context::*;
 pub(crate) use factory::*;
+pub use ml_dsa_precompile::{
+    add_ml_dsa_precompile, ml_dsa_precompile_active, MlDsaActivation, MlDsaActivationError,
+    ML_DSA_65_PRECOMPILE_ADDRESS,
+};
 #[cfg(feature = "faucet")]
 pub use tel_precompile::faucet_mint_role_slot;
 #[cfg(not(feature = "faucet"))]

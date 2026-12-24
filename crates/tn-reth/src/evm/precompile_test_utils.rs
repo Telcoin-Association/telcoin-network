@@ -1,9 +1,10 @@
 //! Shared in-memory EVM test harness for the native precompiles.
 //!
 //! This is the single source of truth for lightweight EVM test infrastructure used to exercise the
-//! precompiles registered by the production factory (TEL at `0x7e1`, BLS at `0x…b151`). It builds a
-//! [`TestEnv`] backed by an [`InMemoryDB`] with both precompiles registered, and provides
-//! execution, balance/storage inspection, and output-decoding helpers.
+//! precompiles registered by the production factory (TEL at `0x7e1`, BLS at `0x…b151`, ML-DSA-65 at
+//! `0x25`). It builds a [`TestEnv`] backed by an [`InMemoryDB`] through that factory, with the
+//! ML-DSA-65 switch set to time 0 so all three precompiles are registered, and provides execution,
+//! balance/storage inspection, and output-decoding helpers.
 //!
 //! Precompile-specific helpers live alongside their precompile: the TEL token helpers
 //! (`mint`, `get_total_supply`, `set_total_supply`, [`GENESIS_SUPPLY`]) are defined in
@@ -12,25 +13,26 @@
 
 use crate::{
     evm::{
-        bls_precompile::add_bls_precompile,
         context::{TNEvmContext, TelcoinEvm},
-        tel_precompile::{add_telcoin_precompile, TELCOIN_PRECOMPILE_ADDRESS},
+        factory::TNEvmFactory,
+        ml_dsa_precompile::MlDsaActivation,
+        tel_precompile::TELCOIN_PRECOMPILE_ADDRESS,
     },
     system_calls::PRECOMPILE_GENESIS_BYTECODE,
 };
-use alloy_evm::precompiles::PrecompilesMap;
+use reth_evm::{EvmEnv, EvmFactory as _};
 use reth_revm::{
     bytecode::Bytecode,
     context::{
         result::{EVMError, ExecutionResult, InvalidTransaction},
-        BlockEnv, Context, ContextSetters, Evm, FrameStack, TxEnv,
+        BlockEnv, CfgEnv, ContextSetters, TxEnv,
     },
     db::InMemoryDB,
-    handler::{instructions::EthInstructions, EthPrecompiles, Handler, MainnetHandler},
+    handler::{Handler, MainnetHandler},
     inspector::NoOpInspector,
     primitives::{address, Address, Log, KECCAK_EMPTY},
     state::AccountInfo,
-    Database, MainContext,
+    Database,
 };
 use std::collections::HashMap;
 use tn_config::GOVERNANCE_SAFE_ADDRESS;
@@ -55,8 +57,8 @@ pub type TestCtx = TNEvmContext<InMemoryDB>;
 
 /// Fully-assembled EVM instance for tests, with the native precompiles registered.
 ///
-/// Uses [`PrecompilesMap`] containing both standard Ethereum precompiles and the
-/// Telcoin precompiles (TEL at [`TELCOIN_PRECOMPILE_ADDRESS`], BLS at `0x…b151`).
+/// Its precompile map holds the standard Ethereum precompiles and the Telcoin precompiles (TEL at
+/// [`TELCOIN_PRECOMPILE_ADDRESS`], BLS at `0x…b151`, ML-DSA-65 at `0x25`).
 pub type TestEvmInner = TelcoinEvm<TestCtx, NoOpInspector>;
 
 /// Result type returned by [`TestEnv::exec`] and [`TestEnv::exec_default`].
@@ -84,7 +86,7 @@ pub const DEFAULT_GAS_LIMIT: u64 = 100_000;
 
 /// Lightweight in-memory EVM environment for testing the native precompiles.
 ///
-/// Wraps a fully-configured [`TestEvmInner`] with pre-funded accounts and both Telcoin precompiles
+/// Wraps a fully-configured [`TestEvmInner`] with pre-funded accounts and all Telcoin precompiles
 /// registered. Tracks per-address nonces to allow sequential calls without manual nonce
 /// management.
 ///
@@ -174,20 +176,13 @@ impl TestEnv {
         .unwrap();
 
         let block = BlockEnv { timestamp: U256::from(1000), ..Default::default() };
-        let context = Context::mainnet().with_db(db).with_block(block);
 
-        // Register both native precompiles, mirroring the production factory.
-        let mut precompiles = PrecompilesMap::from(EthPrecompiles::default());
-        add_telcoin_precompile(&mut precompiles);
-        add_bls_precompile(&mut precompiles);
-
-        let evm = Evm {
-            ctx: context,
-            inspector: NoOpInspector,
-            instruction: EthInstructions::default(),
-            precompiles,
-            frame_stack: FrameStack::new(),
-        };
+        // Build the EVM through the production factory, so every test goes through the same
+        // registration code and the same ML-DSA-65 gate as a node. The switch time is 0, so the
+        // gate is on for every block. No shipped genesis sets the switch.
+        let evm = TNEvmFactory::new(Some(MlDsaActivation::at_timestamp(0)))
+            .create_evm(db, EvmEnv::new(CfgEnv::default(), block))
+            .into_inner();
 
         Self { evm, nonces: HashMap::new() }
     }

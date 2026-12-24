@@ -5,6 +5,7 @@
 mod bls_precompile_props;
 mod cached_reads_props;
 mod economics_props;
+mod ml_dsa_precompile_props;
 mod pipeline_helpers;
 mod precompile_relays;
 mod recover_drop_props;

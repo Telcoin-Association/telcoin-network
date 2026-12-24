@@ -10135,6 +10135,7 @@ dependencies = [
  "alloy",
  "alloy-evm",
  "async-trait",
+ "aws-lc-rs",
  "clap",
  "dirs-next",
  "enr",
