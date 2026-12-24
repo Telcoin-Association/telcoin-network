@@ -248,7 +248,7 @@ impl RethEnv {
         reth_config.ensure_archive_mode()?;
 
         let node_config = reth_config.0.clone();
-        let evm_config = TnEvmConfig::new(reth_config.0.chain.clone(), gas_accumulator);
+        let evm_config = TnEvmConfig::new(reth_config.0.chain.clone(), gas_accumulator)?;
         let tx_bodies = TxBodySource::new(reth_config.tx_body_cache_bytes());
         #[cfg(any(feature = "test-utils", test))]
         let tx_bodies = match reth_config.memory_batches() {

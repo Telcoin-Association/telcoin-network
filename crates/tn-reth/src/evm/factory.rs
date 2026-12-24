@@ -9,12 +9,14 @@
 //! read-only EVM saw a different precompile set than consensus execution, the same
 //! transaction could produce different results on different paths and fork the chain.
 //!
-//! The ML-DSA-65 precompile depends on the spec. Both constructors add it from Osaka through
+//! The ML-DSA-65 precompile has its own switch, the genesis key `mlDsaPrecompileTime`. The factory
+//! holds the activation time, and both constructors compare it with the block timestamp through
 //! the same `ml_dsa_precompile_active` gate, so the precompile set still matches on every path.
+//! The default factory has no activation time and never adds the precompile.
 
 use super::{
     bls_precompile::add_bls_precompile,
-    ml_dsa_precompile::{add_ml_dsa_precompile, ml_dsa_precompile_active},
+    ml_dsa_precompile::{add_ml_dsa_precompile, ml_dsa_precompile_active, MlDsaActivation},
     tel_precompile::add_telcoin_precompile,
     TNBlockExecutionCtx, TNBlockExecutor, TNContext as _, TNContextBuilder as _, TNEvm,
     TNEvmContext,
@@ -44,7 +46,17 @@ use tn_types::{Receipt, TransactionSigned};
 /// Factory producing [`TNEvm`].
 #[derive(Debug, Default, Clone, Copy)]
 #[non_exhaustive]
-pub struct TNEvmFactory;
+pub struct TNEvmFactory {
+    /// The time from which the ML-DSA-65 precompile is active. `None` means never.
+    ml_dsa_activation: Option<MlDsaActivation>,
+}
+
+impl TNEvmFactory {
+    /// Creates a factory that adds the ML-DSA-65 precompile from `ml_dsa_activation`.
+    pub const fn new(ml_dsa_activation: Option<MlDsaActivation>) -> Self {
+        Self { ml_dsa_activation }
+    }
+}
 
 impl EvmFactory for TNEvmFactory {
     type Evm<DB: Database, I: Inspector<TNEvmContext<DB>>> = TNEvm<DB, I, Self::Precompiles>;
@@ -59,6 +71,7 @@ impl EvmFactory for TNEvmFactory {
     // the `NoOpInspector` is part of the trait
     fn create_evm<DB: Database>(&self, db: DB, input: EvmEnv) -> Self::Evm<DB, NoOpInspector> {
         let spec_id = input.cfg_env.spec;
+        let block_timestamp = input.block_env.timestamp;
         TNEvm {
             inner: Context::tn()
                 .with_block(input.block_env)
@@ -71,7 +84,7 @@ impl EvmFactory for TNEvmFactory {
                     ));
                     add_telcoin_precompile(&mut map);
                     add_bls_precompile(&mut map);
-                    if ml_dsa_precompile_active(spec_id) {
+                    if ml_dsa_precompile_active(self.ml_dsa_activation, block_timestamp) {
                         add_ml_dsa_precompile(&mut map);
                     }
                     map
@@ -87,6 +100,7 @@ impl EvmFactory for TNEvmFactory {
         inspector: I,
     ) -> Self::Evm<DB, I> {
         let spec_id = input.cfg_env.spec;
+        let block_timestamp = input.block_env.timestamp;
         TNEvm {
             inner: Context::tn()
                 .with_block(input.block_env)
@@ -99,7 +113,7 @@ impl EvmFactory for TNEvmFactory {
                     ));
                     add_telcoin_precompile(&mut map);
                     add_bls_precompile(&mut map);
-                    if ml_dsa_precompile_active(spec_id) {
+                    if ml_dsa_precompile_active(self.ml_dsa_activation, block_timestamp) {
                         add_ml_dsa_precompile(&mut map);
                     }
                     map
@@ -175,5 +189,75 @@ where
         I: Inspector<EvmF::Context<&'a mut State<DB>>> + 'a,
     {
         TNBlockExecutor::new(evm, ctx, &self.spec, &self.receipt_builder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evm::ml_dsa_precompile::ML_DSA_65_PRECOMPILE_ADDRESS;
+    use reth_evm::Evm as _;
+    use reth_revm::db::InMemoryDB;
+    use tn_types::U256;
+
+    /// The specs the gate is checked on: the one Telcoin networks run and the next one.
+    const SPECS: [SpecId; 2] = [SpecId::PRAGUE, SpecId::OSAKA];
+
+    /// Builds an environment on `spec` whose block carries `timestamp`.
+    fn env_at(spec: SpecId, timestamp: u64) -> EvmEnv {
+        EvmEnv::new(
+            CfgEnv::new_with_spec(spec),
+            BlockEnv { timestamp: U256::from(timestamp), ..Default::default() },
+        )
+    }
+
+    /// Builds an EVM through both constructors and tells for each one whether `0x25` is in its
+    /// precompile set: `create_evm` first, then `create_evm_with_inspector`.
+    fn ml_dsa_registered(factory: &TNEvmFactory, spec: SpecId, timestamp: u64) -> [bool; 2] {
+        let registered = |map: &PrecompilesMap| {
+            map.addresses().any(|address| *address == ML_DSA_65_PRECOMPILE_ADDRESS)
+        };
+        let plain = factory.create_evm(InMemoryDB::default(), env_at(spec, timestamp));
+        let inspected = factory.create_evm_with_inspector(
+            InMemoryDB::default(),
+            env_at(spec, timestamp),
+            NoOpInspector,
+        );
+        [registered(plain.precompiles()), registered(inspected.precompiles())]
+    }
+
+    /// The default factory never registers ML-DSA-65: not on Prague, not on Osaka, and not at
+    /// the last possible timestamp.
+    #[test]
+    fn ml_dsa_absent_when_switch_is_unset() {
+        let factory = TNEvmFactory::default();
+        SPECS.into_iter().for_each(|spec| {
+            [0, u64::MAX].into_iter().for_each(|timestamp| {
+                assert_eq!(
+                    ml_dsa_registered(&factory, spec, timestamp),
+                    [false, false],
+                    "unset switch, {spec:?}, timestamp {timestamp}"
+                );
+            });
+        });
+    }
+
+    /// A factory with an activation time registers ML-DSA-65 from that block timestamp through
+    /// both constructors. The spec does not matter: Prague and Osaka give the same result.
+    #[test]
+    fn ml_dsa_registered_from_the_switch_time_on_every_spec() {
+        const START: u64 = 1_000;
+        let factory = TNEvmFactory::new(Some(MlDsaActivation::at_timestamp(START)));
+        SPECS.into_iter().for_each(|spec| {
+            [(START - 1, false), (START, true), (u64::MAX, true)].into_iter().for_each(
+                |(timestamp, active)| {
+                    assert_eq!(
+                        ml_dsa_registered(&factory, spec, timestamp),
+                        [active, active],
+                        "switch at {START}, {spec:?}, timestamp {timestamp}"
+                    );
+                },
+            );
+        });
     }
 }

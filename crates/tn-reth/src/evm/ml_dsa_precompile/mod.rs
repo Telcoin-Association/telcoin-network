@@ -18,18 +18,40 @@
 //! library does the work through `aws_lc_rs::signature`. This module only verifies. It holds no
 //! keys and it signs nothing.
 //!
+//! The library accepts a public key in two encodings: DER `SubjectPublicKeyInfo` and raw bytes.
+//! It tries DER first. A raw key can start with the DER header of an ML-DSA-44 key, because the
+//! first bytes of a raw key are the seed rho and any rho is valid. The library then reads that
+//! key as ML-DSA-44 and rejects a valid signature. This module puts the fixed ML-DSA-65 DER
+//! header in front of the 1952 raw bytes, so there is one way to read the key. The input layout
+//! of the EIP does not change. The library parses one ML-DSA-65 key per call.
+//!
+//! # Differences from the EIP
+//!
+//! - A call with nonzero value is rejected. The call fails and uses all the gas forwarded to it.
+//!   `DELEGATECALL` keeps the value of the frame that makes it, so a `DELEGATECALL` from a function
+//!   that received value fails the same way. The BLS precompile has the same rule.
+//! - The library receives the public key with a DER header (see "Verification"). The result is the
+//!   same for every key that the EIP accepts.
+//!
 //! # Activation
 //!
-//! [`ml_dsa_precompile_active`] is the arming switch. The EVM factory registers the precompile
-//! only from the Osaka spec. No Telcoin network sets an Osaka time today, so the precompile is
-//! dormant on every network until a fork schedules Osaka. The test harness always registers it.
+//! The precompile has its own switch: the key `mlDsaPrecompileTime` in the `config` object of the
+//! genesis file. The value is a block timestamp in whole seconds, written as a plain integer. The
+//! EVM factory registers the precompile for each block whose timestamp is at or after that value
+//! (see [`ml_dsa_precompile_active`]).
+//!
+//! The switch is unset by default, and unset means never. No genesis file in this repository sets
+//! the key, so the precompile is dormant on every network. While it is dormant, `0x25` is an empty
+//! account. The switch does not depend on Osaka: a network can activate one without the other.
+//!
+//! The key is not part of the genesis hash, so nodes do not detect a different value when they
+//! connect. Nodes with different values agree until the first transaction that touches `0x25`,
+//! and then they compute different state. Every node of a network must use the same value.
 
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
 use aws_lc_rs::signature::{UnparsedPublicKey, ML_DSA_65};
-use reth_revm::{
-    precompile::{PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult},
-    primitives::hardfork::SpecId,
-};
+use reth_chainspec::ChainSpec;
+use reth_revm::precompile::{PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult};
 use tn_types::{Address, B256, U256};
 
 /// Address of the ML-DSA-65 verification precompile: `0x25` (EIP-8051).
@@ -53,12 +75,66 @@ const ML_DSA_65_INPUT_LEN: usize = 5_293;
 /// The error text for a call that carries nonzero value. The text is diagnostic only.
 const NON_PAYABLE_CALL_VALUE: &str = "call value: ml-dsa-65 verify is not payable";
 
-/// Returns `true` when the ML-DSA-65 precompile is active for `spec_id`.
+/// The DER header of a `SubjectPublicKeyInfo` that holds an ML-DSA-65 key (RFC 5280, FIPS 204).
 ///
-/// The precompile is active from Osaka. Telcoin networks set no Osaka time today, so this returns
-/// `false` on every network until a fork schedules Osaka.
-pub fn ml_dsa_precompile_active(spec_id: SpecId) -> bool {
-    spec_id >= SpecId::OSAKA
+/// The 1952 raw key bytes come directly after it. In order, the header holds:
+///
+/// - `30 82 07b2`: SEQUENCE of 1970 bytes.
+/// - `30 0b`, `06 09 6086480165030403 12`: the algorithm, OID 2.16.840.1.101.3.4.3.18 (ML-DSA-65).
+/// - `03 82 07a1 00`: BIT STRING of 1953 bytes with no unused bits.
+const ML_DSA_65_SPKI_PREFIX: [u8; 22] = [
+    0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
+];
+
+/// The key in the genesis `config` object that holds the activation time of the precompile.
+const ML_DSA_PRECOMPILE_TIME_KEY: &str = "mlDsaPrecompileTime";
+
+/// The block timestamp, in whole seconds, from which the ML-DSA-65 precompile is active.
+///
+/// A network that never activates the precompile has no such value (`None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MlDsaActivation(u64);
+
+impl MlDsaActivation {
+    /// Activates the precompile for each block whose timestamp is at or after `timestamp`.
+    pub const fn at_timestamp(timestamp: u64) -> Self {
+        Self(timestamp)
+    }
+
+    /// Reads the activation time from the genesis `config` key `mlDsaPrecompileTime`.
+    ///
+    /// Returns `None` when the key is missing or null. Any other value that is not a whole number
+    /// of seconds is an error, so a malformed value stops the node at startup. A misspelled key
+    /// is not an error. It reads as unset.
+    pub fn from_chain_spec(chain_spec: &ChainSpec) -> Result<Option<Self>, MlDsaActivationError> {
+        chain_spec
+            .genesis
+            .config
+            .extra_fields
+            .get_deserialized::<Option<u64>>(ML_DSA_PRECOMPILE_TIME_KEY)
+            .transpose()
+            .map(|time| time.flatten().map(Self::at_timestamp))
+            .map_err(MlDsaActivationError)
+    }
+}
+
+/// The genesis `config` key `mlDsaPrecompileTime` holds a value that is not a block timestamp.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "genesis config key `{key}` must be a block timestamp in whole seconds, written as an integer",
+    key = ML_DSA_PRECOMPILE_TIME_KEY
+)]
+pub struct MlDsaActivationError(#[source] serde_json::Error);
+
+/// Returns `true` when the ML-DSA-65 precompile is active in a block with `block_timestamp`.
+///
+/// `None` means that the network does not set the switch. The precompile is then never active.
+pub fn ml_dsa_precompile_active(
+    activation: Option<MlDsaActivation>,
+    block_timestamp: U256,
+) -> bool {
+    activation.is_some_and(|MlDsaActivation(start)| block_timestamp >= U256::from(start))
 }
 
 /// Registers the ML-DSA-65 precompile at [`ML_DSA_65_PRECOMPILE_ADDRESS`] in the given map.
@@ -146,7 +222,10 @@ fn verify(data: &[u8]) -> MlDsa65Outcome {
     MlDsa65Input::parse(data).map_or(
         MlDsa65Outcome::Rejected(MlDsa65Rejection::WrongLength),
         |input| {
-            UnparsedPublicKey::new(&ML_DSA_65, input.public_key)
+            // The library tries DER before raw bytes. The header leaves one way to read the key.
+            let spki: Vec<u8> =
+                ML_DSA_65_SPKI_PREFIX.iter().chain(input.public_key).copied().collect();
+            UnparsedPublicKey::new(&ML_DSA_65, &spki)
                 .verify(input.message, input.signature)
                 .map_or(MlDsa65Outcome::Rejected(MlDsa65Rejection::SignatureRejected), |()| {
                     MlDsa65Outcome::Verified
@@ -168,8 +247,11 @@ fn outcome_word(outcome: &MlDsa65Outcome) -> B256 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::primitives::hex;
-    use reth_revm::precompile::{PrecompileSpecId, Precompiles};
+    use alloy::{genesis::Genesis, primitives::hex};
+    use reth_revm::{
+        precompile::{PrecompileSpecId, Precompiles},
+        primitives::hardfork::SpecId,
+    };
 
     /// One known-answer vector: a precompile input and the expected 32-byte output word.
     struct KatVector {
@@ -187,14 +269,87 @@ mod tests {
         })
     }
 
-    /// Parses the KAT file. Line 2k holds an input. Line 2k+1 holds its expected word.
+    /// Parses a vector file. Line 2k holds an input. Line 2k+1 holds its expected word.
+    fn vectors_in(file: &str) -> Result<Vec<KatVector>, String> {
+        file.lines().collect::<Vec<&str>>().chunks(2).map(kat_vector).collect()
+    }
+
+    /// Returns the published EIP-8051 vectors.
     fn kat_vectors() -> Result<Vec<KatVector>, String> {
-        include_str!("testdata/mldsa65_kat.txt")
-            .lines()
-            .collect::<Vec<&str>>()
-            .chunks(2)
-            .map(kat_vector)
+        vectors_in(include_str!("testdata/mldsa65_kat.txt"))
+    }
+
+    /// The first 22 bytes of a DER `SubjectPublicKeyInfo` that holds an ML-DSA-44 key.
+    const ML_DSA_44_SPKI_PREFIX: [u8; 22] = hex!("30820532300b06096086480165030403110382052100");
+
+    /// Returns the first 22 bytes of the public key in `input`. They are the start of rho.
+    fn rho_start(input: &[u8]) -> Vec<u8> {
+        input
+            .iter()
+            .skip(ML_DSA_65_MESSAGE_LEN + ML_DSA_65_SIGNATURE_LEN)
+            .take(ML_DSA_44_SPKI_PREFIX.len())
+            .copied()
             .collect()
+    }
+
+    /// Two valid ML-DSA-65 keys with a chosen rho verify.
+    ///
+    /// The rho of the first key starts with the DER header of an ML-DSA-44 key. A verifier that
+    /// tries DER before the raw encoding reads it as an ML-DSA-44 key and returns 0. The rho of
+    /// the second key differs from that header in its last byte only (`0x01`), so it is the
+    /// control.
+    ///
+    /// The keys come from the pq-crystals reference key generation, with the start of rho
+    /// overwritten after the seed expansion. The message is `0x00..0x1f`. The signatures are pure
+    /// ML-DSA with the empty context, and the reference `crypto_sign_verify` accepts them.
+    #[test]
+    fn crafted_rho_keys_verify() -> Result<(), String> {
+        let vectors = vectors_in(include_str!("testdata/mldsa65_crafted_rho.txt"))?;
+        let near_miss = ML_DSA_44_SPKI_PREFIX
+            .into_iter()
+            .take(ML_DSA_44_SPKI_PREFIX.len() - 1)
+            .chain(std::iter::once(0x01))
+            .collect::<Vec<u8>>();
+        assert_eq!(
+            vectors.iter().map(|vector| rho_start(&vector.input)).collect::<Vec<_>>(),
+            [ML_DSA_44_SPKI_PREFIX.to_vec(), near_miss]
+        );
+        vectors.iter().enumerate().for_each(|(record, vector)| {
+            assert_eq!(vector.expected, B256::with_last_byte(1).to_vec(), "record {record}");
+            assert_eq!(verify(&vector.input), MlDsa65Outcome::Verified, "record {record}");
+            assert!(
+                charged_with(metered_verify(&vector.input, ML_DSA_65_GAS), &vector.expected),
+                "record {record}"
+            );
+        });
+        Ok(())
+    }
+
+    /// Malformed signatures return 0.
+    ///
+    /// These vectors are constructed, not published. Each one is a mutant of EIP record 0, and the
+    /// pq-crystals reference verifier rejects each one:
+    ///
+    /// 1. The first z coefficient is encoded as 0. That is z = +gamma1, over the norm bound.
+    /// 2. The total hint count is `0xff`, over omega.
+    /// 3. The hint indices do not ascend (count byte 0 is 55, count byte 1 is 0).
+    /// 4. A byte of the hint padding is not zero. It decodes to the same values as the valid
+    ///    record, so a verifier that ignores the padding would accept it.
+    /// 5. The hint counts do not ascend (count byte 1 is 3, below count byte 0).
+    #[test]
+    fn negative_vectors_are_rejected() -> Result<(), String> {
+        let vectors = vectors_in(include_str!("testdata/mldsa65_negative.txt"))?;
+        let rejected = MlDsa65Outcome::Rejected(MlDsa65Rejection::SignatureRejected);
+        assert_eq!(vectors.len(), 5);
+        vectors.iter().zip(1..).for_each(|(vector, mutant)| {
+            assert_eq!(vector.expected, B256::ZERO.to_vec(), "mutant {mutant}");
+            assert_eq!(verify(&vector.input), rejected, "mutant {mutant}");
+            assert!(
+                charged_with(metered_verify(&vector.input, ML_DSA_65_GAS), &vector.expected),
+                "mutant {mutant}"
+            );
+        });
+        Ok(())
     }
 
     /// Returns the input of the first vector whose expected word is 1.
@@ -298,18 +453,112 @@ mod tests {
         assert!(matches!(reject_call_value(U256::from(1)), Err(PrecompileError::Other(_))));
     }
 
-    /// The gate is off for the specs before Osaka. Telcoin networks run Prague today.
+    /// The DER header describes a 1952-byte key: the full encoding is 1974 bytes, the SEQUENCE
+    /// holds all but its own 4 header bytes, and the BIT STRING holds the key and its unused-bits
+    /// byte.
     #[test]
-    fn gate_off_before_osaka() {
-        assert!(!ml_dsa_precompile_active(SpecId::CANCUN));
-        assert!(!ml_dsa_precompile_active(SpecId::PRAGUE));
+    fn spki_prefix_lengths_match_the_key() {
+        let length_at = |index: usize| {
+            u16::from_be_bytes([ML_DSA_65_SPKI_PREFIX[index], ML_DSA_65_SPKI_PREFIX[index + 1]])
+        };
+        assert_eq!(ML_DSA_65_SPKI_PREFIX.len() + ML_DSA_65_PUBLIC_KEY_LEN, 1_974);
+        assert_eq!(length_at(2), 1_970);
+        assert_eq!(length_at(19), 1_953);
     }
 
-    /// The gate is on from Osaka. It stays on for the later specs.
+    /// The activation time that the gate tests use.
+    const START: u64 = 1_000;
+
+    /// An unset switch keeps the gate off at every timestamp.
     #[test]
-    fn gate_on_from_osaka() {
-        assert!(ml_dsa_precompile_active(SpecId::OSAKA));
-        assert!(ml_dsa_precompile_active(SpecId::AMSTERDAM));
+    fn gate_is_off_when_switch_is_unset() {
+        [0, START, u64::MAX].into_iter().for_each(|timestamp| {
+            assert!(!ml_dsa_precompile_active(None, U256::from(timestamp)), "{timestamp}");
+        });
+    }
+
+    /// A set switch turns the gate on at its own timestamp. The gate stays on after that.
+    #[test]
+    fn gate_is_on_from_the_switch_time() {
+        let gate = |timestamp: u64| {
+            ml_dsa_precompile_active(
+                Some(MlDsaActivation::at_timestamp(START)),
+                U256::from(timestamp),
+            )
+        };
+        assert_eq!(
+            [0, START - 1, START, START + 1, u64::MAX].map(gate),
+            [false, false, true, true, true]
+        );
+    }
+
+    /// Writes a genesis file whose `config` holds `value` under the activation key, reads it back
+    /// and returns the activation that its chain spec gives.
+    fn activation_for(
+        value: serde_json::Value,
+    ) -> Result<Result<Option<MlDsaActivation>, MlDsaActivationError>, String> {
+        let mut genesis = tn_types::test_genesis();
+        genesis
+            .config
+            .extra_fields
+            .insert_value(ML_DSA_PRECOMPILE_TIME_KEY.to_string(), value)
+            .map_err(|e| e.to_string())?;
+        let file = serde_yaml::to_string(&genesis).map_err(|e| e.to_string())?;
+        activation_in(&file)
+    }
+
+    /// Returns the activation that the chain spec of the genesis file `file` gives.
+    fn activation_in(
+        file: &str,
+    ) -> Result<Result<Option<MlDsaActivation>, MlDsaActivationError>, String> {
+        serde_yaml::from_str::<Genesis>(file)
+            .map(|genesis| MlDsaActivation::from_chain_spec(&genesis.into()))
+            .map_err(|e| e.to_string())
+    }
+
+    /// A missing key and a null key both mean that the switch is unset.
+    #[test]
+    fn missing_or_null_key_is_unset() -> Result<(), String> {
+        let missing = MlDsaActivation::from_chain_spec(&tn_types::test_genesis().into());
+        assert!(matches!(missing, Ok(None)), "{missing:?}");
+        let null = activation_for(serde_json::Value::Null)?;
+        assert!(matches!(null, Ok(None)), "{null:?}");
+        Ok(())
+    }
+
+    /// An integer is the activation time.
+    #[test]
+    fn integer_key_is_the_activation_time() -> Result<(), String> {
+        [0, START, u64::MAX].into_iter().try_for_each(|time| {
+            let activation = activation_for(serde_json::json!(time))?.map_err(|e| e.to_string())?;
+            assert_eq!(activation, Some(MlDsaActivation::at_timestamp(time)));
+            Ok(())
+        })
+    }
+
+    /// A value that is not a whole number of seconds is an error that names the key.
+    #[test]
+    fn malformed_key_is_an_error() -> Result<(), String> {
+        [serde_json::json!("1234"), serde_json::json!(-1), serde_json::json!(1.5)]
+            .into_iter()
+            .try_for_each(|value| {
+                let error = activation_for(value.clone())?
+                    .err()
+                    .ok_or_else(|| format!("{value} must be an error"))?;
+                assert!(error.to_string().contains(ML_DSA_PRECOMPILE_TIME_KEY), "{error}");
+                Ok(())
+            })
+    }
+
+    /// The genesis files in this repository leave the switch unset, so the precompile is dormant
+    /// on mainnet and on testnet. A change that activates it must change this test.
+    #[test]
+    fn shipped_genesis_files_leave_the_switch_unset() -> Result<(), String> {
+        [tn_types::MAINNET_GENESIS, tn_types::TESTNET_GENESIS].into_iter().try_for_each(|file| {
+            let activation = activation_in(file)?;
+            assert!(matches!(activation, Ok(None)), "{activation:?}");
+            Ok(())
+        })
     }
 
     /// The stock Osaka precompile set of revm has nothing at `0x25`, so the address is free.
