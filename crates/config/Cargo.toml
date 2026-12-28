@@ -40,6 +40,14 @@ pbkdf2 = "0.12.2"
 sha2 = "0.10.8"
 # Clears derived key material and decrypt buffers on drop.
 zeroize = { workspace = true }
+# Direct dependency only for its `zeroize` feature, which lets the network key derivation clear the
+# hasher that held the BLS signature the network secret is hashed from.
+blake3 = { workspace = true, features = ["zeroize"] }
+
+# `mmap`, `mlock` and `madvise` for the pages that hold the decrypted keys (`locked.rs`), and
+# `umask` for the key-permission tests, which run under a deliberately permissive umask.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 hex = { workspace = true }
@@ -49,11 +57,6 @@ tn-types = { workspace = true, features = ["test-utils"] }
 # `libp2p-tls` is a dev-dependency so that the runtime feature set of `libp2p` stays as it was.
 libp2p-tls = { workspace = true }
 rustls = { workspace = true }
-
-# `umask` for the key-permission tests, which run under a deliberately permissive umask so they fail
-# if the writer ever regresses to relying on the ambient umask for restrictiveness.
-[target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
 
 [features]
 default = []

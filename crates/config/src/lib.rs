@@ -16,6 +16,7 @@ pub use consensus::*;
 mod keys;
 pub use keys::*;
 mod genesis;
+mod locked;
 pub use genesis::*;
 mod node;
 pub use node::*;
