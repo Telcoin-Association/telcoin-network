@@ -1157,7 +1157,9 @@ pub async fn spawn_epoch_record_collector(
 /// the local consensus chain while the node mode is [`NodeMode::CvvActive`] (see
 /// [`Collection::local_chain`]). A record 0 kept because the chain had not reached its final
 /// consensus (which happens only while the store holds just the dummy anchor) is checked again on
-/// the next pass, so the collector also wakes when the last saved consensus header changes.
+/// the next pass, so while a record is kept the collector also wakes when the last saved consensus
+/// header changes. It does not otherwise: the executor publishes that header on every consensus
+/// output, and each pass ends on a peer request.
 async fn spawn_epoch_record_collector_with(
     consensus_chain: ConsensusChain,
     primary_handle: PrimaryNetworkHandle,
@@ -1179,13 +1181,14 @@ async fn spawn_epoch_record_collector_with(
         let retry_interval = Duration::from_secs(EPOCH_COLLECT_RETRY_SECS);
         let mut gaps_retried_at = tokio::time::Instant::now();
         loop {
-            // Every wake-up runs a pass, whether the requested epoch moved or the retry timer
-            // fired. The pass starts at the last certified epoch, so on a caught-up node it costs
-            // a few store reads and one peer request, and it republishes each certified record it
-            // walks over. That republish is the heal for a last-published watch pinned by f+1
-            // gossip signatures (issues #1771 and #1796), so it must not wait on a requested epoch
-            // that can sit below the cursor. An unanswered pass needs no special handling here:
-            // the retry timer below asks again. The borrow clears the change flag.
+            // Every wake-up runs a pass, whether the requested epoch moved, the retry timer fired
+            // or, while a record is kept, the last saved consensus header changed. The pass starts
+            // at the last certified epoch, so on a caught-up node it costs a few store reads and
+            // one peer request, and it republishes each certified record it walks over. That
+            // republish is the heal for a last-published watch pinned by f+1 gossip signatures
+            // (issues #1771 and #1796), so it must not wait on a requested epoch that can sit below
+            // the cursor. An unanswered pass needs no special handling here: the retry timer below
+            // asks again. The borrow clears the change flag.
             let _ = epoch_rx.borrow_and_update();
             let _ = header_rx.borrow_and_update();
             let pass = collect_epoch_records(
@@ -1215,7 +1218,8 @@ async fn spawn_epoch_record_collector_with(
                 gaps_retried_at = tokio::time::Instant::now();
             }
             certified_prefix_end(&consensus_chain, &metrics).await;
-            // Wait until the watch is updated or a retry timer fires.
+            // Wait until a watch is updated (the header only while a record is kept) or a retry
+            // timer fires.
             // The retry timer ensures that a failed collection attempt (e.g. peers not yet
             // connected at startup) is re-attempted automatically without requiring a new
             // watch notification.
@@ -1224,7 +1228,7 @@ async fn spawn_epoch_record_collector_with(
                     break Ok(());  // Break the outer loop.
                 },
                 _ = epoch_rx.changed() => { }
-                _ = header_rx.changed() => { }
+                _ = header_rx.changed(), if collection.pending.is_some() => { }
                 _ = tokio::time::sleep(Duration::from_secs(EPOCH_COLLECT_RETRY_SECS)) => { }
             );
         }
@@ -2815,6 +2819,101 @@ mod tests {
             chain.epochs().get_epoch_by_number(1).await,
             Some((records[1].0.clone(), Some(records[1].1.clone())))
         );
+        Ok(())
+    }
+
+    /// With no record kept, a new last saved consensus header does not wake the record collector:
+    /// the executor publishes that header on every consensus output and each pass ends on a peer
+    /// request, so only the retry timer runs the next pass, one per retry interval. The test reads
+    /// the paused clock at the requests instead of waiting on a timer of its own, which could move
+    /// the clock while a store read runs on the store's own thread.
+    #[tokio::test(start_paused = true)]
+    async fn test_record_collector_ignores_header_changes_without_a_kept_record() -> eyre::Result<()>
+    {
+        let (member, records) = HeldMember::in_epoch1(&[]).await;
+        let (header, _) = member.local_header();
+        let peer = records[0].0.committee[0];
+        let (requests_tx, mut requests) = mpsc::unbounded_channel();
+        let handle =
+            mock_changing_network(Default::default(), Default::default(), peer, requests_tx);
+        let shutdown = tn_types::ShutdownNotifier::new();
+        let task_manager = tn_types::TaskManager::default();
+        spawn_epoch_record_collector_with(
+            member.consensus_chain.clone(),
+            handle,
+            member.consensus_bus.app().clone(),
+            task_manager.get_spawner(),
+            shutdown.subscribe(),
+            local_metrics().0,
+        )
+        .await?;
+        let interval = Duration::from_secs(EPOCH_COLLECT_RETRY_SECS);
+
+        // the first pass ends on the peers' "not held" for the running epoch 1
+        expect_requests(&mut requests, &[1, 1, 1]).await?;
+        let first = tokio::time::Instant::now();
+        for number in 1..=3 {
+            let mut next = header.clone();
+            next.number = number;
+            member.consensus_bus.app().last_consensus_header().send_replace(Some(next));
+            tokio::task::yield_now().await;
+        }
+        expect_requests(&mut requests, &[1, 1, 1]).await?;
+        let second = tokio::time::Instant::now();
+        assert!(
+            second - first >= interval,
+            "a pass ran {:?} after the first one, before the retry interval",
+            second - first
+        );
+        expect_requests(&mut requests, &[1, 1, 1]).await?;
+        assert!(second.elapsed() >= interval, "one pass per retry interval");
+        shutdown.notify();
+        Ok(())
+    }
+
+    /// While a record is kept (record 0, with only the dummy anchor in the store), a new last saved
+    /// consensus header wakes the record collector without the retry timer: the next pass checks
+    /// the kept record again and stores it, as the local chain now reaches its final consensus
+    /// (issue #1880).
+    #[tokio::test(start_paused = true)]
+    async fn test_record_collector_checks_a_kept_record_on_a_header_change() -> eyre::Result<()> {
+        let member = HeldMember::new().await;
+        let (header, sub_dag) = member.local_header();
+        let (_, handle) = member.served_record(header.digest());
+        let lines = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let _log_guard = tracing::subscriber::set_default(EpochManagerLines(lines.clone()));
+        let mut certified = member.consensus_bus.app().certified_record_epoch().subscribe();
+        let shutdown = tn_types::ShutdownNotifier::new();
+        let task_manager = tn_types::TaskManager::default();
+        spawn_epoch_record_collector_with(
+            member.consensus_chain.clone(),
+            handle,
+            member.consensus_bus.app().clone(),
+            task_manager.get_spawner(),
+            shutdown.subscribe(),
+            local_metrics().0,
+        )
+        .await?;
+
+        // the first pass keeps record 0; yielding never moves the paused clock
+        let kept = || {
+            lines
+                .lock()
+                .iter()
+                .any(|line| line.starts_with("kept the record of the running epoch 0"))
+        };
+        while !kept() {
+            tokio::task::yield_now().await;
+        }
+        member.reach(header, sub_dag).await;
+        let reached = tokio::time::Instant::now();
+        certified.wait_for(|epoch| *epoch == Some(0)).await?;
+        assert!(
+            reached.elapsed() < Duration::from_secs(EPOCH_COLLECT_RETRY_SECS),
+            "the header change, not the retry timer, ran the pass that stored the kept record"
+        );
+        assert_eq!(member.stored().await.map(|(_, certified)| certified), Some(true));
+        shutdown.notify();
         Ok(())
     }
 
