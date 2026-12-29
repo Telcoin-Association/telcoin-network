@@ -91,6 +91,9 @@ enum EpochDbMessage {
     /// so the caller pays a single actor round trip instead of a record read followed by a
     /// separate cert read.
     EpochByHash(EpochDigest, oneshot::Sender<Option<(EpochRecord, Option<EpochCertificate>)>>),
+    /// Retrieve what a downloaded record for the given epoch is checked against, in one turn, so
+    /// that no save comes between the anchor and the answer to how certain it is.
+    AnchorFor(Epoch, oneshot::Sender<Option<RecordAnchor>>),
     /// True if the database contains a record for the given epoch number.
     ContainsEpoch(Epoch, oneshot::Sender<bool>),
     /// True if the database contains a dummy record for the given epoch 0.
@@ -108,6 +111,18 @@ enum EpochDbMessage {
     /// Async shutdown: clean-close the DB, then confirm on the channel (an async drop, so callers
     /// avoid the blocking thread join in `Drop`).
     AsyncShutdown(oneshot::Sender<()>),
+}
+
+/// What this node checks a downloaded [`EpochRecord`] against (see [`Inner::anchor_for`]).
+#[derive(Debug)]
+struct RecordAnchor {
+    /// The parent hash the record must name.
+    parent_hash: EpochDigest,
+    /// The committee the record's own must be compatible with.
+    committee: Vec<BlsPublicKey>,
+    /// Whether this is the genesis committee or comes from a record whose certificate this node
+    /// holds, rather than from this node's own uncertified record.
+    certified: bool,
 }
 
 /// Handle to the epoch records database.
@@ -218,6 +233,9 @@ fn run_db_loop(
                     None => None,
                 };
                 let _ = tx.send(result);
+            }
+            EpochDbMessage::AnchorFor(epoch, tx) => {
+                let _ = tx.send(inner.anchor_for(epoch));
             }
             EpochDbMessage::ContainsEpoch(epoch, tx) => {
                 let _ = tx.send(inner.contains_epoch(epoch));
@@ -359,7 +377,13 @@ pub enum EpochRecordValidation {
     /// No locally-trusted anchor is available for the record's epoch (the previous epoch record,
     /// or the genesis committee, is not stored locally), so the record cannot be validated.
     /// Callers should retry once the anchor is available rather than treat the record as invalid.
-    NoAnchor,
+    /// The two checks that need no anchor are made all the same.
+    NoAnchor {
+        /// True if the record is for the epoch that was requested.
+        epoch_matches: bool,
+        /// True if the record carries a valid super-quorum certificate from its own committee.
+        cert_valid: bool,
+    },
 }
 
 impl EpochRecordValidation {
@@ -367,7 +391,7 @@ impl EpochRecordValidation {
     pub fn is_valid(&self) -> bool {
         match self {
             EpochRecordValidation::Valid => true,
-            EpochRecordValidation::Invalid { .. } | EpochRecordValidation::NoAnchor => false,
+            EpochRecordValidation::Invalid { .. } | EpochRecordValidation::NoAnchor { .. } => false,
         }
     }
 
@@ -379,6 +403,13 @@ impl EpochRecordValidation {
     /// - a certificate that does not verify, which the answer alone shows;
     /// - a committee that the previous epoch's record does not hand over to, when this node is
     ///   certain of that previous record.
+    ///
+    /// The first two need no anchor, so they count without one as well.
+    ///
+    /// Record 0 is the one record whose producer does not check its committee, having no record
+    /// before it. Its committee is the genesis one less any validator ejected during epoch 0, so an
+    /// honest record 0 fails the third rule only if more were ejected than
+    /// [`EpochRecord::committee_compatible`] allows, and then every node refuses it.
     ///
     /// A record that only names another parent is not proof: this node's own uncertified record of
     /// the previous epoch may be the wrong one. Nor is it when the anchor is certified, since then
@@ -392,7 +423,10 @@ impl EpochRecordValidation {
                 anchor_certain,
                 ..
             } => !epoch_matches || !cert_valid || (!committee_valid && *anchor_certain),
-            EpochRecordValidation::Valid | EpochRecordValidation::NoAnchor => false,
+            EpochRecordValidation::NoAnchor { epoch_matches, cert_valid } => {
+                !epoch_matches || !cert_valid
+            }
+            EpochRecordValidation::Valid => false,
         }
     }
 }
@@ -1276,34 +1310,23 @@ impl EpochRecordDb {
         record: &EpochRecord,
         cert: &EpochCertificate,
     ) -> EpochRecordValidation {
-        // one read for the anchor and its certificate, so the two belong together
-        let anchor = if epoch == 0 {
-            match self.get_epoch_by_number(0).await {
-                // the placeholder carries the genesis committee; this node's own record 0
-                // replaces it and may differ from the network's until it is certified
-                Some((zero, cert)) => {
-                    let certified = cert.is_some() || self.contains_dummy_epoch0().await;
-                    Some((EpochDigest::default(), zero.committee, certified))
-                }
-                None => None,
-            }
-        } else {
-            self.get_epoch_by_number(epoch - 1)
-                .await
-                .map(|(prev, cert)| (prev.digest(), prev.next_committee, cert.is_some()))
-        };
-        anchor
-            .map(|(parent_hash, committee, anchor_certified)| {
+        let anchor = self.ask(|tx| EpochDbMessage::AnchorFor(epoch, tx), None, "anchor_for").await;
+        match anchor {
+            Some(RecordAnchor { parent_hash, committee, certified }) => {
                 validate_record_against_anchor(
                     epoch,
                     record,
                     cert,
                     parent_hash,
                     &committee.into_iter().collect(),
-                    anchor_certified,
+                    certified,
                 )
-            })
-            .unwrap_or(EpochRecordValidation::NoAnchor)
+            }
+            None => EpochRecordValidation::NoAnchor {
+                epoch_matches: record.epoch == epoch,
+                cert_valid: record.verify_with_cert(cert),
+            },
+        }
     }
 }
 
@@ -2602,6 +2625,26 @@ impl Inner {
         } else {
             false
         }
+    }
+
+    /// What a downloaded record for `epoch` is checked against, `None` when this node does not
+    /// store it: for epoch 0 the committee of the stored record 0, otherwise the digest and the
+    /// `next_committee` of the record before.
+    ///
+    /// The dummy record 0 carries the genesis committee, which is certain. This node's own record
+    /// 0 replaces it and, like any own record, may differ from the network's until it is
+    /// certified.
+    fn anchor_for(&mut self, epoch: Epoch) -> Option<RecordAnchor> {
+        let genesis = epoch == 0 && self.contains_dummy_epoch0();
+        let anchor = self.record_by_epoch(epoch.saturating_sub(1))?;
+        let digest = anchor.digest();
+        let certified = genesis || self.cert_by_digest(digest).is_some();
+        Some(if epoch == 0 {
+            let parent_hash = EpochDigest::default();
+            RecordAnchor { parent_hash, committee: anchor.committee, certified }
+        } else {
+            RecordAnchor { parent_hash: digest, committee: anchor.next_committee, certified }
+        })
     }
 
     /// Whether a record with `digest` is stored: read back and verified like
@@ -4932,8 +4975,27 @@ mod test {
         let db = EpochRecordDb::open(temp_dir.path()).expect("open db");
         let (rec1, cert1) = make_test_pair(1, &committee, EpochDigest::default());
         let validation = db.validate_downloaded_record(1, &rec1, &cert1).await;
-        assert_eq!(validation, EpochRecordValidation::NoAnchor);
-        assert!(!validation.is_valid());
+        assert_eq!(
+            validation,
+            EpochRecordValidation::NoAnchor { epoch_matches: true, cert_valid: true }
+        );
+        assert!(!validation.is_valid() && !validation.is_sender_fault());
+
+        // The epoch and the certificate need no anchor, so an answer that fails either is false
+        // all the same.
+        let validation = db.validate_downloaded_record(2, &rec1, &cert1).await;
+        assert_eq!(
+            validation,
+            EpochRecordValidation::NoAnchor { epoch_matches: false, cert_valid: true }
+        );
+        assert!(!validation.is_valid() && validation.is_sender_fault());
+        let (_, other_cert) = make_test_pair(2, &committee, rec1.digest());
+        let validation = db.validate_downloaded_record(1, &rec1, &other_cert).await;
+        assert_eq!(
+            validation,
+            EpochRecordValidation::NoAnchor { epoch_matches: true, cert_valid: false }
+        );
+        assert!(!validation.is_valid() && validation.is_sender_fault());
     }
 
     #[tokio::test]
@@ -5052,7 +5114,13 @@ mod test {
             (true, true, false),
         ];
         assert!(!EpochRecordValidation::Valid.is_sender_fault());
-        assert!(!EpochRecordValidation::NoAnchor.is_sender_fault());
+        for (epoch_matches, cert_valid) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let validation = EpochRecordValidation::NoAnchor { epoch_matches, cert_valid };
+            let excused = epoch_matches && cert_valid;
+            assert_eq!(validation.is_sender_fault(), !excused, "{validation:?}");
+        }
         let mut faults = 0;
         for bits in 0_u8..32 {
             let [epoch_matches, parents_match, committee_valid, cert_valid, anchor_certain] =

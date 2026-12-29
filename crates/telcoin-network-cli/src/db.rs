@@ -2150,7 +2150,7 @@ fn verify_record_chain_in_memory<'records>(
                      that --chain matches the network the bundle came from, then re-export"
                 )),
                 // Unreachable: the anchor is supplied by this walk, never looked up.
-                EpochRecordValidation::NoAnchor => Err(eyre!(
+                EpochRecordValidation::NoAnchor { .. } => Err(eyre!(
                     "epoch {slot} record could not be anchored while verifying the bundle's \
                      record chain"
                 )),

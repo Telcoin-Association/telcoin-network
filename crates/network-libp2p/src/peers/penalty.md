@@ -166,9 +166,10 @@ code constructs them today, only tests
 
 An epoch-record answer charges its sender only when the failed checks prove the answer false: the
 wrong epoch, a certificate that does not verify, or a committee that the previous epoch's record
-does not hand over to. That last one needs a certain anchor: the answer names the same parent as
-this node, or this node holds the parent's certificate. For epoch 0 the anchor is the genesis
-committee, or this node's own record 0 once it is certified.
+does not hand over to. The first two are charged even when this node has no previous record. The
+last one needs a certain anchor: the answer names the same parent as this node, or this node holds
+the parent's certificate. For epoch 0 the anchor is the genesis committee, or this node's own
+record 0 once it is certified.
 
 The epoch-pack sync import charges a penalty ONLY for a fault attributable solely to the peer's
 streamed bytes — a structural/framing/over-a-resource-bound `PackError` — as decided by

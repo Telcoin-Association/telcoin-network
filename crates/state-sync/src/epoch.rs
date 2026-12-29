@@ -996,7 +996,18 @@ async fn store_epoch_record(
         }
         // We are missing the previous epoch record (or the genesis committee), so this record
         // cannot be anchored. The caller retries once the anchor is available.
-        EpochRecordValidation::NoAnchor => Ok(Fetched::Refused { parent_mismatch: false }),
+        EpochRecordValidation::NoAnchor { epoch_matches, cert_valid } => {
+            if sender_fault {
+                error!(
+                    target: "epoch-manager",
+                    ?epoch_matches,
+                    ?cert_valid,
+                    %peer,
+                    "got a false epoch record with no record to anchor it to, epoch {epoch}",
+                );
+            }
+            Ok(Fetched::Refused { parent_mismatch: false })
+        }
     }
 }
 
@@ -1523,7 +1534,8 @@ mod tests {
 
     /// A peer whose answer no honest node could give is charged for it: another epoch than the one
     /// asked for, a certificate that does not verify, or a committee other than the one this
-    /// node's certified record of the epoch before hands over to, whatever parent it names.
+    /// node's certified record of the epoch before hands over to, whatever parent it names. The
+    /// first two are charged even when this node has no record of the epoch before.
     #[tokio::test]
     async fn test_a_false_epoch_record_is_charged_to_its_sender() -> eyre::Result<()> {
         let fixture = CommitteeFixture::builder(MemDatabase::default).build();
@@ -1536,17 +1548,22 @@ mod tests {
         chain.epochs().save(record0.clone(), cert0).await?;
         let strangers = CommitteeFixture::builder(MemDatabase::default).build();
 
+        let short = |record: &EpochRecord| (record.clone(), make_cert(record, &signers, &[0]));
         let answers = [
-            ("another epoch", records[2].clone()),
-            ("short certificate", (records[1].0.clone(), make_cert(&records[1].0, &signers, &[0]))),
-            ("another record's certificate", (records[1].0.clone(), records[2].1.clone())),
-            ("another committee", self_certified(1, record0.digest(), &strangers)),
-            ("another committee and parent", self_certified(1, Default::default(), &strangers)),
+            ("another epoch", 1, records[2].clone()),
+            ("short certificate", 1, short(&records[1].0)),
+            ("another record's certificate", 1, (records[1].0.clone(), records[2].1.clone())),
+            ("another committee", 1, self_certified(1, record0.digest(), &strangers)),
+            ("another committee and parent", 1, self_certified(1, Default::default(), &strangers)),
+            // this node has no record 1
+            ("another epoch, without an anchor", 2, records[1].clone()),
+            ("short certificate, without an anchor", 2, short(&records[2].0)),
         ];
-        for (answer, pair) in answers {
-            let charged = penalties_for(1, pair, keys[1], &chain).await?;
+        for (answer, epoch, pair) in answers {
+            let charged = penalties_for(epoch, pair, keys[1], &chain).await?;
             assert_eq!(charged, [(keys[1], Penalty::Severe)], "{answer}");
-            assert!(chain.epochs().get_epoch_by_number(1).await.is_none(), "{answer} was stored");
+            let stored = chain.epochs().get_epoch_by_number(epoch).await;
+            assert!(stored.is_none(), "{answer} was stored");
         }
         Ok(())
     }
