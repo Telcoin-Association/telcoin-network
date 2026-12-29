@@ -54,7 +54,8 @@
 //! count the delivery feedback added for issue #1145:
 //! `tn_reth.forward_endpoints_demoted_total` and `tn_reth.forwarded_txns_requeued_total`, and
 //! `tn_reth.forwarded_txns_requeue_refused_total` (labeled by `reason`, see [`RequeueRefusal`])
-//! counts the returns the worker's own pool refused. One
+//! counts the returns the worker's own pool refused. `tn_reth.forward_endpoint_pauses_total`
+//! counts the pauses for endpoints that answered but were over a limit. One
 //! further series, `tn_reth.forwarded_rejections_overridden_total`, is an integrity signal
 //! rather than a loss: it counts validator verdicts that contradicted each other on one
 //! forwarded transaction (issue #1167). See [`ForwarderMetrics`] for per-series semantics.
@@ -841,6 +842,9 @@ pub(crate) fn record_retired_pool_txns_dropped(reason: HandoffDropReason, count:
 const FORWARDED_BATCHES_SHED: &str = "tn_reth.forwarded_batches_shed_total";
 const FORWARDED_TXNS_ABANDONED: &str = "tn_reth.forwarded_txns_abandoned_total";
 const FORWARD_ENDPOINTS_DEMOTED: &str = "tn_reth.forward_endpoints_demoted_total";
+
+/// See [`ForwarderMetrics::record_endpoint_paused`].
+const FORWARD_ENDPOINT_PAUSES: &str = "tn_reth.forward_endpoint_pauses_total";
 const FORWARDED_TXNS_REQUEUED: &str = "tn_reth.forwarded_txns_requeued_total";
 const FORWARDED_TXNS_REQUEUE_REFUSED: &str = "tn_reth.forwarded_txns_requeue_refused_total";
 const FORWARDED_TXNS_QUEUED: &str = "tn_reth.forwarded_txns_queued_total";
@@ -869,8 +873,9 @@ pub(crate) enum ForwardDropReason {
     /// (`tn_worker.forwarded_txns_dropped_total`).
     EmptyCommittee,
     /// Endpoints were advertised but none resolved to a usable provider - every one was
-    /// refused by the [`crate::ForwardTargetPolicy`] or failed to parse. Alertable: the node
-    /// cannot hand on the transactions it accepts while this condition lasts.
+    /// refused by the [`crate::ForwardTargetPolicy`], failed to parse, or is held back after a
+    /// failed send or a busy answer. Alertable: the node cannot hand on the transactions it
+    /// accepts while this condition lasts.
     NoUsableEndpoint,
     /// The whole batch was shed at admission because every forward permit was in flight. The
     /// transaction-level twin of `tn_reth.forwarded_batches_shed_total`, so shed batches also
@@ -886,13 +891,15 @@ pub(crate) enum ForwardDropReason {
     Rejected,
     /// One validator rejected the transaction, no second one confirmed or contradicted it, and
     /// another validator answered that it could not judge it (a full pool, an internal error,
-    /// an inactive worker). The transaction went back to the pool. After eight such walks of one
-    /// transaction the next one counts it as `Rejected` instead. A sustained rate means the
-    /// committee's pools are full while one validator keeps rejecting.
+    /// an inactive worker, an endpoint over a limit). The transaction went back to the pool. After
+    /// eight such walks of one transaction the next one counts it as `Rejected` instead. A
+    /// sustained rate means the committee's pools are full, or its endpoints over their limits,
+    /// while one validator keeps rejecting.
     Unconfirmed,
     /// The whole fallback chain was tried inside the transaction's budget and no validator
-    /// accepted the connection or answered in time. Alertable on a sustained rate: the
-    /// committee is unreachable from this node while it keeps accepting transactions.
+    /// accepted or rejected the transaction: each was unreachable, over a limit, could not judge
+    /// it, or refused it for a reason of its own. Alertable on a sustained rate: the committee
+    /// takes nothing from this node while it keeps accepting transactions.
     Unreached,
 }
 
@@ -983,6 +990,7 @@ impl ForwarderMetrics {
         metrics::counter!(FORWARDED_BATCHES_SHED).increment(0);
         metrics::counter!(FORWARDED_TXNS_ABANDONED).increment(0);
         metrics::counter!(FORWARD_ENDPOINTS_DEMOTED).increment(0);
+        metrics::counter!(FORWARD_ENDPOINT_PAUSES).increment(0);
         metrics::counter!(FORWARDED_TXNS_REQUEUED).increment(0);
         std::iter::once(RequeueRefusal::Unrecoverable)
             .chain(HandoffDropReason::ALL.map(RequeueRefusal::Pool))
@@ -1024,6 +1032,14 @@ impl ForwarderMetrics {
     /// intended containment, but the advertisement itself is the operator-actionable fault.
     pub(crate) fn record_endpoints_demoted(count: u64) {
         metrics::counter!(FORWARD_ENDPOINTS_DEMOTED).increment(count);
+    }
+
+    /// Count one pause of an endpoint that answered HTTP 429 or 503.
+    ///
+    /// A steady rate means this node forwards more than a validator's gateway admits from one
+    /// client, or that a gateway is over its shared limits or has no worker ready.
+    pub(crate) fn record_endpoint_paused() {
+        metrics::counter!(FORWARD_ENDPOINT_PAUSES).increment(1);
     }
 
     /// Count transactions returned to the worker's own pool after their forward got no verdict
@@ -1509,6 +1525,7 @@ mod tests {
         assert!(matches!(series(&snapshot, FORWARDED_BATCHES_SHED), DebugValue::Counter(0)));
         assert!(matches!(series(&snapshot, FORWARDED_TXNS_ABANDONED), DebugValue::Counter(0)));
         assert!(matches!(series(&snapshot, FORWARD_ENDPOINTS_DEMOTED), DebugValue::Counter(0)));
+        assert!(matches!(series(&snapshot, FORWARD_ENDPOINT_PAUSES), DebugValue::Counter(0)));
         assert!(matches!(series(&snapshot, FORWARDED_TXNS_REQUEUED), DebugValue::Counter(0)));
 
         metrics::with_local_recorder(&recorder, || {
@@ -1516,6 +1533,7 @@ mod tests {
             ForwarderMetrics::record_batch_shed();
             ForwarderMetrics::record_txns_abandoned(7);
             ForwarderMetrics::record_endpoints_demoted(3);
+            ForwarderMetrics::record_endpoint_paused();
             ForwarderMetrics::record_txns_requeued(5);
         });
 
@@ -1523,6 +1541,7 @@ mod tests {
         assert!(matches!(series(&snapshot, FORWARDED_BATCHES_SHED), DebugValue::Counter(2)));
         assert!(matches!(series(&snapshot, FORWARDED_TXNS_ABANDONED), DebugValue::Counter(7)));
         assert!(matches!(series(&snapshot, FORWARD_ENDPOINTS_DEMOTED), DebugValue::Counter(3)));
+        assert!(matches!(series(&snapshot, FORWARD_ENDPOINT_PAUSES), DebugValue::Counter(1)));
         assert!(matches!(series(&snapshot, FORWARDED_TXNS_REQUEUED), DebugValue::Counter(5)));
     }
 
