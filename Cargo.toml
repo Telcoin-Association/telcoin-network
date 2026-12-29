@@ -48,6 +48,7 @@ members = [
 # lints, reached through the path dependencies below.
 exclude = [
     "patches/libp2p-quic",
+    "patches/libp2p-tls",
     "patches/libp2p-connection-limits",
     "patches/quinn-proto",
     "patches/libp2p-gossipsub",
@@ -341,6 +342,9 @@ quinn-proto = { path = "patches/quinn-proto" }
 # QUIC listener address validation (Retry) and bounded incoming queues.
 # See patches/libp2p-quic/PATCH.md for the maintenance record.
 libp2p-quic = { path = "patches/libp2p-quic" }
+# TLS config builders that take an explicit key exchange group list (issue #1942).
+# See patches/libp2p-tls/PATCH.md for the maintenance record.
+libp2p-tls = { path = "patches/libp2p-tls" }
 # Release per-peer connection accounting after the last connection closes.
 # See patches/libp2p-connection-limits/PATCH.md for provenance and retirement criteria.
 libp2p-connection-limits = { path = "patches/libp2p-connection-limits" }

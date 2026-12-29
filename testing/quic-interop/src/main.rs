@@ -49,7 +49,9 @@ impl Observer {
     }
 }
 
-// Compile the production defaults and mapping against each independently locked release.
+// Compile the production defaults and mapping against each independently locked release. The
+// binary uses only the config shape and `apply_to`, so the validation helpers stay unused here.
+#[allow(dead_code)]
 #[path = "../../../crates/config/src/network/quic.rs"]
 mod settings;
 

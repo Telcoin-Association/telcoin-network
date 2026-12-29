@@ -45,6 +45,10 @@ use libp2p::{
 };
 use lru::LruCache;
 use rand::seq::SliceRandom as _;
+use rustls::crypto::{
+    aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768},
+    SupportedKxGroup,
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::ErrorKind,
@@ -52,7 +56,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tn_config::{
-    KeyConfig, LibP2pConfig, NetworkConfig, PeerConfig, SwarmNetworkBudget, MAX_GOSSIP_MESSAGE_SIZE,
+    KeyConfig, KeyExchangeGroupError, KeyExchangeGroupName, LibP2pConfig, NetworkConfig,
+    PeerConfig, SwarmNetworkBudget, MAX_GOSSIP_MESSAGE_SIZE,
 };
 use tn_types::{
     encode, now, BlsPublicKey, BlsSigner, Database, NetworkKeypair, TaskSpawner, TnSender,
@@ -430,28 +435,60 @@ fn established_connection_bounds(budget: Option<SwarmNetworkBudget>) -> (u32, u3
 ///
 /// The transport reports every handshake, inbound and outbound, before its post-quantum
 /// policy decides whether the connection stays open. A classical group that strict mode then
-/// refuses still counts, so the metric shows what peers offer, not only what the node keeps.
+/// refuses still counts, so the metric shows the group each completed handshake negotiated,
+/// not only what the node keeps. Under the default list only `X25519MLKEM768` can complete, so
+/// the other series stay at zero; the counter informs the rollout only while the list carries a
+/// classical fallback.
 /// The label comes from [`KeyExchangeGroup`]: `none` means quinn exposed no handshake data,
 /// `other` means a group outside the four named ones. The transport logs the peer itself.
 fn observe_key_exchange(metrics: &SwarmMetrics, group: Option<rustls::NamedGroup>) {
     metrics.record_key_exchange_group(KeyExchangeGroup::from(group));
 }
 
+/// Map the configured key exchange group names to the rustls groups this build ships, most
+/// preferred first. Pure ML-KEM and unsupported names map to the same errors the startup check
+/// raises, so the transport never panics on a list the config layer let through.
+pub(crate) fn rustls_kx_groups(
+    groups: &[KeyExchangeGroupName],
+) -> Result<Vec<&'static dyn SupportedKxGroup>, KeyExchangeGroupError> {
+    groups
+        .iter()
+        .map(|group| match *group {
+            KeyExchangeGroupName::X25519Mlkem768 => Ok(X25519MLKEM768),
+            KeyExchangeGroupName::X25519 => Ok(X25519),
+            KeyExchangeGroupName::Secp256r1 => Ok(SECP256R1),
+            KeyExchangeGroupName::Secp384r1 => Ok(SECP384R1),
+            KeyExchangeGroupName::SecP384r1Mlkem1024 => {
+                Err(KeyExchangeGroupError::Unsupported(*group))
+            }
+            KeyExchangeGroupName::Mlkem768 | KeyExchangeGroupName::Mlkem1024 => {
+                Err(KeyExchangeGroupError::PureMlKem(*group))
+            }
+        })
+        .collect()
+}
+
 /// Apply the node's key exchange policy to the QUIC transport config: copy the strict switch
 /// from `quic_config` and install the observer that counts every handshake in `metrics`. The
 /// wiring test in `tests/key_exchange.rs` pins both lines, because losing either one would
-/// make strict mode a silent no-op.
+/// make strict mode a silent no-op. The configured group list is installed first; the rebuild
+/// can fail, so this runs before the swarm builder, whose QUIC closure cannot return an error.
+/// The startup validation of the list runs first, so every swarm gets every rule and not only
+/// the rules that `rustls_kx_groups` and rustls enforce.
 pub(crate) fn key_exchange_wiring(
     quic_config: &tn_config::QuicConfig,
     metrics: SwarmMetrics,
-    mut config: libp2p::quic::Config,
-) -> libp2p::quic::Config {
+    config: libp2p::quic::Config,
+) -> Result<libp2p::quic::Config, NetworkError> {
+    quic_config.validate_key_exchange_groups()?;
+    let groups = rustls_kx_groups(&quic_config.key_exchange_groups)?;
+    let mut config = config.with_key_exchange_groups(&groups)?;
     config.require_post_quantum_key_exchange = quic_config.require_post_quantum_key_exchange;
     config.key_exchange_observer =
         Some(std::sync::Arc::new(move |_peer: &PeerId, group: Option<rustls::NamedGroup>| {
             observe_key_exchange(&metrics, group)
         }));
-    config
+    Ok(config)
 }
 
 /// Custom network libp2p behaviour type for Telcoin Network.
@@ -981,18 +1018,26 @@ where
         let metrics = SwarmMetrics::new_for(&network_type).with_capacity(&quic_config, budget);
         let key_exchange_metrics = metrics.clone();
 
+        // The builder's QUIC closure cannot fail, so the list is installed on a config built here
+        // from the same keypair and the builder's stock config is dropped.
+        let transport_config = key_exchange_wiring(
+            &quic_config,
+            key_exchange_metrics,
+            libp2p::quic::Config::new(&keypair),
+        )?;
+
         // create swarm
         let mut swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
-            .with_quic_config(|config| {
-                let mut config = quic_config.apply_to(config);
+            .with_quic_config(|_stock| {
+                let mut config = quic_config.apply_to(transport_config);
                 config.inbound_accept_task = quic_config.inbound_accept_task.spawned_capacity();
                 quic_limits.apply(
                     &mut config,
                     network_config.quic_config().retry_unvalidated_incoming,
                     quic_stats,
                 );
-                key_exchange_wiring(&quic_config, key_exchange_metrics, config)
+                config
             })
             .with_behaviour(|_| behavior)
             .map_err(|_| NetworkError::BuildSwarm)?

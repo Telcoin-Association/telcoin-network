@@ -17,7 +17,7 @@ use tracing::{info, warn};
 pub use trusted::{TrustedNode, TrustedNodeConfigError};
 
 mod quic;
-pub use quic::{InboundAcceptTask, QuicConfig};
+pub use quic::{InboundAcceptTask, KeyExchangeGroupError, KeyExchangeGroupName, QuicConfig};
 #[cfg(test)]
 mod key_exchange_floor;
 
@@ -332,6 +332,11 @@ impl NetworkConfig {
         self.process_budget
             .as_ref()
             .map_or(Ok(()), |budget| budget.validate_swarm_count(swarm_count))
+    }
+
+    /// Reject a key exchange group list this build cannot negotiate, before any swarm is built.
+    pub fn validate_key_exchange_groups(&self) -> Result<(), KeyExchangeGroupError> {
+        self.quic_config.validate_key_exchange_groups()
     }
 
     /// Derive one swarm's resource allocation, or preserve legacy limits when not configured.

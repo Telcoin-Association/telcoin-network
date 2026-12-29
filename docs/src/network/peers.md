@@ -129,10 +129,24 @@ The heartbeat marks a peer still dialing past that bound disconnected, because d
 ## Post-quantum key exchange
 
 The `require_post_quantum_key_exchange` key of the QUIC config, default `false`, refuses every connection whose TLS handshake did not negotiate the `X25519MLKEM768` hybrid key exchange group.
-Each completed handshake counts in `tn_network.key_exchange_negotiated_total` under its `group` label, so watch that counter until every peer reports `X25519MLKEM768` before you enable the key.
+Each completed handshake counts in `tn_network.key_exchange_negotiated_total` under the `group` label of the group it negotiated.
+Under the default list only `X25519MLKEM768` can complete a handshake, so the other series stay at zero; the counter informs the rollout only while the list carries a classical fallback.
 The six `group` series (`X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, `other`, `none`) register at zero when the node starts, so a missing series means a missing scrape, not a quiet group.
 The transport logs the hybrid at `debug` and any other outcome at `warn`, with the peer id.
 A refused handshake fails with `KeyExchangeDowngrade`, and the peer sees a `CONNECTION_CLOSE` with the application error code `0x4b58`.
+The `key_exchange_groups` key of the QUIC config is the list of TLS key exchange groups of the node, most preferred first; default `["X25519MLKEM768"]`.
+The node offers the groups in this order when it dials.
+When it listens, the order of the dialer decides among the groups in the list, so a list with a classical fallback lets any dialer pick the classical group.
+Accepted names: `X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, `SecP384r1MLKEM1024` (rejected at startup until the rustls release that ships it), `MLKEM768` and `MLKEM1024` (always rejected: pure ML-KEM is not offered).
+The node refuses to start on an empty list, a duplicate, an unsupported name, a list with no hybrid group, or a classical name while `require_post_quantum_key_exchange` is true.
+The node logs the effective list and the strict key once at `info` when it starts.
+With the default list a peer that offers no hybrid group fails the TLS handshake itself, in both policy modes, and the counter records nothing for it.
+With the two-entry list `["X25519MLKEM768", "X25519"]`, which the node accepts only while `require_post_quantum_key_exchange` is `false`, a classical-only peer falls back to `X25519`, the handshake completes, and the counter records it.
+Rollout from a list with a classical fallback: watch the counter until no classical series grows, remove the classical entries from `key_exchange_groups` on every node, then set `require_post_quantum_key_exchange` to `true`.
+Do not set the key to `true` while the list carries a classical entry: the node refuses to start.
+With a hybrid-only list TLS already refuses a classical peer, so the key does not change which peers connect.
+The key asserts the policy: startup refuses a list that adds a classical entry again, and the transport refuses a completed handshake whose group is not the hybrid, which a TLS stack change could otherwise let through.
+Issue #1959 keeps the key for the level-5 hybrid.
 
 ## The heartbeat
 

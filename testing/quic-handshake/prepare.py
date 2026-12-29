@@ -13,7 +13,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parent
 HASHES = {
-    "lib.rs": "218c83e5c7f9f93e9ceecfddec999ded50039315588129397925645402842977",
+    "lib.rs": "169fa86991a3e526ecf531ac02d75676a18135eeb638ec583ede5995cbb7faa1",
     "certificate.rs": "cc2235283eaffd86d75b302f568d08045e32b218a8fb9f7da418cc636bec5c0d",
     "verifier.rs": "18f4313e6de34a84153ef9b064dee3df6e5f116663bf2bc32d73d499a63ae860",
 }
@@ -27,21 +27,21 @@ def replace_once(text, old, new):
 
 
 def prepare(source):
-    """Copy only verified published source, leaving the registry untouched."""
+    """Copy only verified source, leaving the registry and the carried crate untouched."""
     manifest = tomllib.loads((source / "Cargo.toml").read_text())
     if (manifest["package"]["name"], manifest["package"]["version"]) != ("libp2p-tls", "0.7.0"):
-        raise ValueError("expected published libp2p-tls 0.7.0")
+        raise ValueError("expected libp2p-tls 0.7.0")
     originals = {}
     for name, digest in HASHES.items():
         data = (source / "src" / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError(f"upstream source hash mismatch: {name}")
+            raise ValueError(f"source hash mismatch: {name}")
         originals[name] = data.decode()
 
     lib = replace_once(originals["lib.rs"], "pub mod certificate;", "pub mod certificate;\npub mod profile;")
     provider = "rustls::crypto::aws_lc_rs::default_provider()"
-    if lib.count(provider) != 2:
-        raise ValueError("expected exactly two provider construction sites")
+    if lib.count(provider) != 3:
+        raise ValueError("expected exactly three provider construction sites")
     lib = lib.replace(provider, "crate::profile::provider()")
 
     cert = replace_once(
@@ -71,7 +71,7 @@ def prepare(source):
         raise ValueError("generated source directory must not be a symlink")
     if destination.exists():
         shutil.rmtree(destination)
-    shutil.copytree(source, destination)
+    shutil.copytree(source, destination, ignore=shutil.ignore_patterns("target"))
     for name, text in {"lib.rs": lib, "certificate.rs": cert, "verifier.rs": verifier}.items():
         (destination / "src" / name).write_text(text)
     shutil.copyfile(ROOT / "profile.rs", destination / "src" / "profile.rs")
@@ -79,11 +79,14 @@ def prepare(source):
 
 
 def download():
-    """Verify the published archive against the node lockfile before extraction."""
+    """Use the carried path crate, or verify the published archive against the node lockfile."""
     lock = tomllib.loads((ROOT.parent.parent / "Cargo.lock").read_text())
     packages = [p for p in lock["package"] if p["name"] == "libp2p-tls"]
     if len(packages) != 1 or packages[0]["version"] != "0.7.0":
         raise ValueError("node no longer resolves libp2p-tls 0.7.0; rebase the instrumentation")
+    if "checksum" not in packages[0]:
+        # A path crate has no lockfile checksum: the node builds the carried patches/libp2p-tls.
+        return prepare(ROOT.parent.parent / "patches" / "libp2p-tls")
     url = "https://static.crates.io/crates/libp2p-tls/libp2p-tls-0.7.0.crate"
     with urllib.request.urlopen(url, timeout=60) as response:
         data = response.read()
@@ -99,7 +102,7 @@ def download():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tls-source", type=Path, help="use cached published source instead of downloading")
+    parser.add_argument("--tls-source", type=Path, help="use this source copy instead of the carried crate or a download")
     args = parser.parse_args()
     if args.tls_source is None:
         download()
