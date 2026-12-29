@@ -104,16 +104,21 @@ enum OwnEpoch {
     /// Store every valid record, the running epoch's included. The startup sync uses this: it
     /// runs before the node sets its mode.
     Request,
-    /// While the node mode is [`NodeMode::CvvActive`], store a served record of the running epoch
-    /// only when the local consensus chain holds the record's final consensus header with the
-    /// same digest (see [`Collection::local_chain`]). Such a record means that the network closed
-    /// the epoch without this node: the node is behind and catches up, and the record lets its own
-    /// late close match the network's. A record whose final consensus is beyond the local chain is
-    /// kept and checked again as the chain advances ([`Fetched::Deferred`]); one whose digest
-    /// differs is refused: a record of the same epoch built by another network with the same
-    /// genesis keys never matches. Only the record collector uses this. A pass still asks peers
-    /// for every epoch: a certified record for the local epoch is how a node finds out that the
-    /// network closed that epoch, so the rule does not use committee membership alone.
+    /// While the node mode is [`NodeMode::CvvActive`], check a served record of the running epoch
+    /// against the local consensus chain (see [`Collection::local_chain`]). Such a record means
+    /// that the network closed the epoch without this node: the node is behind and catches up,
+    /// and the record lets its own late close match the network's. A record whose final consensus
+    /// header the local chain holds with the same digest is stored; one whose digest differs is
+    /// refused: a record of the same epoch built by another network with the same genesis keys
+    /// never matches. A record whose final consensus is beyond the local chain is stored above
+    /// epoch 0, where it must name the record of the previous epoch that this node holds (its
+    /// own, or one validated the same way) as its parent and carry a super-quorum of the committee
+    /// that record hands over to, which a record of another network that shares only the genesis
+    /// keys cannot do (issue #1968); in epoch 0, while the store holds only the dummy anchor, it
+    /// is kept and checked again as the chain advances ([`Fetched::Deferred`]). Only the record
+    /// collector uses this. A pass still asks peers for every epoch: a certified record for the
+    /// local epoch is how a node finds out that the network closed that epoch, so the rule does
+    /// not use committee membership alone.
     VerifyWhileActive,
 }
 
@@ -135,9 +140,10 @@ enum LocalChain {
     },
 }
 
-/// A valid record of the running epoch, with its certificate and the peer that served it, kept
-/// from a pass because the local consensus chain had not reached its final consensus yet (see
-/// [`Fetched::Deferred`]). The next pass checks it again instead of asking a peer.
+/// A valid record of epoch 0 while the store holds only the dummy anchor, with its certificate and
+/// the peer that served it, kept from a pass because the local consensus chain had not reached its
+/// final consensus yet (see [`Fetched::Deferred`]). The next pass checks it again instead of asking
+/// a peer.
 #[derive(Debug)]
 struct PendingRecord {
     /// The epoch of the record.
@@ -162,7 +168,10 @@ impl PendingRecord {
 /// store holds no record.
 ///
 /// This node's own epoch close stores the record of the closed epoch, so the result moves to the
-/// next epoch at once.
+/// next epoch at once. The record collector moves it too when it stores a peer's record of that
+/// epoch before this node closes it. Above epoch 0 it stores such a record while the local chain is
+/// behind, so one pass can move the result several epochs past the epoch this node runs, until the
+/// node leaves to catch up.
 async fn running_epoch(consensus_chain: &ConsensusChain) -> Option<Epoch> {
     if consensus_chain.epochs().contains_dummy_epoch0().await {
         Some(0)
@@ -234,8 +243,9 @@ struct Collection<'m> {
     /// Whether a pass checks a served record of the epoch that this node runs against the local
     /// consensus chain (see [`Collection::local_chain`]).
     own_epoch: OwnEpoch,
-    /// A valid record of the running epoch kept from a pass because the local consensus chain had
-    /// not reached its final consensus (see [`Fetched::Deferred`]); the next pass checks it again.
+    /// A valid record of epoch 0 kept from a pass while the store holds only the dummy anchor,
+    /// because the local consensus chain had not reached its final consensus (see
+    /// [`Fetched::Deferred`]); the next pass checks it again.
     pending: Option<PendingRecord>,
 }
 
@@ -264,7 +274,9 @@ impl<'m> Collection<'m> {
     ///
     /// [`LocalChain::NotChecked`] unless this collection verifies, the node mode is
     /// [`NodeMode::CvvActive`] and `epoch` is the epoch that this node runs ([`running_epoch`]).
-    /// A record below the running epoch is never checked, and a change to
+    /// So a checked `epoch` is 0 only while the store holds just the dummy anchor, the one case
+    /// in which [`store_epoch_record`] keeps a record beyond the local chain instead of storing
+    /// it. A record below the running epoch is never checked, and a change to
     /// [`NodeMode::CvvInactive`] stores a kept record on the next pass. [`retry_gaps`] needs no
     /// check: a gap is an epoch with this node's own stored record, so it is below the running
     /// epoch.
@@ -272,6 +284,9 @@ impl<'m> Collection<'m> {
     /// Limits: the startup sync runs before the node sets its mode, so it stores the record of the
     /// running epoch unchecked, also when a validator restarts in epoch 0. Observers and nodes
     /// that sync from genesis do too. Those cases rely on operators not reusing genesis BLS keys.
+    /// An active validator that the network left two or more epochs behind while it runs epoch 0
+    /// on the dummy anchor never stores record 0, so it stays in epoch 0 until a restart's startup
+    /// sync stores it (issue #1968).
     async fn local_chain(
         &self,
         epoch: Epoch,
@@ -490,8 +505,9 @@ enum Fetched {
         /// The record failed validation on its parent hash.
         parent_mismatch: bool,
     },
-    /// A valid record of the running epoch whose final consensus is beyond the local consensus
-    /// chain (see [`OwnEpoch::VerifyWhileActive`]): not stored yet, carried to the next pass.
+    /// A valid record of epoch 0 whose final consensus is beyond the local consensus chain while
+    /// the store holds only the dummy anchor (see [`OwnEpoch::VerifyWhileActive`]): not stored
+    /// yet, carried to the next pass.
     Deferred(Box<PendingRecord>),
     /// No peer returned a record: the error of [`PrimaryNetworkHandle::request_epoch_cert`].
     Missing(NetworkError),
@@ -704,8 +720,9 @@ fn stop_on_local_failure(e: EpochDbError, epoch: Epoch) -> eyre::Result<()> {
 /// Fails when our own epoch store fails to save or persist, or when a certified record conflicts
 /// with this node's own (see [`stop_on_local_failure`]); a peer's invalid or otherwise refused
 /// record is logged and asked for again on a later pass. Each certified record stored is published
-/// on [`ConsensusBusApp::certified_record_epoch`], so an active validator still running an epoch
-/// the network already closed leaves it to catch up.
+/// on [`ConsensusBusApp::certified_record_epoch`]; a stored record of an epoch after the one an
+/// active validator runs sends it to catch up (`certified_record_closes_running_epoch` in
+/// `tn-node`).
 ///
 /// A pass told by a peer that it holds no certified record of an epoch this node holds as its own
 /// uncertified record goes on to the next epoch (see [`Collection::may_walk_past`]). Once a
@@ -719,10 +736,13 @@ fn stop_on_local_failure(e: EpochDbError, epoch: Epoch) -> eyre::Result<()> {
 /// walk; a failed persist ends it before the publish.
 ///
 /// A pass asks peers for the record of the epoch that this node runs too. While the node mode is
-/// [`NodeMode::CvvActive`] a served record of that epoch is stored only when the local consensus
-/// chain holds its final consensus header (see [`Collection::local_chain`]): a record beyond the
-/// chain is kept in `collection` and checked again by the next pass without a request, and the
-/// pass ends before that epoch with the persist and the publish below; the epoch is not a gap.
+/// [`NodeMode::CvvActive`] a served record of that epoch is refused when the local consensus chain
+/// holds another header at its final consensus number (see [`Collection::local_chain`]). A record
+/// beyond the chain is stored above epoch 0 and the pass goes on to the next epoch, so a validator
+/// that the network left two or more epochs behind stores that epoch's record too and leaves to
+/// catch up (issue #1968). In epoch 0, while the store holds only the dummy anchor, it is kept in
+/// `collection` and checked again by the next pass without a request; the pass ends there with the
+/// persist below and returns epoch 0 as its cursor, and the epoch is not a gap.
 async fn collect_epoch_records(
     last_epoch: Epoch,
     consensus_chain: &ConsensusChain,
@@ -824,10 +844,10 @@ async fn collect_epoch_records(
                 break;
             }
             Fetched::Deferred(pending) => {
-                // the running epoch's record is beyond the local chain: keep it for the next pass
-                // (the collector wakes when the chain advances) and end the pass at the epoch, as
-                // on a peer's answer; the cursor stays, so the next pass meets the kept record
-                // first, and the epoch is not a gap
+                // the store holds only the dummy anchor and the record of epoch 0 is beyond the
+                // local chain: keep it for the next pass (the collector wakes when the chain
+                // advances) and end the pass at the epoch, as on a peer's answer; the cursor stays,
+                // so the next pass meets the kept record first, and the epoch is not a gap
                 collection.pending = Some(*pending);
                 definitive = true;
                 deferred = true;
@@ -916,8 +936,17 @@ async fn store_epoch_record(
     // accepted under weaker rules on one path than the other.
     match consensus_chain.epochs().validate_downloaded_record(epoch, &epoch_rec, &cert).await {
         EpochRecordValidation::Valid => {
-            match collection.local_chain(epoch, &epoch_rec, consensus_bus, consensus_chain).await {
-                LocalChain::Beyond => {
+            let local_chain =
+                collection.local_chain(epoch, &epoch_rec, consensus_bus, consensus_chain).await;
+            match local_chain {
+                // a checked epoch 0 means the store holds only the dummy anchor (see
+                // `running_epoch`), the one anchor that a record of another network that shares
+                // only the genesis keys validates against (issue #1880); above epoch 0 a valid
+                // record names the record of the previous epoch that this node holds (its own, or
+                // one validated the same way) as its parent and is certified by the committee that
+                // record hands over to, so one beyond the local chain is stored below
+                // (issue #1968)
+                LocalChain::Beyond if epoch == 0 => {
                     let number = epoch_rec.final_consensus.number;
                     info!(
                         target: "epoch-manager",
@@ -941,7 +970,15 @@ async fn store_epoch_record(
                     );
                     Ok(Fetched::Refused { parent_mismatch: false })
                 }
-                LocalChain::NotChecked | LocalChain::Matches => {
+                LocalChain::NotChecked | LocalChain::Matches | LocalChain::Beyond => {
+                    if local_chain == LocalChain::Beyond {
+                        let number = epoch_rec.final_consensus.number;
+                        info!(
+                            target: "epoch-manager",
+                            %peer,
+                            "the network closed epoch {epoch} without this node: storing its record from a peer although the local consensus chain has not reached its final consensus {number}",
+                        );
+                    }
                     let epoch_hash = epoch_rec.digest();
                     // Capture final_consensus before save consumes epoch_rec.
                     let final_consensus = epoch_rec.final_consensus;
@@ -1118,9 +1155,9 @@ pub async fn spawn_epoch_record_collector(
 ///
 /// The collector's [`Collection`] checks a served record of the epoch that this node runs against
 /// the local consensus chain while the node mode is [`NodeMode::CvvActive`] (see
-/// [`Collection::local_chain`]). A record kept because the chain had not reached its final
-/// consensus is checked again on the next pass, so the collector also wakes when the last saved
-/// consensus header changes.
+/// [`Collection::local_chain`]). A record 0 kept because the chain had not reached its final
+/// consensus (which happens only while the store holds just the dummy anchor) is checked again on
+/// the next pass, so the collector also wakes when the last saved consensus header changes.
 async fn spawn_epoch_record_collector_with(
     consensus_chain: ConsensusChain,
     primary_handle: PrimaryNetworkHandle,
@@ -1455,11 +1492,13 @@ mod tests {
 
     /// The consensus number of the header that closes epoch 0 in the held-member tests: the first
     /// after genesis, since the pack takes consensus outputs in order.
+    /// In the tests above epoch 0 it is the one header that the local chain reaches.
     const FINAL_CONSENSUS: u64 = 1;
 
     /// The held member of issue #1880: an active validator that runs epoch 0 on the dummy anchor
     /// for the genesis keys while a super-quorum of those keys already certified a record 0 that
     /// closes at consensus header [`FINAL_CONSENSUS`], which this node did not execute yet.
+    /// [`HeldMember::in_epoch1`] builds one that runs epoch 1 instead (issue #1968).
     struct HeldMember {
         fixture: CommitteeFixture<MemDatabase>,
         _temp_dir: tempfile::TempDir,
@@ -1470,17 +1509,11 @@ mod tests {
     impl HeldMember {
         /// A held member in [`NodeMode::CvvActive`] with only the dummy anchor of epoch 0.
         async fn new() -> Self {
-            let fixture = CommitteeFixture::builder(MemDatabase::default)
-                .committee_size(NonZeroUsize::new(5).expect("5 > 0"))
-                .build();
+            let member = Self::active(0).await;
             let keys: Vec<BlsPublicKey> =
-                fixture.authorities().map(|a| a.primary_public_key()).collect();
-            let temp_dir = tempfile::TempDir::new().expect("temp dir");
-            let consensus_chain =
-                ConsensusChain::new_for_test(temp_dir.path().to_owned(), fixture.committee())
-                    .await
-                    .expect("consensus chain");
-            consensus_chain
+                member.fixture.authorities().map(|a| a.primary_public_key()).collect();
+            member
+                .consensus_chain
                 .epochs()
                 .save_dummy_epoch0(EpochRecord {
                     epoch: 0,
@@ -1490,9 +1523,58 @@ mod tests {
                 })
                 .await
                 .expect("save dummy epoch 0");
+            member
+        }
+
+        /// A member of a five-key committee in [`NodeMode::CvvActive`] whose local consensus chain
+        /// runs `epoch`, with an empty epoch store.
+        async fn active(epoch: Epoch) -> Self {
+            let fixture = CommitteeFixture::builder(MemDatabase::default)
+                .committee_size(NonZeroUsize::new(5).expect("5 > 0"))
+                .epoch(epoch)
+                .build();
+            let temp_dir = tempfile::TempDir::new().expect("temp dir");
+            let consensus_chain =
+                ConsensusChain::new_for_test(temp_dir.path().to_owned(), fixture.committee())
+                    .await
+                    .expect("consensus chain");
             let consensus_bus = ConsensusBus::new();
             consensus_bus.app().node_mode().send_replace(NodeMode::CvvActive);
             Self { fixture, _temp_dir: temp_dir, consensus_chain, consensus_bus }
+        }
+
+        /// A member in [`NodeMode::CvvActive`] that stores the certified record 0 and so runs
+        /// epoch 1 without the dummy anchor (issue #1968), with the network's certified records
+        /// `0..=finals.len()`: chained from that record 0 under the fixture's committee, record
+        /// `e` closing at `finals[e - 1]`, each certified by a super-quorum of that committee.
+        async fn in_epoch1(
+            finals: &[ConsensusNumHash],
+        ) -> (Self, Vec<(EpochRecord, EpochCertificate)>) {
+            let member = Self::active(1).await;
+            let auths: Vec<_> = member.fixture.authorities().collect();
+            let keys: Vec<BlsPublicKey> = auths.iter().map(|a| a.primary_public_key()).collect();
+            let signers: Vec<&BlsKeypair> = auths.iter().map(|a| a.keypair()).collect();
+            let mut records: Vec<(EpochRecord, EpochCertificate)> = Vec::new();
+            for (epoch, final_consensus) in (0..)
+                .zip(std::iter::once(ConsensusNumHash::default()).chain(finals.iter().copied()))
+            {
+                let record = EpochRecord {
+                    epoch,
+                    committee: keys.clone(),
+                    next_committee: keys.clone(),
+                    parent_hash: records
+                        .last()
+                        .map(|(record, _)| record.digest())
+                        .unwrap_or_default(),
+                    final_consensus,
+                    ..Default::default()
+                };
+                let cert = make_cert(&record, &signers, &[0, 1, 2, 3]);
+                records.push((record, cert));
+            }
+            let (rec0, cert0) = records.first().cloned().expect("record 0");
+            member.consensus_chain.epochs().save(rec0, cert0).await.expect("save record 0");
+            (member, records)
         }
 
         /// A record 0 that a super-quorum of the genesis keys certified, closing at consensus
@@ -1550,7 +1632,7 @@ mod tests {
         }
 
         /// Save `sub_dag` as consensus output [`FINAL_CONSENSUS`] and publish `header` as the
-        /// last saved header: the local chain reaches the record's final consensus.
+        /// last saved header: the local chain reaches [`FINAL_CONSENSUS`].
         async fn reach(&self, header: ConsensusHeader, sub_dag: CommittedSubDag) {
             self.consensus_chain.write_subdag_for_test(FINAL_CONSENSUS, sub_dag).await;
             self.consensus_bus.app().last_consensus_header().send_replace(Some(header));
@@ -1575,9 +1657,14 @@ mod tests {
 
         /// Record 0 as stored, with whether a certificate is stored with it.
         async fn stored(&self) -> Option<(EpochRecord, bool)> {
+            self.stored_at(0).await
+        }
+
+        /// Record `epoch` as stored, with whether a certificate is stored with it.
+        async fn stored_at(&self, epoch: Epoch) -> Option<(EpochRecord, bool)> {
             self.consensus_chain
                 .epochs()
-                .get_epoch_by_number(0)
+                .get_epoch_by_number(epoch)
                 .await
                 .map(|(record, certificate)| (record, certificate.is_some()))
         }
@@ -1686,6 +1773,146 @@ mod tests {
         );
         assert_eq!(member.certified(), Some(0), "the certified record is published");
         assert!(collection.pending.is_none(), "nothing is kept any more");
+    }
+
+    /// An active validator that the network left two epochs behind stores served records of the
+    /// epoch that it runs and of the next one, although the local consensus chain has not reached
+    /// their final consensus (issue #1968). Above epoch 0 a valid record names the record of the
+    /// previous epoch that this node holds as its parent and is certified by the committee that
+    /// record hands over to (record 0 for record 1, then the record 1 just stored for record 2),
+    /// so it is not kept back as at epoch 0 (issue #1880), and the stored record of the next
+    /// epoch is what sends the node to catch up
+    /// (`certified_record_closes_running_epoch` in `tn-node`).
+    #[tokio::test]
+    async fn test_collect_epoch_records_stores_running_epoch_record_beyond_local_chain_above_epoch_0(
+    ) {
+        let (member, records) = HeldMember::in_epoch1(&[
+            ConsensusNumHash::new(FINAL_CONSENSUS + 1, ConsensusHeaderDigest::from([1; 32])),
+            ConsensusNumHash::new(FINAL_CONSENSUS + 2, ConsensusHeaderDigest::from([2; 32])),
+        ])
+        .await;
+        let (header, sub_dag) = member.local_header();
+        member.reach(header, sub_dag).await;
+        let peer = records[0].0.committee[0];
+        let handle = mock_epoch_record_network(served(&records, &[1, 2]), peer, 1);
+        let mut collection = Collection::for_collector(&STATE_SYNC_METRICS);
+
+        let collected = member.pass(&handle, &mut collection).await;
+        assert_eq!(
+            (member.certified(), collection.pending.as_ref().map(|pending| pending.epoch)),
+            (Some(2), None),
+            "the certified record 2 is published and nothing is kept for the next pass"
+        );
+        assert_eq!(
+            collected,
+            CollectedPass { epoch: 2, definitive: true },
+            "the pass ends at record 2, on the peer's answer that it holds no record 3"
+        );
+        for (record, _) in &records[1..] {
+            assert_eq!(
+                member.stored_at(record.epoch).await,
+                Some((record.clone(), true)),
+                "record {} is stored with its certificate",
+                record.epoch
+            );
+        }
+    }
+
+    /// Above epoch 0 an active validator still refuses a served record of the epoch that it runs
+    /// when the local consensus chain holds another header at the record's final consensus number
+    /// (issue #1968 changes only a record beyond the local chain): nothing is stored for the epoch,
+    /// nothing is kept and nothing is published. An observer stores the same record, so the record
+    /// is valid and the refusal comes from the local chain.
+    #[tokio::test]
+    async fn test_collect_epoch_records_refuses_running_epoch_record_off_local_chain_above_epoch_0()
+    {
+        let (member, records) = HeldMember::in_epoch1(&[ConsensusNumHash::new(
+            FINAL_CONSENSUS,
+            ConsensusHeaderDigest::from([9; 32]),
+        )])
+        .await;
+        let (header, sub_dag) = member.local_header();
+        member.reach(header, sub_dag).await;
+        let peer = records[0].0.committee[0];
+        let handle = mock_epoch_record_network(served(&records, &[1]), peer, 1);
+        let mut collection = Collection::for_collector(&STATE_SYNC_METRICS);
+
+        let collected = member.pass(&handle, &mut collection).await;
+        assert_eq!(
+            collected,
+            CollectedPass { epoch: 0, definitive: true },
+            "the pass ends before the running epoch"
+        );
+        assert_eq!(member.stored_at(1).await, None, "nothing is stored for the running epoch");
+        assert!(collection.pending.is_none(), "a refused record is not kept");
+        assert_eq!(member.certified(), None, "no certified record is published");
+
+        // An observer stores the served record without the check.
+        member.consensus_bus.app().node_mode().send_replace(NodeMode::Observer);
+        member.pass(&handle, &mut collection).await;
+        assert_eq!(
+            member.stored_at(1).await,
+            Some((records[1].0.clone(), true)),
+            "an observer stores the certified record 1"
+        );
+    }
+
+    /// An active validator at running epoch 2, which holds the certified record 0 and its own
+    /// uncertified record 1, walks past epoch 1 when a peer holds no certificate for it, and
+    /// stores the served records 2 and 3 although the local consensus chain has not reached their
+    /// final consensus (issue #1968): the walk lands, epoch 1 is an open gap, and the stored record
+    /// 3 is published.
+    #[tokio::test]
+    async fn test_collect_epoch_records_walk_lands_on_running_epoch_record_beyond_local_chain() {
+        // record 1 closes at the local header; no check reads its digest, as it is below the
+        // running epoch
+        let (member, records) = HeldMember::in_epoch1(&[
+            ConsensusNumHash::new(FINAL_CONSENSUS, ConsensusHeaderDigest::default()),
+            ConsensusNumHash::new(FINAL_CONSENSUS + 1, ConsensusHeaderDigest::from([2; 32])),
+            ConsensusNumHash::new(FINAL_CONSENSUS + 2, ConsensusHeaderDigest::from([3; 32])),
+        ])
+        .await;
+        let (header, sub_dag) = member.local_header();
+        member.reach(header, sub_dag).await;
+        member
+            .consensus_chain
+            .epochs()
+            .save_record(records[1].0.clone())
+            .await
+            .expect("save own record 1");
+        let peer = records[0].0.committee[0];
+        let handle = mock_epoch_record_network(served(&records, &[2, 3]), peer, 1);
+        let mut collection = Collection::for_collector(&STATE_SYNC_METRICS);
+
+        let collected = member.pass(&handle, &mut collection).await;
+        assert_eq!(
+            (
+                member.certified(),
+                collection.pending.as_ref().map(|pending| pending.epoch),
+                collection.gaps.clone(),
+                collection.unlanded_walk.is_none(),
+            ),
+            (Some(3), None, BTreeSet::from([1]), true),
+            "record 3 is published, nothing is kept, epoch 1 is a gap and the walk landed"
+        );
+        assert_eq!(
+            collected,
+            CollectedPass { epoch: 3, definitive: true },
+            "the pass ends at record 3, on the peer's answer that it holds no record 4"
+        );
+        assert_eq!(
+            member.stored_at(1).await,
+            Some((records[1].0.clone(), false)),
+            "this node's own record 1 stays without a certificate"
+        );
+        for (record, _) in &records[2..] {
+            assert_eq!(
+                member.stored_at(record.epoch).await,
+                Some((record.clone(), true)),
+                "record {} is stored with its certificate",
+                record.epoch
+            );
+        }
     }
 
     /// A certified record from peers that conflicts with our own uncertified record is refused by
