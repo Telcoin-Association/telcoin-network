@@ -55,8 +55,9 @@
 //! - An endpoint over a limit is not a dead one. HTTP 429 and 503 are what a gateway in front of a
 //!   validator answers while it is over a rate limit or a capacity limit, some of which every
 //!   client of that gateway shares, so other clients' traffic can cause them. Such an endpoint is
-//!   paused ([`BUSY_PAUSE`], growing to [`BUSY_PAUSE_CAP`]) rather than demoted, and while it is
-//!   paused it still counts as a validator that could not judge the transaction.
+//!   paused ([`BUSY_PAUSE`], growing to [`BUSY_PAUSE_CAP`], or the longer `Retry-After` it sends)
+//!   rather than demoted, and while it is paused it still counts as a validator that could not
+//!   judge the transaction.
 //!
 //! [`submit_txn_if_mine`]: tn_types::BatchValidation::submit_txn_if_mine
 
@@ -236,6 +237,16 @@ const BUSY_PAUSE: Duration = Duration::from_secs(1);
 /// the endpoint skipped: every walk that skips it counts, and a batch that met it busy once skips
 /// it to the batch's end ([`SkippedEndpoints`]).
 const BUSY_PAUSE_CAP: Duration = Duration::from_secs(4);
+
+/// The longest pause an endpoint can ask for with the `Retry-After` header of its HTTP 429 or 503
+/// answer. A header that asks for less than the pause it would get anyway changes nothing.
+///
+/// A rate limiter in front of a validator may refuse for longer than [`BUSY_PAUSE_CAP`], and may
+/// count each refused request against its client, so asking again sooner gains nothing. Such an
+/// endpoint can outlast the walks of a lone rejection, as it would if it were asked and refused on
+/// each of them. The header is the endpoint's own choice, so it holds the endpoint out no longer
+/// than a failed send does.
+const RETRY_AFTER_CAP: Duration = UNREACHABLE_COOLDOWN;
 
 /// How long a forward task waits after its start before its first requeue.
 ///
@@ -512,8 +523,9 @@ struct EndpointCache {
     /// Unlike an entry in `unreachable`, a paused endpoint stays in
     /// [`WorkerRpcForwarder::cached_providers`], so a walk counts it as a validator that could not
     /// judge the transaction. Shared by every forward task, so one busy answer holds them all
-    /// back. An entry outlives its pause by [`BUSY_PAUSE_CAP`], so a further busy answer extends
-    /// the series, and is evicted then or once the endpoint is no longer advertised.
+    /// back. An entry outlives its pause by [`FORWARD_SEND_TIMEOUT`], so a further busy answer
+    /// extends the series and every send from before the pause ends while the entry is there. It
+    /// is evicted then, or once the endpoint is no longer advertised.
     busy: BTreeMap<String, BusyPause>,
 }
 
@@ -578,28 +590,38 @@ impl EndpointCache {
         self.busy.get(endpoint).is_some_and(|pause| Instant::now() < pause.until)
     }
 
-    /// Pause `endpoint` after an HTTP 429 or 503 answer: for [`BUSY_PAUSE`], or for twice its last
-    /// pause, up to [`BUSY_PAUSE_CAP`], when it answered the same after that one. Answers to sends
-    /// that were already under way when a pause began belong to that pause and change nothing.
-    fn pause_endpoint(&mut self, endpoint: &str) {
-        if self.is_paused(endpoint) {
+    /// Whether a send to `endpoint` that began at `sent` was already under way when the endpoint's
+    /// last pause began. Nothing is sent during a pause, so that is any send from before its end.
+    ///
+    /// How such a send ends says nothing about the endpoint after the pause, however late it does:
+    /// a gateway at its capacity refuses at once and serves what it admitted later.
+    fn sent_before_pause(&self, endpoint: &str, sent: Instant) -> bool {
+        self.busy.get(endpoint).is_some_and(|pause| sent < pause.until)
+    }
+
+    /// Pause `endpoint` after an HTTP 429 or 503 answer to a send that began at `sent`: for
+    /// [`BUSY_PAUSE`], or for twice its last pause, up to [`BUSY_PAUSE_CAP`], when it answered the
+    /// same after that one. A `retry_after` that asks for longer is granted up to
+    /// [`RETRY_AFTER_CAP`]. The answer to a send from before the last pause belongs to that pause
+    /// and changes nothing ([`Self::sent_before_pause`]).
+    fn pause_endpoint(&mut self, endpoint: &str, sent: Instant, retry_after: Option<Duration>) {
+        if self.sent_before_pause(endpoint, sent) {
             return;
         }
-        let length = self
+        let own = self
             .busy
             .get(endpoint)
             .map_or(BUSY_PAUSE, |last| last.length.saturating_mul(2).min(BUSY_PAUSE_CAP));
+        let length = retry_after.map_or(own, |asked| asked.min(RETRY_AFTER_CAP).max(own));
         self.busy.insert(endpoint.to_owned(), BusyPause { until: Instant::now() + length, length });
         ForwarderMetrics::record_endpoint_paused();
         self.publish_coverage();
     }
 
-    /// End `endpoint`'s series of pauses after any answer that is not HTTP 429 or 503. A pause that
-    /// is still running stays: nothing is sent during one, so the answer is to an earlier send. A
-    /// gateway at its capacity refuses at once and serves what it admitted later, so without this
-    /// each such late answer would cut the pause short.
-    fn resume_endpoint(&mut self, endpoint: &str) {
-        if !self.is_paused(endpoint) && self.busy.remove(endpoint).is_some() {
+    /// End `endpoint`'s series of pauses after any answer that is not HTTP 429 or 503 to a send
+    /// that began at `sent`, unless that was before the last pause ([`Self::sent_before_pause`]).
+    fn resume_endpoint(&mut self, endpoint: &str, sent: Instant) {
+        if !self.sent_before_pause(endpoint, sent) && self.busy.remove(endpoint).is_some() {
             self.publish_coverage();
         }
     }
@@ -742,7 +764,7 @@ impl WorkerRpcForwarder {
             advertised.contains(url) && demoted.elapsed() < UNREACHABLE_COOLDOWN
         });
         cache.busy.retain(|url, pause| {
-            advertised.contains(url) && pause.until.elapsed() < BUSY_PAUSE_CAP
+            advertised.contains(url) && pause.until.elapsed() < FORWARD_SEND_TIMEOUT
         });
         let providers = validator_rpcs
             .iter()
@@ -1360,7 +1382,8 @@ fn owning_validator(
 /// later delivery through the same endpoint lifts a demotion this batch recorded. An endpoint that
 /// answers that it is over a limit ([`Disposition::Busy`]) is paused in `cache` instead: this
 /// batch asks it nothing more and other batches ask it nothing until the pause ends, and each walk
-/// that passes over it counts it as a validator that could not judge the transaction.
+/// that passes over it counts it as a validator that could not judge the transaction. A send that
+/// times out after the endpoint gave another send that answer counts as the same answer.
 async fn walk_fallback_chain(
     tx: &[u8],
     ordered: impl Iterator<Item = BlsPublicKey>,
@@ -1397,24 +1420,36 @@ async fn walk_fallback_chain(
                 if lock(skipped).skip_busy(endpoint, paused) {
                     return Ok((hold_unjudged(pending_verdict, held), true));
                 }
+                // Taken after the pause was checked, so a send that begins once a pause is over
+                // never counts as one from before it.
+                let sent = Instant::now();
                 // Bound each validator's round-trip: an endpoint that accepts the connection but
                 // never answers must not stall the whole fallback chain.
                 let disposition = timeout(FORWARD_SEND_TIMEOUT, provider.send_raw_transaction(tx))
                     .await
                     .map_or_else(
-                        |_elapsed| Disposition::Unreachable("send timed out".to_string()),
+                        |_elapsed| {
+                            let reason = "send timed out".to_string();
+                            // It has answered another send since this one began, that it is over a
+                            // limit: this one waited there too long, and the endpoint is not dead.
+                            if lock(cache).sent_before_pause(endpoint, sent) {
+                                Disposition::Busy { reason, retry_after: None }
+                            } else {
+                                Disposition::Unreachable(reason)
+                            }
+                        },
                         |res| res.err().map_or(Disposition::Delivered, classify_error),
                     );
                 match disposition {
-                    Disposition::Busy(_) => {
-                        lock(cache).pause_endpoint(endpoint);
+                    Disposition::Busy { retry_after, .. } => {
+                        lock(cache).pause_endpoint(endpoint, sent, retry_after);
                         lock(skipped).skip_busy(endpoint, true);
                     }
                     Disposition::Delivered
                     | Disposition::Rejected(_)
                     | Disposition::TryNext(_)
                     | Disposition::Unjudged(_)
-                    | Disposition::Unreachable(_) => lock(cache).resume_endpoint(endpoint),
+                    | Disposition::Unreachable(_) => lock(cache).resume_endpoint(endpoint, sent),
                 }
 
                 match disposition {
@@ -1491,7 +1526,7 @@ async fn walk_fallback_chain(
                     // worker, over a limit): reachable, so not demoted, and the transaction's fate
                     // is unknown here; try the next validator. A held rejection can no longer stand
                     // alone, since this validator might have accepted the transaction.
-                    Disposition::Unjudged(reason) | Disposition::Busy(reason) => {
+                    Disposition::Unjudged(reason) | Disposition::Busy { reason, .. } => {
                         debug!(
                             target: "worker::forward",
                             reason = %reason,
@@ -1657,8 +1692,14 @@ enum Disposition {
     Unjudged(String),
     /// This endpoint answered HTTP 429 or 503: it is over a limit, or has nothing ready behind
     /// it, and sent the transaction nowhere. It counts as [`Self::Unjudged`] does, and the
-    /// endpoint is paused ([`BUSY_PAUSE`]) rather than demoted.
-    Busy(String),
+    /// endpoint is paused ([`BUSY_PAUSE`]) rather than demoted. Also a send that timed out after
+    /// the endpoint gave another send that answer.
+    Busy {
+        /// The bounded reason, for the logs.
+        reason: String,
+        /// How long the endpoint asked to be left alone (`Retry-After`), if it did.
+        retry_after: Option<Duration>,
+    },
     /// This endpoint produced no JSON-RPC verdict (send timeout, transport failure, or a
     /// response that carries none). The transaction may still be accepted by another
     /// validator, and the endpoint is demoted from admission for [`UNREACHABLE_COOLDOWN`]
@@ -1713,9 +1754,9 @@ impl CappedHttp {
     /// Follows the stock reqwest transport step for step - post the request, read the body, map
     /// non-success statuses to HTTP errors that carry it as text, then deserialize - except that
     /// the body arrives through [`collect_capped`], and that a busy answer ([`is_busy_status`])
-    /// returns before its body is read. A JSON-RPC error in an error-status body is not a verdict:
-    /// [`classify_error`] goes by the status alone, since a gateway's own error codes overlap the
-    /// codes a validator uses.
+    /// returns as a [`BusyAnswer`] before its body is read. A JSON-RPC error in an error-status
+    /// body is not a verdict: [`classify_error`] goes by the status alone, since a gateway's
+    /// own error codes overlap the codes a validator uses.
     ///
     /// Reading a busy answer's body could fail after the status is known (an error page over the
     /// cap, a body that stalls or breaks off), and that failure would replace the status and
@@ -1732,7 +1773,13 @@ impl CappedHttp {
             .map_err(TransportErrorKind::custom)?;
         let status = resp.status();
         if is_busy_status(status.as_u16()) {
-            return Err(TransportErrorKind::http_error(status.as_u16(), "(not read)".to_string()));
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_retry_after);
+            let busy = BusyAnswer { status: status.as_u16(), retry_after };
+            return Err(TransportErrorKind::custom(busy));
         }
         let chunks = futures::stream::try_unfold(resp, |mut resp| async move {
             resp.chunk().await.map(|next| next.map(|bytes| (bytes.to_vec(), resp)))
@@ -1813,6 +1860,23 @@ const fn is_busy_status(status: u16) -> bool {
     matches!(status, 429 | 503)
 }
 
+/// The transport error for an answer whose status says that the endpoint is over a limit
+/// ([`is_busy_status`]). Its own type, since alloy's HTTP error has no room for a header.
+#[derive(Debug, thiserror::Error)]
+#[error("HTTP status {status}, body not read")]
+struct BusyAnswer {
+    /// The HTTP status.
+    status: u16,
+    /// The wait its `Retry-After` header asks for.
+    retry_after: Option<Duration>,
+}
+
+/// The wait a `Retry-After` header asks for when it is a number of seconds. The header's other
+/// form, a date, counts as no header: the clocks of the two sides may differ.
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    value.trim().parse().ok().map(Duration::from_secs)
+}
+
 /// Clamp one remote-controlled reason string to [`MAX_REASON_BYTES`].
 ///
 /// The cut lands on a `char` boundary at or below the cap, and a clamped reason says how much
@@ -1848,15 +1912,21 @@ fn classify_error(err: RpcError<TransportErrorKind>) -> Disposition {
         // the endpoint, so try the next validator without demoting this one.
         RpcError::SerError(err) => Disposition::TryNext(clamp_reason(err.to_string())),
         RpcError::LocalUsageError(err) => Disposition::TryNext(clamp_reason(err.to_string())),
-        // The endpoint answered that it cannot take the request now. The status decides, not the
-        // body: a gateway with no worker ready answers 503 with `-32000`, reth's code for a
-        // considered rejection.
-        RpcError::Transport(TransportErrorKind::HttpError(err)) if is_busy_status(err.status) => {
-            Disposition::Busy(clamp_reason(err.to_string()))
+        RpcError::Transport(err) => {
+            match err.as_custom().and_then(|err| err.downcast_ref::<BusyAnswer>()) {
+                // The endpoint answered that it cannot take the request now. The status decides,
+                // not the body: a gateway with no worker ready answers 503 with `-32000`, reth's
+                // code for a considered rejection.
+                Some(busy) => Disposition::Busy {
+                    reason: clamp_reason(busy.to_string()),
+                    retry_after: busy.retry_after,
+                },
+                // No usable verdict from the remote side: a transport failure, a response that
+                // does not parse, an empty response, or a capability the endpoint lacks. All
+                // demote, as the arms below do.
+                None => Disposition::Unreachable(clamp_reason(err.to_string())),
+            }
         }
-        // No usable verdict from the remote side: a transport failure, a response that does
-        // not parse, an empty response, or a capability the endpoint lacks. All demote.
-        RpcError::Transport(err) => Disposition::Unreachable(clamp_reason(err.to_string())),
         RpcError::DeserError { err, .. } => Disposition::Unreachable(clamp_reason(err.to_string())),
         RpcError::NullResp => Disposition::Unreachable("null response".to_string()),
         RpcError::UnsupportedFeature(feature) => {
@@ -1992,11 +2062,11 @@ mod tests {
             forwarder.observe_submit_coverage(0, &members, &advertised, &advertised);
             refresh();
             assert_eq!(gauge("tn_worker_submit_usable_members", "worker-0"), Some(2.0));
-            lock(&forwarder.cache).pause_endpoint(second.http.as_str());
+            lock(&forwarder.cache).pause_endpoint(second.http.as_str(), Instant::now(), None);
             refresh();
             assert_eq!(gauge("tn_worker_submit_usable_members", "worker-0"), Some(1.0));
             lock(&forwarder.cache).busy.values_mut().for_each(|pause| pause.until = Instant::now());
-            lock(&forwarder.cache).resume_endpoint(second.http.as_str());
+            lock(&forwarder.cache).resume_endpoint(second.http.as_str(), Instant::now());
             refresh();
             assert_eq!(gauge("tn_worker_submit_usable_members", "worker-0"), Some(2.0));
             let advertised = [(member, rpc.clone()), (missing, rpc.clone()), (refused, rpc)];
@@ -2050,7 +2120,7 @@ mod tests {
             Disposition::Delivered
             | Disposition::TryNext(_)
             | Disposition::Unjudged(_)
-            | Disposition::Busy(_)
+            | Disposition::Busy { .. }
             | Disposition::Unreachable(_) => String::new(),
         };
         assert!(!reason.is_empty());
@@ -2067,36 +2137,68 @@ mod tests {
             | Disposition::Rejected(_)
             | Disposition::TryNext(_)
             | Disposition::Unjudged(_)
-            | Disposition::Busy(_) => String::new(),
+            | Disposition::Busy { .. } => String::new(),
         };
         assert!(!reason.is_empty());
         assert!(reason.len() <= MAX_REASON_BYTES + 64, "reason kept {} bytes", reason.len());
     }
 
+    /// What the walk makes of one HTTP answer with this status line, further header lines and
+    /// body.
+    async fn disposition_of(status: &str, body: &str) -> eyre::Result<Disposition> {
+        let url = serve_one_response(http_response(status, body)).await?;
+        let outcome = capped_provider(url).get_block_number().await;
+        Ok(outcome.map_or_else(classify_error, |_| Disposition::Delivered))
+    }
+
     /// HTTP 429 and 503 mean busy whatever the body says; every other HTTP error stays a failure
     /// to reach the validator, whose own answers all carry status 200.
-    #[test]
-    fn classify_error_reads_busy_from_the_status_alone() {
+    #[tokio::test]
+    async fn only_the_status_makes_an_answer_busy() -> eyre::Result<()> {
         let body = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"no upstream"}}"#;
-        for status in [429, 503] {
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
             for body in [body, "", "plain text"] {
-                let disposition =
-                    classify_error(TransportErrorKind::http_error(status, body.into()));
-                assert!(matches!(disposition, Disposition::Busy(_)), "{status}: {disposition:?}");
+                let disposition = disposition_of(status, body).await?;
+                assert!(
+                    matches!(disposition, Disposition::Busy { retry_after: None, .. }),
+                    "{status}: {disposition:?}"
+                );
             }
         }
-        for status in [400, 403, 404, 413, 500, 502, 504] {
-            let disposition = classify_error(TransportErrorKind::http_error(status, body.into()));
+        for status in ["400 A", "403 A", "404 A", "413 A", "500 A", "502 A", "504 A"] {
+            let disposition = disposition_of(status, body).await?;
             assert!(
                 matches!(disposition, Disposition::Unreachable(_)),
                 "{status}: {disposition:?}"
             );
         }
-        let huge = classify_error(TransportErrorKind::http_error(429, "x".repeat(1024 * 1024)));
-        assert!(
-            matches!(&huge, Disposition::Busy(reason) if reason.len() <= MAX_REASON_BYTES + 64),
-            "the reason must stay bounded"
-        );
+        Ok(())
+    }
+
+    /// The wait a busy answer asks for reaches the walk when it is a number of seconds. A date, or
+    /// anything else, counts as no header.
+    #[tokio::test]
+    async fn a_busy_answer_carries_its_retry_after() -> eyre::Result<()> {
+        for (header, seconds) in [
+            ("retry-after: 1", Some(1)),
+            ("Retry-After:  60 ", Some(60)),
+            ("retry-after: 0", Some(0)),
+            ("retry-after: Wed, 21 Oct 2026 07:28:00 GMT", None),
+            ("retry-after: -1", None),
+            ("retry-after: 99999999999999999999999", None),
+            ("retry-after:", None),
+            ("x-other: 7", None),
+        ] {
+            for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+                let disposition = disposition_of(&format!("{status}\r\n{header}"), "").await?;
+                let asked = seconds.map(Duration::from_secs);
+                assert!(
+                    matches!(disposition, Disposition::Busy { retry_after, .. } if retry_after == asked),
+                    "{status} {header}: {disposition:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Chunks up to the cap accumulate; the first chunk that would push past it aborts.
@@ -3135,7 +3237,7 @@ mod tests {
         let (keys, providers) = scripted_chain(&endpoints)?;
         let (paused, _) = providers.get(&keys[0]).ok_or_else(|| eyre::eyre!("no provider"))?;
         let cache = Mutex::new(EndpointCache::default());
-        cache.lock().unwrap_or_else(|p| p.into_inner()).pause_endpoint(paused);
+        lock(&cache).pause_endpoint(paused, Instant::now(), None);
         let walk = |order: Vec<BlsPublicKey>| {
             let (cache, providers) = (&cache, &providers);
             async move {
@@ -3174,35 +3276,184 @@ mod tests {
         Ok(())
     }
 
-    /// Each busy answer after a pause doubles the next pause up to the cap; answers inside a pause
-    /// belong to it and change nothing; any other answer starts over.
+    /// Each busy answer after a pause doubles the next pause up to the cap; the answer to a send
+    /// from before a pause belongs to it and changes nothing, whether it lands in the pause or
+    /// after its end; any other answer starts over.
     #[tokio::test(start_paused = true)]
     async fn repeated_busy_answers_lengthen_the_pause_up_to_the_cap() {
         const URL: &str = "https://validator.example.com/";
         let mut cache = EndpointCache::default();
         for seconds in [1, 2, 4, 4, 4] {
             let length = Duration::from_secs(seconds);
-            cache.pause_endpoint(URL);
+            let sent = Instant::now();
+            // the refusal comes at once, as a gateway at its capacity gives it
+            tokio::time::advance(Duration::from_millis(1)).await;
+            cache.pause_endpoint(URL, sent, None);
             let started = BusyPause { until: Instant::now() + length, length };
             assert_eq!(cache.busy.get(URL), Some(&started));
 
-            tokio::time::advance(length - Duration::from_millis(1)).await;
-            assert!(cache.is_paused(URL));
-            cache.pause_endpoint(URL);
-            cache.resume_endpoint(URL);
-            assert_eq!(cache.busy.get(URL), Some(&started), "a late answer must change nothing");
-
-            tokio::time::advance(Duration::from_millis(1)).await;
-            assert!(!cache.is_paused(URL));
+            for (left, paused) in [(1, true), (0, false)] {
+                let now = started.until - Duration::from_millis(left);
+                tokio::time::advance(now - Instant::now()).await;
+                assert_eq!(cache.is_paused(URL), paused);
+                cache.pause_endpoint(URL, sent, Some(RETRY_AFTER_CAP));
+                cache.resume_endpoint(URL, sent);
+                assert_eq!(cache.busy.get(URL), Some(&started), "a late answer changes nothing");
+            }
         }
-        cache.resume_endpoint(URL);
-        cache.pause_endpoint(URL);
+        cache.resume_endpoint(URL, Instant::now());
+        cache.pause_endpoint(URL, Instant::now(), None);
         assert_eq!(cache.busy.get(URL).map(|pause| pause.length), Some(BUSY_PAUSE));
         assert!(cache.unreachable.is_empty(), "a pause is not a demotion");
     }
 
-    /// A lone rejection is requeued often enough to outlast the longest pause, so an endpoint that
-    /// recovers is asked again before that one rejection becomes final.
+    /// An endpoint gets the pause it asks for when that is longer than its own would be, up to the
+    /// cap. The pause after that one is its own again.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_after_lengthens_the_pause_and_never_shortens_it() {
+        const URL: &str = "https://validator.example.com/";
+        let mut cache = EndpointCache::default();
+        for (asked, seconds) in
+            [(Some(1), 1), (Some(1), 2), (Some(0), 4), (Some(10), 10), (Some(3600), 30), (None, 4)]
+        {
+            let length = Duration::from_secs(seconds);
+            cache.pause_endpoint(URL, Instant::now(), asked.map(Duration::from_secs));
+            assert_eq!(cache.busy.get(URL).map(|pause| pause.length), Some(length), "{asked:?}");
+            tokio::time::advance(length).await;
+            assert!(!cache.is_paused(URL));
+        }
+    }
+
+    /// The walk pauses an endpoint for as long as its `Retry-After` asks.
+    #[tokio::test]
+    async fn a_walk_grants_the_retry_after_of_a_busy_answer() -> eyre::Result<()> {
+        let busy = scripted_status_endpoint(
+            "429 Too Many Requests\r\nretry-after: 12",
+            "",
+            Arc::new(AtomicUsize::new(0)),
+        )?;
+        let (keys, providers) = scripted_chain(&[busy])?;
+        let cache = Mutex::new(EndpointCache::default());
+        let outcome = walk_fallback_chain(
+            &[0_u8; 32],
+            keys.into_iter(),
+            &providers,
+            &Mutex::new(None),
+            &Mutex::new(SkippedEndpoints::default()),
+            &cache,
+        )
+        .await;
+        assert_eq!(outcome, ForwardOutcome::NoEndpointReached);
+        let pauses: Vec<_> = lock(&cache).busy.values().map(|pause| pause.length).collect();
+        assert_eq!(pauses, [Duration::from_secs(12)]);
+        Ok(())
+    }
+
+    /// A gateway that refuses some sends at once and serves the ones it admitted slowly: the
+    /// delivery of a send from before the pause lands after the pause is over and does not end the
+    /// series, so the next busy answer still lengthens the pause.
+    #[tokio::test]
+    async fn a_late_delivery_does_not_end_a_series_of_pauses() -> eyre::Result<()> {
+        let (admitted, wait_admitted) = tokio::sync::oneshot::channel();
+        let (serve, wait_serve) = std::sync::mpsc::channel::<()>();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = admitted.send(());
+                let _ = wait_serve.recv();
+                let _ = serve_one(stream, "200 OK", DELIVERY_BODY);
+            }
+        });
+        let (keys, providers) = scripted_chain(&[endpoint])?;
+        let (url, _) = providers.get(&keys[0]).ok_or_else(|| eyre::eyre!("no provider"))?;
+        let cache = Mutex::new(EndpointCache::default());
+        let (held, skipped) = (Mutex::new(None), Mutex::new(SkippedEndpoints::default()));
+        let walk = walk_fallback_chain(
+            &[0_u8; 32],
+            keys.iter().copied(),
+            &providers,
+            &held,
+            &skipped,
+            &cache,
+        );
+        let busy_meanwhile = async {
+            wait_admitted.await?;
+            lock(&cache).pause_endpoint(url, Instant::now(), None);
+            // the pause is over before the delivery lands
+            lock(&cache).busy.values_mut().for_each(|pause| pause.until = Instant::now());
+            serve.send(())?;
+            eyre::Ok(())
+        };
+        let (outcome, busy_meanwhile) = tokio::join!(walk, busy_meanwhile);
+        busy_meanwhile?;
+
+        assert!(matches!(outcome, ForwardOutcome::Delivered(_)), "{outcome:?}");
+        assert!(!lock(&cache).is_paused(url));
+        lock(&cache).pause_endpoint(url, Instant::now(), None);
+        let pauses: Vec<_> = lock(&cache).busy.values().map(|pause| pause.length).collect();
+        assert_eq!(pauses, [BUSY_PAUSE * 2]);
+        Ok(())
+    }
+
+    /// A send that times out does not demote an endpoint that has answered another send, since this
+    /// one began, that it is over a limit. Its validator counts as one that could not judge the
+    /// transaction. Without such an answer, or with one from before the send, the endpoint is
+    /// demoted.
+    #[tokio::test]
+    async fn a_timeout_behind_a_busy_answer_is_busy() -> eyre::Result<()> {
+        for (busy, demoted) in [("never", true), ("before", true), ("meanwhile", false)] {
+            let endpoints = vec![
+                scripted_endpoint(REJECTION_BODY, Arc::new(AtomicUsize::new(0)))?,
+                blackhole_endpoint()?,
+            ];
+            let (keys, providers) = scripted_chain(&endpoints)?;
+            let (url, _) = providers.get(&keys[1]).ok_or_else(|| eyre::eyre!("no provider"))?;
+            let cache = Mutex::new(EndpointCache::default());
+            if busy == "before" {
+                lock(&cache).pause_endpoint(url, Instant::now(), None);
+                lock(&cache).busy.values_mut().for_each(|pause| pause.until = Instant::now());
+            }
+            let (held, skipped) = (Mutex::new(None), Mutex::new(SkippedEndpoints::default()));
+            let walk = walk_fallback_chain(
+                &[0_u8; 32],
+                keys.iter().copied(),
+                &providers,
+                &held,
+                &skipped,
+                &cache,
+            );
+            let busy_meanwhile = async {
+                // the hanging send begins in the same step that holds the rejection
+                while lock(&held).is_none() {
+                    tokio::task::yield_now().await;
+                }
+                // nothing else answers, so from here on the clock skips to the next timer
+                tokio::time::pause();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if busy == "meanwhile" {
+                    lock(&cache).pause_endpoint(url, Instant::now(), None);
+                }
+            };
+            let (outcome, ()) = tokio::join!(walk, busy_meanwhile);
+            tokio::time::resume();
+
+            let cache = cache.into_inner()?;
+            assert_eq!(cache.unreachable.contains_key(url), demoted, "{busy}");
+            assert_eq!(cache.busy.contains_key(url), !demoted, "{busy}");
+            assert_eq!(skipped.into_inner()?.busy.contains(url), !demoted, "{busy}");
+            assert_eq!(
+                matches!(outcome, ForwardOutcome::Unconfirmed(_)),
+                !demoted,
+                "{busy}: {outcome:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A lone rejection is requeued often enough to outlast the longest pause that no `Retry-After`
+    /// asked for, so an endpoint that recovers is asked again before that one rejection becomes
+    /// final.
     #[test]
     fn a_lone_rejection_outlasts_the_longest_pause() {
         assert!(BUSY_PAUSE_CAP < REQUEUE_GRACE * u32::from(MAX_UNCONFIRMED_REQUEUES));
@@ -4352,13 +4603,13 @@ mod tests {
         let forwarder =
             WorkerRpcForwarder::new(manager.get_spawner(), ForwardTargetPolicy::PublicOnly, None);
 
-        lock(&forwarder.cache).pause_endpoint(busy.http.as_str());
+        lock(&forwarder.cache).pause_endpoint(busy.http.as_str(), Instant::now(), None);
         assert!(!forwarder.forward_txns(batch(), keys.clone(), only.clone()));
         assert_eq!(cached_urls(&forwarder), [busy.http.to_string()], "a paused endpoint is kept");
         tokio::time::advance(BUSY_PAUSE).await;
         assert!(forwarder.forward_txns(batch(), keys.clone(), only));
 
-        lock(&forwarder.cache).pause_endpoint(busy.http.as_str());
+        lock(&forwarder.cache).pause_endpoint(busy.http.as_str(), Instant::now(), None);
         assert!(forwarder.forward_txns(batch(), keys, both));
         Ok(())
     }
@@ -4371,7 +4622,9 @@ mod tests {
         let busy = test_rpc("https://busy.example.com:8545")?;
         let other = test_rpc("https://other.example.com:8545")?;
         let both = [(test_key(1), busy.clone()), (test_key(2), other)];
-        let pause = || lock(&forwarder.cache).pause_endpoint(busy.http.as_str());
+        let pause = || {
+            lock(&forwarder.cache).pause_endpoint(busy.http.as_str(), Instant::now(), None);
+        };
         let pauses = || {
             forwarder.cached_providers(&both);
             lock(&forwarder.cache).busy.values().map(|pause| pause.length).collect::<Vec<_>>()
@@ -4382,7 +4635,11 @@ mod tests {
         assert_eq!(pauses(), [BUSY_PAUSE], "the pause must outlive its end to be extended");
         pause();
         assert_eq!(pauses(), [BUSY_PAUSE * 2]);
-        tokio::time::advance(BUSY_PAUSE * 2 + BUSY_PAUSE_CAP).await;
+        // a send from just before the pause can still end up to its timeout later
+        let last = Duration::from_millis(1);
+        tokio::time::advance(BUSY_PAUSE * 2 + FORWARD_SEND_TIMEOUT - last).await;
+        assert_eq!(pauses(), [BUSY_PAUSE * 2]);
+        tokio::time::advance(last).await;
         assert!(pauses().is_empty(), "a pause long over must be forgotten");
 
         pause();

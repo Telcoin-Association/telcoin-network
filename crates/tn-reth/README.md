@@ -499,13 +499,17 @@ rejection standing. A requeue the pool refuses is counted on
 `tn_reth.forwarded_txns_requeue_refused_total`.
 
 An endpoint that cannot be reached (send timeout, transport error, any other HTTP error status) is
-demoted for `UNREACHABLE_COOLDOWN` (30 s): no walk uses it, and a batch is refused while no other
-endpoint is usable. An endpoint that answers HTTP 429 or 503 is alive, so it is only paused, for
-`BUSY_PAUSE` (1 s) and up to `BUSY_PAUSE_CAP` (4 s) when it keeps answering so, and is skipped to
-the end of every batch that met it busy. While paused it is sent nothing but still counts as a
-validator that could not judge the transaction. The status alone decides, because the worker
-gateway's own JSON-RPC error codes overlap reth's, and the body is not read. Pauses are counted on
-`tn_reth.forward_endpoint_pauses_total`, demotions on `tn_reth.forward_endpoints_demoted_total`.
+demoted for `UNREACHABLE_COOLDOWN` (30 s): no batch admitted in that time uses it, and a batch is
+refused while no other endpoint is usable. A batch admitted before the demotion may still ask it, and
+stops at its own first failed send. An endpoint that answers HTTP 429 or 503 is alive, so it is only
+paused, for `BUSY_PAUSE` (1 s) and up to `BUSY_PAUSE_CAP` (4 s) when it keeps answering so, and is
+skipped to the end of every batch that met it busy. A `Retry-After` in seconds that asks for longer is
+granted up to `RETRY_AFTER_CAP` (30 s). While paused it is sent nothing but still counts as a
+validator that could not judge the transaction, and so does one whose send times out after it gave
+another send that answer. The status alone decides, because the worker gateway's own JSON-RPC error
+codes overlap reth's, and the body is not read. How a send from before a pause ends does not change
+the pause. Pauses are counted on `tn_reth.forward_endpoint_pauses_total`, demotions on
+`tn_reth.forward_endpoints_demoted_total`.
 
 The advertised endpoint may be `http` or `https`
 (`RpcInfo::validate` in `tn-types` `committee.rs` accepts both), so raw signed transactions can

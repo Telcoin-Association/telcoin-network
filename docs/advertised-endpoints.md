@@ -150,8 +150,9 @@ Observer monitors run immediately and every five seconds on each active worker's
 even with no transactions. Each snapshot reads membership and advertisements on one swarm iteration,
 then applies the same URL policy, provider cache, transport-demotion and busy-pause checks as forwarding.
 Demotion and successful-delivery recovery update coverage at the consumer mutation, and so does a
-busy pause: an endpoint that answers HTTP 429 or 503 is not usable for the next 1 to 4 seconds, so
-the numerator can dip for one snapshot under load. Cooldown and pause expiry, record changes, and
+busy pause: an endpoint that answers HTTP 429 or 503 is not usable for the next 1 to 4 seconds, or
+for the longer `Retry-After` it sends (at most 30), so the numerator can dip under load, for one
+snapshot without such a header. Cooldown and pause expiry, record changes, and
 rotation appear on the next snapshot. Unresolved or missing members remain in
 the denominator; previous/next members and pinned non-members never enter submit coverage. Observers
 are outside the current committee, so their submit denominator needs no self exclusion. These
