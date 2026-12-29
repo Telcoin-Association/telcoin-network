@@ -211,7 +211,8 @@ pub(crate) struct Cli {
     /// `--readiness-success-threshold` successful polls in a row, and later
     /// requests go to the next ready upstream; the failing requests are
     /// answered with their error, never retried. A forward that gets any
-    /// response resets the count. `0` disables this passive health check.
+    /// response resets the count. `0` disables this passive health check, and
+    /// the gateway warns about it at startup.
     #[arg(long, env = "WORKER_GATEWAY_UPSTREAM_FAILURE_THRESHOLD", default_value_t = 3)]
     pub(crate) upstream_failure_threshold: u32,
 
@@ -1053,6 +1054,14 @@ impl Cli {
                 max_connections = self.max_connections.get(),
                 "--max-inflight-queries is unlimited or not below --max-connections; a saturated \
                  query route can then hold every connection and starve submissions"
+            );
+        }
+        if self.upstream_failure_threshold == 0 {
+            warn!(
+                target: "gateway",
+                "--upstream-failure-threshold is 0: passive health is off, so a worker whose \
+                 node healthcheck answers stays ready while every forward to its RPC port fails \
+                 to connect; set it to 1 or more"
             );
         }
         let rate_limit_prefix = resolve_prefix_policy(
@@ -2269,10 +2278,14 @@ mod tests {
 
     #[test]
     fn zero_upstream_failure_threshold_disables_passive_health() -> eyre::Result<()> {
-        let defaults = cli_with_flags(&[]).into_settings()?;
-        assert_eq!(defaults.upstream_failure_threshold.map(NonZeroU32::get), Some(3));
-        let off = cli_with_flags(&["--upstream-failure-threshold=0"]).into_settings()?;
-        assert_eq!(off.upstream_failure_threshold, None);
+        const WARNING: &str = "--upstream-failure-threshold is 0: passive health is off";
+        let (defaults, logs) = into_settings_logged(cli_with_flags(&[]));
+        assert_eq!(defaults?.upstream_failure_threshold.map(NonZeroU32::get), Some(3));
+        assert!(!logs.contains(WARNING), "the default must not warn: {logs}");
+        // still accepted, as the documented off switch, but warned about (issue #1900)
+        let (off, logs) = into_settings_logged(cli_with_flags(&["--upstream-failure-threshold=0"]));
+        assert_eq!(off?.upstream_failure_threshold, None);
+        assert!(logs.contains(WARNING), "turning passive health off must warn: {logs}");
         Ok(())
     }
 

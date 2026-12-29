@@ -29,3 +29,9 @@ against the checksum-identified registry source before updating the maintenance 
 
 See [the observations contract](../../docs/quic-incoming-metrics.md) for units, stages, resets,
 scope, availability gaps and operational queries.
+
+`HandshakeData::negotiated_key_exchange_group` is an `Option<NamedGroup>`: `None` until the
+handshake agrees a group, `Some` after a completed TLS 1.3 handshake. Upstream gates the field
+behind the `__rustls-post-quantum-test` feature; the carried copy removes the gate and keeps the
+feature declared in `Cargo.toml` as a no-op, so dependents' feature lists keep resolving.
+`libp2p-quic` reads the field after every handshake for telcoin-network #1941.

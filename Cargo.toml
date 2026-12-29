@@ -48,6 +48,7 @@ members = [
 # lints, reached through the path dependencies below.
 exclude = [
     "patches/libp2p-quic",
+    "patches/libp2p-tls",
     "patches/libp2p-connection-limits",
     "patches/quinn-proto",
     "patches/libp2p-gossipsub",
@@ -60,7 +61,7 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 # To bump nightly: edit `rust-nightly`
 # To bump stable: edit `rust-toolchain.toml` (and align with `Cargo.toml`'s `rust-version` and `etc/Dockerfile`'s base image tag).
@@ -319,6 +320,19 @@ backoff = { version = "0.4.0", features = [
 ] }
 
 libp2p = { version = "0.57.0" }
+# TLS floor of the QUIC transport: the AWS-LC provider with the X25519MLKEM768 hybrid key
+# exchange first. `libp2p-tls` 0.7.0 selects the same features; the direct pin keeps them if
+# that changes, and `tn-config` tests the group order.
+rustls = { version = "0.23.46", default-features = false, features = [
+    "aws-lc-rs",
+    "prefer-post-quantum",
+    "std",
+] }
+libp2p-tls = { version = "0.7.0" }
+quinn = { version = "0.11.9", default-features = false, features = [
+    "rustls-aws-lc-rs",
+    "runtime-tokio",
+] }
 url = { version = "2.5", features = ["serde"] }
 bs58 = { version = "0.5.1" }
 blake3 = { version = "1.8.2" }
@@ -328,6 +342,9 @@ quinn-proto = { path = "patches/quinn-proto" }
 # QUIC listener address validation (Retry) and bounded incoming queues.
 # See patches/libp2p-quic/PATCH.md for the maintenance record.
 libp2p-quic = { path = "patches/libp2p-quic" }
+# TLS config builders that take an explicit key exchange group list (issue #1942).
+# See patches/libp2p-tls/PATCH.md for the maintenance record.
+libp2p-tls = { path = "patches/libp2p-tls" }
 # Release per-peer connection accounting after the last connection closes.
 # See patches/libp2p-connection-limits/PATCH.md for provenance and retirement criteria.
 libp2p-connection-limits = { path = "patches/libp2p-connection-limits" }

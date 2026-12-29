@@ -312,7 +312,10 @@ impl<R: Rng> MockTransactionSimulator<R> {
                             },
                         });
                 }
-                self.nonces.insert(gap_sender, queued_nonce + 1);
+                // TN(TN-0212): `OnchainNonce` steps may already have filled the gap and
+                // advanced the tracked nonce past the queued one, so never rewind it below
+                // what the pool holds as pending.
+                self.nonces.insert(gap_sender, sender_onchain_nonce.max(queued_nonce + 1));
                 self.nonce_gaps.remove(&gap_sender);
             }
         }

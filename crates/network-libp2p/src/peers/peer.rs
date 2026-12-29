@@ -115,7 +115,9 @@ pub(super) struct Peer {
     ///
     /// Bounded by [`MAX_OBSERVED_IPS_PER_PEER`] (issue #1251): once full, a new IP is refused,
     /// never admitted by evicting an old one, so the set grows monotonically and an unban can
-    /// never strand a per-IP ban count behind an eviction.
+    /// never strand a per-IP ban count behind an eviction. The one exception is
+    /// [`Self::retain_protocol_reputation`], whose callers hold no count for the set while it
+    /// runs.
     observed_ip_addresses: HashSet<IpAddr>,
     /// Connection status of the peer.
     connection_status: ConnectionStatus,
@@ -132,9 +134,11 @@ pub(super) struct Peer {
     /// rotation. Validator (committee) trust is NOT stored here - it is derived from the
     /// committee sets in `AllPeers` - so the two provenances can never be conflated (issue #715).
     operator_allowlisted: bool,
-    /// Direction of the most recent connection with this peer.
+    /// Direction of the connection that began the current connection span, or the last span while
+    /// the peer is disconnected.
     ///
-    /// `None` if this peer was never connected.
+    /// Further connections in the same span leave it unchanged. `None` if this peer was never
+    /// connected.
     connection_direction: Option<ConnectionDirection>,
     /// Indicates if the peer is part of the node's kademlia routing table.
     ///
@@ -409,15 +413,26 @@ impl Peer {
 
     /// Preserve protocol reputation and bounded observed-IP evidence across a trust reload or the
     /// promotion of an anonymous inbound record over the record of its confirmed identity.
+    ///
+    /// When `other` is banned, its IPs come first within [`MAX_OBSERVED_IPS_PER_PEER`]. They are
+    /// the IPs its ban counted, and the ban this record completes must count them again, or a
+    /// peer could first fill this record's set from fresh addresses and so lift the IP bans
+    /// its earlier ban held. This record's own IPs may then be dropped, so the caller must hold
+    /// no `banned_peers` count for them during the call.
     pub(super) fn retain_protocol_reputation(&mut self, other: &Peer) {
         self.retain_worse_reputation(other);
-        let capacity = MAX_OBSERVED_IPS_PER_PEER.saturating_sub(self.observed_ip_addresses.len());
-        let addresses: Vec<_> = other
-            .known_ip_addresses()
-            .filter(|ip| !self.observed_ip_addresses.contains(ip))
-            .take(capacity)
-            .collect();
-        self.observed_ip_addresses.extend(addresses);
+        let own = std::mem::take(&mut self.observed_ip_addresses);
+        let ordered: Vec<IpAddr> = if other.reputation().banned() {
+            other.known_ip_addresses().chain(own).collect()
+        } else {
+            own.into_iter().chain(other.known_ip_addresses()).collect()
+        };
+        for ip in ordered {
+            if self.observed_ip_addresses.len() >= MAX_OBSERVED_IPS_PER_PEER {
+                break;
+            }
+            self.observed_ip_addresses.insert(ip);
+        }
     }
 
     /// Register the dialing peer as connected.
@@ -575,6 +590,29 @@ impl Peer {
     /// Instant the current connection span began, `None` while the peer is not connected.
     pub(super) fn connected_since(&self) -> Option<Instant> {
         self.connected_since
+    }
+
+    /// Whether this node dialed the connection that began the current connection span.
+    ///
+    /// The prune keeps a floor of these peers (issue #1939). A peer this node dialed stays outbound
+    /// if it later dials back, since the connection counts are not decremented when a connection
+    /// closes and cannot tell which connections are still open. When both sides dial at once and
+    /// the remote's connection completes first, the span is recorded as inbound although this node
+    /// dialed too, so the floor can count a peer short, never extra.
+    pub(super) fn is_outbound(&self) -> bool {
+        matches!(self.connection_direction, Some(ConnectionDirection::Outgoing))
+    }
+
+    /// Whether the prune's outbound floor counts and protects this peer: this node dialed it, and
+    /// its score is above the disconnect threshold (issue #1939).
+    ///
+    /// A connected peer can sit at or below the threshold with nothing to close it: a penalty that
+    /// crosses the threshold while the peer is not connected disconnects nothing, a record merge
+    /// can carry a low score onto a connected peer, and a later penalty that leaves the reputation
+    /// unchanged takes no action. The heartbeat does not act on a `Disconnect` update either, so
+    /// the prune must stay free to remove such a peer.
+    pub(super) fn holds_outbound_floor(&self) -> bool {
+        self.is_outbound() && matches!(self.reputation(), Reputation::Trusted)
     }
 
     /// Number of distinct multiaddrs currently retained for this peer.

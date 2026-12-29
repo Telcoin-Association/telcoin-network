@@ -2033,22 +2033,46 @@ mod tests {
         assert!(!ipc_socket_is_live(&live.to_string_lossy()).await);
     }
 
+    /// How the kernel turns away a connect to a full Unix-socket backlog: Linux fails a
+    /// non-blocking connect with `EAGAIN`, macOS and the BSDs refuse it.
+    #[cfg(target_os = "linux")]
+    const FULL_BACKLOG: std::io::ErrorKind = std::io::ErrorKind::WouldBlock;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const FULL_BACKLOG: std::io::ErrorKind = std::io::ErrorKind::ConnectionRefused;
+
     /// A listener that never accepts, whose backlog fills, still counts as live, and the probe
     /// returns within its timeout instead of blocking the runtime's thread.
+    ///
+    /// The listener asks for a backlog of one, so a few connects fill it on every platform.
+    /// std's `UnixListener::bind` asks for the kernel default instead, which on Linux is
+    /// `net.core.somaxconn` (4096 since 5.4): a host whose descriptor limit is lower runs out
+    /// of descriptors before that backlog fills, and the probe then reports `EMFILE` as not
+    /// live. The refusal kinds prove the backlog filled, so descriptor starvation fails loudly.
     #[cfg(unix)]
     #[tokio::test]
     async fn ipc_socket_probe_counts_a_full_backlog_as_live() {
+        use futures::StreamExt as _;
         let tmp_dir = TempDir::new().expect("temp dir");
         let path = tmp_dir.path().join("full.ipc");
-        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
-        // fill the backlog (at least 128 on Linux and macOS): connects that never get accepted
-        let mut pending = Vec::new();
-        while pending.len() < 4_096 {
-            match tokio::net::UnixStream::connect(&path).await {
-                Ok(stream) => pending.push(stream),
-                Err(_) => break,
-            }
-        }
+        let listener = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+            .expect("socket");
+        listener.bind(&socket2::SockAddr::unix(&path).expect("unix address")).expect("bind");
+        listener.listen(1).expect("listen");
+        // connects that never get accepted: the first ones fill the backlog, the rest are turned
+        // away
+        let (pending, refused): (Vec<_>, Vec<_>) = futures::stream::iter(0..8)
+            .then(|_| tokio::net::UnixStream::connect(&path))
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .partition(Result::is_ok);
+        let kinds: Vec<_> =
+            refused.into_iter().filter_map(Result::err).map(|err| err.kind()).collect();
+        assert!(!kinds.is_empty(), "eight connects did not fill a backlog of one");
+        assert!(
+            kinds.iter().all(|kind| *kind == FULL_BACKLOG),
+            "the backlog did not fill: {kinds:?}"
+        );
 
         let started = std::time::Instant::now();
         let live = ipc_socket_is_live(&path.to_string_lossy()).await;
