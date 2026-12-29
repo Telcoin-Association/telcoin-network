@@ -98,3 +98,72 @@ impl QuicIncomingLimits {
         (self.max_incoming, self.incoming_buffer_size, self.incoming_buffer_size_total)
     }
 }
+
+/// The size model of a ClientHello with hybrid key shares. The tests below and the measurement
+/// test in `tests/key_exchange.rs` use it.
+#[cfg(test)]
+pub(crate) mod client_hello_model {
+    pub(crate) const ML_KEM_1024_ENCAPSULATION_KEY_BYTES: usize = 1568;
+    pub(crate) const P384_POINT_BYTES: usize = 97;
+    pub(crate) const ML_KEM_768_ENCAPSULATION_KEY_BYTES: usize = 1184;
+    pub(crate) const X25519_KEY_BYTES: usize = 32;
+    /// Upper bound of the model for the ClientHello bytes outside the key shares, QUIC transport
+    /// parameters included. The measurement test in `tests/key_exchange.rs` keeps it from going
+    /// stale.
+    pub(crate) const CLIENT_HELLO_OVERHEAD_BYTES: usize = 512;
+    pub(crate) const QUIC_MIN_INITIAL_DATAGRAM_BYTES: usize = 1200;
+
+    /// Worst case: both hybrid key shares (X25519MLKEM768 = 1184 + 32 bytes,
+    /// SecP384r1MLKEM1024 = 1568 + 97 bytes) plus the fixed ClientHello overhead.
+    pub(crate) fn worst_case_client_hello_bytes() -> usize {
+        (ML_KEM_768_ENCAPSULATION_KEY_BYTES + X25519_KEY_BYTES)
+            + (ML_KEM_1024_ENCAPSULATION_KEY_BYTES + P384_POINT_BYTES)
+            + CLIENT_HELLO_OVERHEAD_BYTES
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{client_hello_model::*, *};
+
+    /// The upper bound of the model for a ClientHello with both hybrid key shares is 3393 bytes
+    /// (2881 bytes of key shares plus 512 bytes of overhead). The bound is within the 5888 bytes
+    /// that quinn buffers for the datagrams after the first one of an attempt. The comparison
+    /// does not count the first datagram, which quinn does not charge, so it is on the safe side.
+    #[test]
+    fn ml_kem_1024_hybrid_client_hello_upper_bound_is_within_the_buffered_bytes(
+    ) -> Result<(), std::num::TryFromIntError> {
+        let worst_case = worst_case_client_hello_bytes();
+        let datagram_bytes = usize::try_from(MAX_UDP_PAYLOAD_BYTES)?;
+        assert!(
+            datagram_bytes >= QUIC_MIN_INITIAL_DATAGRAM_BYTES,
+            "inbound datagram size {datagram_bytes} must be at least the RFC 9000 minimum {QUIC_MIN_INITIAL_DATAGRAM_BYTES}"
+        );
+        let buffered = usize::try_from(DATAGRAMS_PER_ATTEMPT)?.saturating_mul(datagram_bytes);
+        assert!(
+            worst_case <= buffered,
+            "the ClientHello upper bound is {worst_case} bytes but quinn buffers {buffered} bytes after the first datagram"
+        );
+        Ok(())
+    }
+
+    /// The 3393-byte upper bound takes at most three 1200-byte datagrams. The two after the
+    /// first one are within `DATAGRAMS_PER_ATTEMPT`, which counts the datagrams after the first.
+    #[test]
+    fn ml_kem_1024_hybrid_client_hello_upper_bound_is_within_the_buffered_datagram_count(
+    ) -> Result<(), std::num::TryFromIntError> {
+        let datagrams_at_most =
+            worst_case_client_hello_bytes().div_ceil(QUIC_MIN_INITIAL_DATAGRAM_BYTES);
+        let after_first = datagrams_at_most.saturating_sub(1);
+        let recorded = usize::try_from(DATAGRAMS_PER_ATTEMPT)?;
+        assert_eq!(
+            datagrams_at_most, 3,
+            "the ClientHello upper bound takes {datagrams_at_most} 1200-byte datagrams, expected 3"
+        );
+        assert!(
+            after_first <= recorded,
+            "the ClientHello upper bound takes {after_first} datagrams after the first but DATAGRAMS_PER_ATTEMPT is {recorded}"
+        );
+        Ok(())
+    }
+}

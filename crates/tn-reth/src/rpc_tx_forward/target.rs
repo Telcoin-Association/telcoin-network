@@ -145,7 +145,8 @@ pub(crate) enum ForwardTargetError {
     },
 }
 
-/// The node's transaction-forwarding settings from `--forward-txs` and `--sanitize-txs`.
+/// The node's transaction-forwarding settings from `--forward-txs`, `--sanitize-txs` and
+/// `--forward-txs-mirror`.
 ///
 /// `Default` is forwarding off. `Debug` prints the number of targets, never the targets.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -154,6 +155,9 @@ pub struct TxForwardConfig {
     pub targets: Option<ForwardTargets>,
     /// Decode and check each transaction locally before forwarding it.
     pub sanitize: bool,
+    /// Insert each transaction a target accepted into this node's pool as a private
+    /// transaction, so local reads see it before it executes.
+    pub mirror: bool,
 }
 
 impl fmt::Debug for TxForwardConfig {
@@ -161,6 +165,7 @@ impl fmt::Debug for TxForwardConfig {
         f.debug_struct("TxForwardConfig")
             .field("targets", &self.targets.as_ref().map_or(0, |targets| targets.0.len()))
             .field("sanitize", &self.sanitize)
+            .field("mirror", &self.mirror)
             .finish()
     }
 }
@@ -539,7 +544,8 @@ mod tests {
         let targets =
             parse_forward_targets("https://user:secret@node1.telcoin.network:9443,10.1.2.3:8566")
                 .expect("valid list");
-        let config = TxForwardConfig { targets: Some(targets.clone()), sanitize: true };
+        let config =
+            TxForwardConfig { targets: Some(targets.clone()), sanitize: true, mirror: false };
         for printed in [
             format!("{:?}", targets.0[0]),
             format!("{targets:?}"),
@@ -551,6 +557,9 @@ mod tests {
                 assert!(!printed.contains(secret), "{printed:?} leaks {secret:?}");
             }
         }
-        assert_eq!(format!("{config:?}"), "TxForwardConfig { targets: 2, sanitize: true }");
+        assert_eq!(
+            format!("{config:?}"),
+            "TxForwardConfig { targets: 2, sanitize: true, mirror: false }"
+        );
     }
 }

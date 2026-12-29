@@ -41,6 +41,104 @@ async fn test_empty_proposal() {
     // TODO: assert header el state present
 }
 
+/// A new header the proposer stores and sends lands in the bus's signing record, which
+/// `tn_signingStatus` reads, under the header's epoch and round.
+#[tokio::test]
+async fn test_new_header_records_signing_activity() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let committee = fixture.committee();
+    let primary = fixture.authorities().next().unwrap();
+
+    let cb = ConsensusBus::new();
+    let mut rx_headers = cb.subscribe_headers();
+    let mut activity = cb.app().signing_activity().subscribe();
+    let task_manager = TaskManager::default();
+    let proposer = Proposer::new(
+        primary.consensus_config(),
+        primary.consensus_config().authority_id().expect("authority"),
+        cb.clone(),
+        LeaderSchedule::new(committee.clone(), LeaderSwapTable::default()),
+        task_manager.get_spawner(),
+    );
+    proposer.spawn(&task_manager);
+
+    let header = rx_headers.recv().await.unwrap();
+    // the record follows the send, so wait for it rather than reading it at once
+    let recorded = *tokio::time::timeout(
+        Duration::from_secs(5),
+        activity.wait_for(|activity| activity.header_round().is_some()),
+    )
+    .await
+    .expect("the proposal is recorded before the timeout")
+    .expect("the bus outlives the test");
+    assert_eq!(
+        (recorded.epoch(), recorded.header_round(), recorded.vote_round()),
+        (committee.epoch(), Some(header.round()), None)
+    );
+    assert!(recorded.signed_at().is_some());
+}
+
+/// A header the proposer sends again records no signature: neither the max-delay re-send of the
+/// stored header after a restart nor the re-proposal of it once parents arrive. A node cut off
+/// from its peers keeps re-sending its last header, so counting re-sends would keep it looking
+/// active. The next new header is recorded.
+#[tokio::test]
+async fn test_resent_header_records_no_signature() {
+    let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+    let committee = fixture.committee();
+    let primary = fixture.authorities().next().unwrap();
+    let config = primary.consensus_config();
+    let stored = build_header_at(&primary.id(), 7, committee.epoch(), &[B256::random()]);
+    config.node_storage().write_last_proposed(&stored).unwrap();
+
+    let cb = ConsensusBus::new();
+    let mut rx_headers = cb.subscribe_headers();
+    let mut activity = cb.app().signing_activity().subscribe();
+    let task_manager = TaskManager::default();
+    let proposer = Proposer::new(
+        config.clone(),
+        config.authority_id().expect("authority"),
+        cb.clone(),
+        LeaderSchedule::new(committee.clone(), LeaderSwapTable::default()),
+        task_manager.get_spawner(),
+    );
+    proposer.spawn(&task_manager);
+
+    // the max-delay re-send of the stored header
+    let header = tokio::time::timeout(Duration::from_secs(5), rx_headers.recv())
+        .await
+        .expect("proposer re-sent the stored header before the timeout")
+        .expect("header channel stayed open");
+    assert_eq!(header, stored);
+    // parents at P - 1 lead `propose_next_header` back to the stored header
+    let parents = parents_at(&fixture, 6, committee.epoch(), fixture.authorities().count());
+    cb.parents().send((parents, 6)).await.expect("parents channel open");
+    let header = tokio::time::timeout(Duration::from_secs(10), rx_headers.recv())
+        .await
+        .expect("parents at P - 1 lead to a proposal before the timeout")
+        .expect("header channel stayed open");
+    assert_eq!(header, stored);
+    // give the sending tasks time to finish what follows their send
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        *cb.app().signing_activity().borrow(),
+        crate::SigningActivity::default(),
+        "a re-sent header records no signature"
+    );
+
+    // parents at P lead to a new header at P + 1, which is recorded
+    let parents = parents_at(&fixture, 7, committee.epoch(), fixture.authorities().count());
+    cb.parents().send((parents, 7)).await.expect("parents channel open");
+    let recorded = *tokio::time::timeout(
+        Duration::from_secs(20),
+        activity.wait_for(|activity| activity.header_round().is_some()),
+    )
+    .await
+    .expect("the new header is recorded before the timeout")
+    .expect("the bus outlives the test");
+    assert_eq!((recorded.epoch(), recorded.header_round()), (committee.epoch(), Some(8)));
+}
+
 /// The primary publishes one header retaining the digest-to-worker mapping for three workers.
 #[tokio::test]
 async fn test_multi_worker_proposed_header_payload() -> eyre::Result<()> {
@@ -1115,6 +1213,59 @@ async fn test_mixed_epoch_parents_need_a_current_epoch_quorum() {
     proposer.process_parents(quorum, 5).unwrap();
     assert_eq!(proposer.round, 5, "three current-epoch parents are a quorum");
     assert_eq!(proposer.last_parents, current[..3], "the stale parent is not kept");
+}
+
+/// Issue #1803: a certificate that reaches the proposer after it moved past the certificate's
+/// round counts once in `tn_primary_late_parents_total` under its origin. A parent of the current
+/// round is still used, and one from another epoch is dropped before the round is compared, so
+/// neither counts.
+#[tokio::test]
+async fn test_late_parents_count_by_origin() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let task_manager = TaskManager::default();
+    let (fixture, _cb, mut proposer) =
+        metrics::with_local_recorder(&recorder, || proposer_in_epoch_nine(&task_manager));
+    assert_eq!(fixture.committee().size(), 4, "the quorum below assumes four authorities");
+
+    // a quorum of round 5 moves the proposer to round 5, and the fourth certificate of that
+    // round still joins the parents
+    let round5 = parents_at(&fixture, 5, 9, 4);
+    proposer.process_parents(round5[..3].to_vec(), 5).unwrap();
+    proposer.process_parents(vec![round5[3].clone()], 5).unwrap();
+    // a stale epoch's certificates, then round-4 certificates from the first two authorities and
+    // the second one's again
+    proposer.process_parents(parents_at(&fixture, 3, 8, 4), 3).unwrap();
+    let round4 = parents_at(&fixture, 4, 9, 2);
+    proposer.process_parents(round4.clone(), 4).unwrap();
+    proposer.process_parents(vec![round4[1].clone()], 4).unwrap();
+    assert_eq!(proposer.round, 5);
+    assert_eq!(proposer.last_parents, round5, "late parents do not join the parents");
+
+    let late: BTreeMap<String, u64> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "tn_primary.late_parents_total")
+        .map(|(key, _, _, value)| {
+            let origin = key
+                .key()
+                .labels()
+                .find(|label| label.key() == "origin")
+                .map(|label| label.value().to_string())
+                .expect("an origin label");
+            let DebugValue::Counter(count) = value else { panic!("not a counter: {value:?}") };
+            (origin, count)
+        })
+        .collect();
+    let expected: BTreeMap<String, u64> = fixture
+        .authorities()
+        .enumerate()
+        .map(|(i, authority)| (authority.id().to_string(), [1, 2, 0, 0][i]))
+        .collect();
+    assert_eq!(late, expected, "one series per member, counting its late certificates");
 }
 
 // ---- bench5 f3-rejoin ----

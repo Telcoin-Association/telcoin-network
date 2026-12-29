@@ -98,9 +98,10 @@
 //! AND is stored as the block's `extra_data`, which is how the replay path (`context_for_block`)
 //! rebuilds the ctx from the sealed header — identical up to `gas_accumulator`, which is the live
 //! shared accumulator rather than header-derived (see the `evm/config.rs` module docs for the
-//! replay caveat; `RethEnv::replay_epoch_close` rebuilds the close's inputs from the block
-//! itself). The RNG draw order inside the shuffle is consensus-critical: any refactor that
-//! reorders the draws selects a different committee.
+//! replay caveat and why the RPC serves no execution witness of a closing block;
+//! `RethEnv::replay_epoch_close` rebuilds the close's inputs from the block itself). The RNG draw
+//! order inside the shuffle is consensus-critical: any refactor that reorders the draws selects a
+//! different committee.
 //!
 //! From the PREVRANDAO fork epoch onward the same epoch seed chain value also feeds each block's
 //! `mix_hash` (the EVM's `PREVRANDAO`, derived per block by `ConsensusOutput::prev_randao`). It
@@ -199,14 +200,15 @@ pub struct TNBlockExecutionCtx {
     /// Whether this context re-executes a sealed block (`context_for_block`), as the RPC's
     /// traces and `debug_executionWitness` do, rather than executing the block being produced
     /// (`context_for_next_block`). The RPC's own uses of `context_for_next_block`
-    /// (`eth_simulateV1`, the pending block) never close an epoch.
+    /// (`eth_simulateV1`, the pending block) never close an epoch, and the RPC re-executes no
+    /// epoch-closing block (`crate::rpc_witness`).
     ///
     /// A replay publishes nothing to the node's operators: no epoch-close gas gauges or headroom
     /// warning (`crate::metrics::record_epoch_close_gas`) and no registry event logs
     /// ([`surface_system_call_logs`]). Those describe the node's own execution and were
-    /// published when the block was produced; an RPC client replaying a closing block would
-    /// otherwise overwrite the gauges operators alert on. Execution reads this field only to
-    /// decide whether to honour [`Self::epoch_close_replay`], so with that field `None` a replay
+    /// published when the block was produced; a replayed closing block would otherwise
+    /// overwrite the gauges operators alert on. Execution reads this field only to decide
+    /// whether to honour [`Self::epoch_close_replay`], so with that field `None` a replay
     /// computes the same block.
     pub replay: bool,
     /// Inputs and trace sink for `RethEnv::replay_epoch_close`, the only place that sets it.

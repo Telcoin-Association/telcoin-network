@@ -1,10 +1,7 @@
 //! Correct debug call simulations while retaining reth's tracing permits and historical replay.
 //!
-//! Related parity trace audit (reth v1.11.3): `trace_call` uses `spawn_with_call_at`
-//! and honors explicit block overrides, but still defaults to the selected header's fee.
-//! `trace_callMany` defaults to pending and prepares each call from `evm_env_at` without
-//! a block-override argument, so it also retains that fee. These trace-namespace gaps
-//! need a separate adapter. `trace_rawTransaction` likewise uses the selected environment.
+//! The trace namespace's simulations (`trace_call`, `trace_callMany`, `trace_rawTransaction`)
+//! get the same correction in `crate::rpc_trace`.
 //! Transaction and block replay methods must keep their recorded fees. `debug_traceCallMany`
 //! is covered here through per-bundle overrides applied after recorded transactions replay.
 //! Reth's call-many handler consumes tracer and state options but ignores shared block

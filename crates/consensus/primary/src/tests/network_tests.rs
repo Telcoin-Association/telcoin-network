@@ -3362,6 +3362,56 @@ async fn test_behind_consensus_genuinely_behind() {
     assert!(result, "genuinely behind node should be detected");
 }
 
+/// A member still executing the previous epoch when the committee runs the next one (a slow
+/// executor late to a close under load, #1806) stays active past the activity window, up to the
+/// rebuild window it can still rebuild the next epoch's DAG from, and is demoted past that, with
+/// `epoch_behind`.
+#[tokio::test]
+async fn test_behind_consensus_late_member_kept_up_to_the_rebuild_window() {
+    let temp_dir = TempDir::new().unwrap();
+    let TestTypes { committee, handler, consensus_bus, .. } =
+        create_test_types(temp_dir.path()).await;
+    let gc_depth = committee.first_authority().consensus_config().parameters().gc_depth;
+    let activity_window = tn_types::gc_activity_window(gc_depth);
+    let entry_window = tn_types::dag_rebuild_window(gc_depth);
+    assert!(activity_window < entry_window, "the fixture separates the two windows");
+
+    // nothing is executed, so epoch 1 is the epoch after the executed one
+    assert!(
+        !handler.behind_consensus(1, activity_window + 1, None).await,
+        "past the activity window, inside the rebuild window: still active"
+    );
+    assert!(!handler.behind_consensus(1, entry_window, None).await, "the window's last round");
+    assert!(consensus_bus.is_active_cvv());
+    assert!(handler.behind_consensus(1, entry_window + 1, None).await, "past the rebuild window");
+    assert!(consensus_bus.is_cvv_inactive(), "demoted past the rebuild window");
+}
+
+/// The rebuild window covers a member late to a close only until it executes an output of the
+/// epoch it entered (#1806 review). From then on the activity window applies, measured from the
+/// member's own commits, so a member whose commits still trail by more than that window is demoted
+/// at a round inside the rebuild window. Nothing is executed here, so the executed epoch reads 0:
+/// epoch 1 stands for the entered epoch before the first execution, epoch 0 for it after.
+#[tokio::test]
+async fn test_behind_consensus_first_execution_hands_off_to_the_activity_window() {
+    let temp_dir = TempDir::new().unwrap();
+    let TestTypes { committee, handler, consensus_bus, .. } =
+        create_test_types(temp_dir.path()).await;
+    let gc_depth = committee.first_authority().consensus_config().parameters().gc_depth;
+    let activity_window = tn_types::gc_activity_window(gc_depth);
+    let entry_window = tn_types::dag_rebuild_window(gc_depth);
+    // the member's commits near the start of the dag it rebuilt
+    let committed = 5;
+    consensus_bus.committed_round_updates().send_replace(committed);
+    let round = committed + activity_window + 1;
+    assert!(round <= entry_window, "the round is inside the rebuild window");
+
+    assert!(!handler.behind_consensus(1, round, None).await, "kept before the first execution");
+    assert!(consensus_bus.is_active_cvv());
+    assert!(handler.behind_consensus(0, round, None).await, "demoted after it");
+    assert!(consensus_bus.is_cvv_inactive());
+}
+
 /// Serving a partial prefix over the sync protocol (`EpochPackPartial`, item 9)
 /// writes `Ack` then streams exactly the verifiable prefix bytes as `Data` frames:
 /// the bytes reassembled from the frames must equal the data file truncated at
@@ -5497,14 +5547,16 @@ async fn rejoin_grace_does_not_hold_epoch_behind() {
     let temp_dir = TempDir::new().unwrap();
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
-    let TestTypes { handler, consensus_bus, .. } =
+    let TestTypes { committee, handler, consensus_bus, .. } =
         create_test_types_outside_gc_window(temp_dir.path(), &recorder).await;
     consensus_bus
         .rejoin_state()
         .send_modify(|state| state.record_promotion(0, tokio::time::Instant::now(), false));
+    let gc_depth = committee.first_authority().consensus_config().parameters().gc_depth;
+    let past_entry = tn_types::dag_rebuild_window(gc_depth) + 1;
 
-    // a certificate past the early rounds of the next epoch: epoch_behind, not the gc window
-    assert!(handler.behind_consensus(1, 60, None).await, "an epoch behind is never held");
+    // a certificate of the next epoch past the rebuild window: epoch_behind, not the gc window
+    assert!(handler.behind_consensus(1, past_entry, None).await, "an epoch behind is never held");
     assert!(consensus_bus.is_cvv_inactive(), "demoted inside the grace");
     assert_eq!(rejoin_grace_holds(&snapshotter), 0);
     assert_eq!(consensus_bus.rejoin_state().borrow().attempts(0), 1, "a failed rejoin");
@@ -5662,7 +5714,7 @@ async fn vote_below_restore_floor_is_refused_without_penalty() -> eyre::Result<(
 
 /// `tn_primary_epoch_entry_rounds_behind` holds the highest round of a certificate from the epoch
 /// after the one this node last executed, without changing the decision: the node stays active up
-/// to the activity window and is demoted past it, as before. A certificate of the executed epoch
+/// to the rebuild window and is demoted past it. A certificate of the executed epoch
 /// does not move it. Handlers built on the same bus keep it while they serve the epoch it was
 /// recorded for or an earlier one (a mode change, or the first handler of the lagging epoch), and
 /// a handler of a later epoch starts it at zero.
@@ -5706,10 +5758,11 @@ async fn epoch_entry_gauge_records_rounds_behind() -> eyre::Result<()> {
     assert_eq!(gauge(), Some(5.0), "a lower round leaves the highest");
     assert!(!handler.behind_consensus(0, window, None).await, "inside the executed epoch's window");
     assert_eq!(gauge(), Some(5.0), "a certificate of the executed epoch does not move it");
-    assert!(!handler.behind_consensus(1, window, None).await, "the window's last round is kept");
-    assert_eq!(gauge(), Some(f64::from(window)));
-    assert!(handler.behind_consensus(1, window + 1, None).await, "past the window is behind");
-    assert_eq!(gauge(), Some(f64::from(window + 1)));
+    let entry_window = tn_types::dag_rebuild_window(config.parameters().gc_depth);
+    assert!(!handler.behind_consensus(1, entry_window, None).await, "the window's last round");
+    assert_eq!(gauge(), Some(f64::from(entry_window)));
+    assert!(handler.behind_consensus(1, entry_window + 1, None).await, "past the window is behind");
+    assert_eq!(gauge(), Some(f64::from(entry_window + 1)));
     assert!(cb.app().is_cvv_inactive(), "the demotion is unchanged");
 
     // the demotion's mode change rebuilds the handler for the same epoch
@@ -5719,10 +5772,10 @@ async fn epoch_entry_gauge_records_rounds_behind() -> eyre::Result<()> {
         synchronizer.clone(),
         consensus_chain.clone(),
     );
-    assert_eq!(gauge(), Some(f64::from(window + 1)), "a mode change keeps the epoch's value");
+    assert_eq!(gauge(), Some(f64::from(entry_window + 1)), "a mode change keeps the epoch's value");
 
     // a handler of the epoch the rounds belong to keeps them; one of a later epoch starts at zero
-    for (epoch, expected) in [(1, f64::from(window + 1)), (2, 0.0)] {
+    for (epoch, expected) in [(1, f64::from(entry_window + 1)), (2, 0.0)] {
         let fixture = CommitteeFixture::builder(MemDatabase::default)
             .randomize_ports(true)
             .epoch(epoch)

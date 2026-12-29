@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use jsonrpsee::core::RpcResult;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
-use reth_evm::ConfigureEvm;
-use reth_primitives_traits::{BlockBody, BlockHeader};
+use reth_evm::{ConfigureEvm, EvmEnvFor};
+use reth_primitives_traits::{BlockBody, BlockHeader, Recovered};
 use reth_rpc_api::TraceApiServer;
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
@@ -32,7 +32,7 @@ use reth_rpc_eth_types::{
 };
 use reth_storage_api::{BlockNumReader, BlockReader};
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
-use reth_transaction_pool::{PoolPooledTx, PoolTransaction, TransactionPool};
+use reth_transaction_pool::{PoolConsensusTx, PoolPooledTx, PoolTransaction, TransactionPool};
 use revm::{context_interface::result::ResultAndState, DatabaseCommit};
 use revm_inspectors::{
     opcode::OpcodeGasInspector,
@@ -136,11 +136,35 @@ where
         trace_types: HashSet<TraceType>,
         block_id: Option<BlockId>,
     ) -> Result<TraceResults, Eth::Error> {
-        let permit = self.trace_task_permit().await?;
-        let tx = recover_raw_transaction::<PoolPooledTx<Eth::Pool>>(&tx)?
-            .map(<Eth::Pool as TransactionPool>::Transaction::pooled_into_consensus);
-
+        let tx = Self::decode_raw_transaction(&tx)?;
         let (evm_env, at) = self.eth_api().evm_env_at(block_id.unwrap_or_default()).await?;
+        self.trace_raw_transaction_with_env(tx, trace_types, evm_env, at).await
+    }
+
+    /// Decode a raw transaction and recover its signer, as [`Self::trace_raw_transaction`]
+    /// does before it resolves the block.
+    ///
+    /// TN(TN-0211): split out so TN's `trace_rawTransaction` handler decodes first too.
+    pub fn decode_raw_transaction(
+        tx: &[u8],
+    ) -> Result<Recovered<PoolConsensusTx<Eth::Pool>>, Eth::Error> {
+        Ok(recover_raw_transaction::<PoolPooledTx<Eth::Pool>>(tx)?
+            .map(<Eth::Pool as TransactionPool>::Transaction::pooled_into_consensus))
+    }
+
+    /// [`Self::trace_raw_transaction`] of a recovered transaction in an environment the caller
+    /// resolved, on the state of `at`.
+    ///
+    /// TN(TN-0211): TN's `trace_rawTransaction` handler resolves `latest` and `pending` with the
+    /// worker's epoch base fee instead of the header's.
+    pub async fn trace_raw_transaction_with_env(
+        &self,
+        tx: Recovered<PoolConsensusTx<Eth::Pool>>,
+        trace_types: HashSet<TraceType>,
+        evm_env: EvmEnvFor<Eth::Evm>,
+        at: BlockId,
+    ) -> Result<TraceResults, Eth::Error> {
+        let permit = self.trace_task_permit().await?;
         let tx_env = self.eth_api().evm_config().tx_env(tx);
 
         let config = TracingInspectorConfig::from_parity_config(&trace_types);
@@ -165,12 +189,24 @@ where
         calls: Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>,
         block_id: Option<BlockId>,
     ) -> Result<Vec<TraceResults>, Eth::Error> {
+        let (evm_env, at) = self.eth_api().evm_env_at(block_id.unwrap_or_default()).await?;
+        self.trace_call_many_with_env(calls, evm_env, at).await
+    }
+
+    /// [`Self::trace_call_many`] in an environment the caller resolved, on the state of `at`.
+    ///
+    /// TN(TN-0211): TN's `trace_callMany` handler resolves `latest` and `pending` with the
+    /// worker's epoch base fee instead of the header's.
+    pub async fn trace_call_many_with_env(
+        &self,
+        calls: Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>,
+        evm_env: EvmEnvFor<Eth::Evm>,
+        at: BlockId,
+    ) -> Result<Vec<TraceResults>, Eth::Error> {
         // TN(TN-0057): the request shares one gas budget, as a block's transactions do.
         let gas_budget = self.eth_api().call_gas_limit();
         call_many::check_call_count(gas_budget, calls.len()).map_err(Eth::Error::from_eth_err)?;
         let permit = self.trace_task_permit().await?;
-        let at = block_id.unwrap_or_default();
-        let (evm_env, at) = self.eth_api().evm_env_at(at).await?;
 
         // execute all transactions on top of each other and record the traces
         self.eth_api()
@@ -1072,6 +1108,37 @@ mod tests {
             matches!(&err, EthApiError::InvalidParams(m) if m == "request exceeds the gas budget of 50000"),
             "{err:?}"
         );
+    }
+
+    /// TN(TN-0211): `trace_rawTransaction` decodes the transaction before it resolves the block,
+    /// as upstream does, so malformed bytes at an unknown block get the decode error.
+    #[tokio::test]
+    async fn trace_raw_transaction_decodes_before_resolving_the_block() {
+        use crate::EthApiBuilder;
+        use reth_evm_ethereum::EthEvmConfig;
+        use reth_network_api::noop::NoopNetwork;
+        use reth_provider::test_utils::MockEthProvider;
+        use reth_rpc_eth_api::helpers::LoadState as _;
+        use reth_transaction_pool::test_utils::testing_pool;
+
+        let provider = MockEthProvider::default();
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default());
+        let unknown = BlockId::number(99);
+        assert!(api.eth_api().evm_env_at(unknown).await.is_err(), "block 99 must be unknown");
+
+        let types = std::iter::once(TraceType::Trace).collect();
+        let err = api
+            .trace_raw_transaction(Bytes::from_static(&[0x02, 0xff]), types, Some(unknown))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EthApiError::FailedToDecodeSignedTransaction), "{err:?}");
     }
 
     #[tokio::test]

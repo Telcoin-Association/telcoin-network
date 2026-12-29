@@ -2,7 +2,7 @@
 
 use crate::{
     error::{TNRpcError, TelcoinNetworkRpcResult},
-    ConsensusStorageError, EngineToPrimary, RpcAdmissionSnapshot, RpcNodeInfo,
+    ConsensusStorageError, EngineToPrimary, RpcAdmissionSnapshot, RpcNodeInfo, RpcSigningStatus,
 };
 use alloy::{
     eips::{BlockId, BlockNumberOrTag},
@@ -138,6 +138,14 @@ pub trait TelcoinNetworkRpcExtApi {
     /// transient modes such as `CvvInactive` while a restarted node catches up.
     #[method(name = "nodeMode")]
     async fn node_mode(&self) -> TelcoinNetworkRpcResult<NodeMode>;
+    /// Return whether this node signed a header or a vote in the recent rounds of its current
+    /// epoch, with the rounds and age the answer rests on.
+    ///
+    /// `signing` is true only for an active committee member whose newest signature is at most
+    /// [`RpcSigningStatus::WINDOW_ROUNDS`] rounds below the highest round it knows of and at most
+    /// [`RpcSigningStatus::WINDOW`] old. Read from memory at call time; it touches no storage.
+    #[method(name = "signingStatus")]
+    async fn signing_status(&self) -> TelcoinNetworkRpcResult<RpcSigningStatus>;
     /// Return the node's admission snapshot: for each swarm, its connection admission status and
     /// every BLS key it tracks, with the key's slots, addresses and whether its PeerId is in the
     /// swarm's authorized set.
@@ -499,6 +507,10 @@ where
 
     async fn node_mode(&self) -> TelcoinNetworkRpcResult<NodeMode> {
         Ok(self.inner_node_network.node_mode())
+    }
+
+    async fn signing_status(&self) -> TelcoinNetworkRpcResult<RpcSigningStatus> {
+        Ok(RpcSigningStatus::new(self.inner_node_network.signing_activity()))
     }
 
     async fn admission_snapshot(&self) -> TelcoinNetworkRpcResult<RpcAdmissionSnapshot> {
@@ -1037,7 +1049,7 @@ mod tests {
     use super::*;
     use crate::{
         RpcAdmissionEntry, RpcAdmissionFallback, RpcAdmissionMode, RpcAdmissionSlot,
-        RpcAdmissionStatus, RpcEntrySource, RpcSwarmAdmission,
+        RpcAdmissionStatus, RpcEntrySource, RpcSigningActivity, RpcSwarmAdmission,
     };
     use jsonrpsee::core::{server::MethodsError, to_json_value, EmptyServerParams, JsonValue};
     use jsonrpsee_types::ErrorObjectOwned;
@@ -1403,6 +1415,8 @@ mod tests {
         /// Returned by `admission_snapshot`; `None` until a test sets one, as on a node whose
         /// networks have not started.
         snapshot: Option<RpcAdmissionSnapshot>,
+        /// Returned by `signing_activity`.
+        signing: RpcSigningActivity,
     }
 
     impl FakePrimary {
@@ -1421,6 +1435,7 @@ mod tests {
                 thread_gate: None,
                 reads: Arc::default(),
                 snapshot: None,
+                signing: RpcSigningActivity::default(),
             }
         }
 
@@ -1473,6 +1488,10 @@ mod tests {
 
         fn node_mode(&self) -> NodeMode {
             unreachable!("node mode is not exercised by these tests")
+        }
+
+        fn signing_activity(&self) -> RpcSigningActivity {
+            self.signing
         }
 
         async fn admission_snapshot(&self) -> Option<RpcAdmissionSnapshot> {
@@ -2402,5 +2421,138 @@ mod tests {
             (RpcEntrySource::Stub, "stub"),
             (RpcEntrySource::Unresolved, "unresolved"),
         ]);
+    }
+
+    /// The signing record of an active committee member that signed a header and a vote in the
+    /// round it is in, two seconds ago.
+    fn signing_member() -> RpcSigningActivity {
+        RpcSigningActivity {
+            epoch: 5,
+            node_mode: NodeMode::CvvActive,
+            current_round: 40,
+            last_header_round: Some(40),
+            last_vote_round: Some(39),
+            since_last_signature: Some(Duration::from_secs(2)),
+        }
+    }
+
+    /// `tn_signingStatus` reports a committee member that signs in the round it is in as signing,
+    /// with every field the method documents, in camelCase, and a response that parses back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signing_status_reports_a_participating_committee_member() {
+        pin_forks();
+        let mut primary = FakePrimary::new(ConsensusHeader::default(), Vec::new());
+        primary.signing = signing_member();
+        let rpc = TestRpc::new("signing-status", primary);
+        let module = rpc.ext.into_rpc();
+
+        let response: JsonValue = module
+            .call("tn_signingStatus", EmptyServerParams::new())
+            .await
+            .expect("the signing status is always served");
+
+        assert_eq!(
+            response,
+            json_object([
+                ("epoch", to_json(5)),
+                ("nodeMode", to_json("CvvActive")),
+                ("currentRound", to_json(40)),
+                ("lastHeaderRound", to_json(40)),
+                ("lastVoteRound", to_json(39)),
+                ("lastSignatureAgeMs", to_json(2000)),
+                ("signing", to_json(true)),
+            ])
+        );
+        let status = RpcSigningStatus::deserialize(response).expect("round-trips");
+        assert_eq!(status, RpcSigningStatus::new(signing_member()));
+    }
+
+    /// A node outside the committee follows consensus as an observer and signs nothing, so it is
+    /// not signing; its unset rounds and age serialize as `null`.
+    #[test]
+    fn signing_status_is_false_outside_the_committee() {
+        let observer = RpcSigningActivity {
+            node_mode: NodeMode::Observer,
+            last_header_round: None,
+            last_vote_round: None,
+            since_last_signature: None,
+            ..signing_member()
+        };
+
+        let status = RpcSigningStatus::new(observer);
+
+        assert!(!status.signing);
+        let json = to_json(&status);
+        for field in ["lastHeaderRound", "lastVoteRound", "lastSignatureAgeMs"] {
+            assert_eq!(json[field], JsonValue::Null, "{field}");
+        }
+        // even a fresh signature does not make a node outside the active committee signing,
+        // as for a validator demoted to catch up moments after it signed
+        for node_mode in [NodeMode::Observer, NodeMode::CvvInactive] {
+            assert!(
+                !RpcSigningStatus::new(RpcSigningActivity { node_mode, ..signing_member() })
+                    .signing
+            );
+        }
+    }
+
+    /// A committee member whose newest signature trails the highest round it knows of by more
+    /// than `WINDOW_ROUNDS` is behind and not signing, however recent that signature is. At the
+    /// edge of the window it still counts.
+    #[test]
+    fn signing_status_is_false_for_a_node_behind() {
+        // the newest signature is the round-40 header
+        let at_edge = RpcSigningActivity {
+            current_round: 40 + RpcSigningStatus::WINDOW_ROUNDS,
+            ..signing_member()
+        };
+        let behind = RpcSigningActivity { current_round: at_edge.current_round + 1, ..at_edge };
+
+        assert!(RpcSigningStatus::new(at_edge).signing);
+        assert!(!RpcSigningStatus::new(behind).signing);
+        // without the header the round-39 vote is the newest, which a vote alone can be
+        let vote_only = RpcSigningActivity { last_header_round: None, ..at_edge };
+        assert!(!RpcSigningStatus::new(vote_only).signing);
+        let vote_only_at_edge =
+            RpcSigningActivity { current_round: 39 + RpcSigningStatus::WINDOW_ROUNDS, ..vote_only };
+        assert!(RpcSigningStatus::new(vote_only_at_edge).signing);
+    }
+
+    /// Entering an epoch starts its record empty, so a committee member is not signing until it
+    /// proposes a header or creates a vote in the new epoch.
+    #[test]
+    fn signing_status_is_false_in_a_fresh_epoch_before_it_signs() {
+        let fresh = RpcSigningActivity {
+            epoch: 6,
+            current_round: 1,
+            last_header_round: None,
+            last_vote_round: None,
+            since_last_signature: None,
+            ..signing_member()
+        };
+
+        let status = RpcSigningStatus::new(fresh);
+
+        assert!(!status.signing);
+        assert_eq!((status.epoch, status.last_signature_age_ms), (6, None));
+    }
+
+    /// A node cut off from its peers learns of no newer round, so its newest signature stays at
+    /// the round it knows of; once that signature is older than `WINDOW` the node is not signing.
+    #[test]
+    fn signing_status_is_false_once_the_newest_signature_is_too_old() {
+        let at_edge = RpcSigningActivity {
+            since_last_signature: Some(RpcSigningStatus::WINDOW),
+            ..signing_member()
+        };
+        let stale = RpcSigningActivity {
+            since_last_signature: Some(RpcSigningStatus::WINDOW + Duration::from_millis(1)),
+            ..signing_member()
+        };
+
+        assert!(RpcSigningStatus::new(at_edge).signing);
+        let status = RpcSigningStatus::new(stale);
+        assert!(!status.signing);
+        assert_eq!(status.last_signature_age_ms, Some(30_001));
     }
 }

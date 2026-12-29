@@ -118,7 +118,8 @@ pub struct RethCommand {
     /// TN applies the per-transaction byte and gas limits at admission. The byte limit
     /// must fit within the batch protocol's byte limit. Queued and basefee transactions
     /// expire according to `--txpool.lifetime`, with reth's local-origin exemptions unless
-    /// `--txpool.nolocals` is set. A zero lifetime expires at the next timer sweep.
+    /// `--txpool.nolocals` is set. Private transactions (`--forward-txs-mirror` copies) expire
+    /// after the same lifetime from any subpool. A zero lifetime expires at the next timer sweep.
     /// `--txpool.minimum-priority-fee` is unsupported and rejected at pool startup, since
     /// TN's fee policy permits zero-tip transactions.
     #[clap(flatten)]
@@ -525,8 +526,11 @@ impl RethConfig {
 
         // The forwarding args are TN-only: take them out before `rpc` converts into reth's args,
         // which have no field for them.
-        let tx_forward =
-            TxForwardConfig { targets: rpc.forward_txs.take(), sanitize: rpc.sanitize_txs };
+        let tx_forward = TxForwardConfig {
+            targets: rpc.forward_txs.take(),
+            sanitize: rpc.sanitize_txs,
+            mirror: rpc.forward_txs_mirror,
+        };
 
         let mut this = NodeConfig {
             config: None,
@@ -1054,13 +1058,14 @@ mod tests {
             "--forward-txs",
             "10.0.0.1,10.0.0.2:8566",
             "--sanitize-txs",
+            "--forward-txs-mirror",
         ])?;
         let expected = crate::rpc_tx_forward::parse_forward_targets("10.0.0.1,10.0.0.2:8566")?;
 
         let config = RethConfig::new(reth_command, None, tmp_dir.path(), true, chain.clone());
         assert_eq!(
             config.tx_forward(),
-            &TxForwardConfig { targets: Some(expected), sanitize: true }
+            &TxForwardConfig { targets: Some(expected), sanitize: true, mirror: true }
         );
 
         let reth_command = RethCommand::try_parse_from(["tn-reth"])?;

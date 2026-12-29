@@ -50,7 +50,7 @@ use tn_types::{
     BlsPublicKey, BootstrapServer, Committee, ConsensusHeader, ConsensusHeaderDigest,
     ConsensusNumHash, ConsensusOutput, Database as TNDatabase, EngineUpdate, Epoch, EpochRecord,
     Multiaddr, NetworkPublicKey, P2pNode, Protocol, SealedHeader, ShutdownNotifier, TaskError,
-    TaskManager, TaskSpawner, TimestampSec, WorkerId, DEFAULT_WORKER_ID,
+    TaskManager, TaskSpawner, TimestampMs, TimestampSec, WorkerId, DEFAULT_WORKER_ID,
 };
 // The canonical worker-attribution helper lives in `tn-types` (one implementation, no drift);
 // re-export so the crate-internal call sites and tests keep referring to it by bare name.
@@ -345,6 +345,10 @@ pub(crate) struct EpochManager<P, DB> {
     /// to the DB). Carried across epochs to avoid waiting on consensus that was stored but never
     /// sent to the engine.
     last_forwarded_consensus_number: u64,
+
+    /// Commit timestamp of the closing output of the epoch whose close this node detected live,
+    /// taken when the next `run_epoch` starts to set `tn_epoch_entry_lag_seconds`.
+    closing_committed_at: Option<TimestampMs>,
 
     /// Handle to the epoch pack files that durably store consensus data. Persisted on startup and
     /// at shutdown; read by the fetch tasks that backfill missing epochs.
@@ -911,6 +915,7 @@ where
             worker_event_streams,
             last_consensus_header: None,
             last_forwarded_consensus_number: 0,
+            closing_committed_at: None,
             consensus_chain,
             genesis_committee,
             certificate_pack: None,
@@ -1690,12 +1695,28 @@ where
         // that actually performs the one-time install.
         network_config.peer_config().score_config.validate()?;
 
+        // Reject an outbound-floor factor outside 0.0..=1.0, which would stop the prune from
+        // removing peers this node dialed or silently turn the floor off (issue #1939).
+        network_config.peer_config().validate()?;
+
         // Validate the operator-provided kad cadences before installing them into either swarm,
         // so a zero replication interval fails here instead of panicking a critical network task.
         network_config.libp2p_config().validate()?;
 
         // Include inactive configured workers: their swarms also live for the whole process.
         network_config.validate_process_budget(workers.len().saturating_add(1))?;
+
+        // Reject a key exchange group list this build cannot negotiate before any swarm is built.
+        network_config.validate_key_exchange_groups()?;
+
+        // Log the effective key exchange policy once per process start, after the validation.
+        info!(
+            target: "epoch-manager",
+            key_exchange_groups = ?network_config.quic_config().key_exchange_groups,
+            require_post_quantum_key_exchange =
+                network_config.quic_config().require_post_quantum_key_exchange,
+            "effective QUIC key exchange policy"
+        );
 
         // Validate once before constructing any swarm. All workers and the primary
         // share this process-lifetime accounting instance, including across epochs.

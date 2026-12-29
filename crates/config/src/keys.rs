@@ -8,24 +8,31 @@
 //! authenticates each guess with the AEAD tag, so a wrong round count (or passphrase) can
 //! never decrypt a key. A key that only opens at 1 round was written by an insecure or
 //! poisoned build and is warned about loudly.
+//!
+//! [`KeyConfig::rewrap`] changes the passphrase: it writes the same format with a fresh salt
+//! and nonce, and keeps the previous file as `bls.kw.bak` until a node opens the new one
+//! ([`KeyConfig::remove_rewrap_backup`]).
 
 use crate::{
-    TelcoinDirs, BLS_KEYFILE, BLS_WRAPPED_KEYFILE, PRIMARY_NETWORK_SEED_FILE,
-    WORKER_NETWORK_SEED_FILE,
+    locked::LockedBox, TelcoinDirs, BLS_KEYFILE, BLS_WRAPPED_KEYFILE, BLS_WRAPPED_KEYFILE_BACKUP,
+    PRIMARY_NETWORK_SEED_FILE, WORKER_NETWORK_SEED_FILE,
 };
 // A dependency only for its `zeroize` feature, which clears the expanded AES round-key
 // schedule (invertible back to the wrapping key) when the cipher objects below drop.
 use aes as _;
 use aes_gcm_siv::{aead::Aead as _, Aes256GcmSiv, Key, KeyInit, Nonce};
+// A dependency only for its `zeroize` feature, which lets `generate_network_keypair` clear the
+// hasher that held the BLS signature the network secret is hashed from.
+use blake3 as _;
 use pbkdf2::pbkdf2_hmac;
 use rand::{rngs::StdRng, Rng as _, SeedableRng};
 use sha2::Sha256;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use tn_types::{
     construct_proof_of_possession_message, Address, BlsKeypair, BlsPublicKey, BlsSignature,
     BlsSigner, DefaultHashFunction, NetworkKeypair, NetworkPublicKey, Signer, WorkerId,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// The work factor for PBKDF2 is implemented through an iteration count, which is based on the
 /// internal hashing algorithm used. HMAC-SHA-256 is widely supported and is recommended by NIST.
@@ -119,6 +126,12 @@ fn tighten_empty_keys_dir(_path: &std::path::Path) -> std::io::Result<()> {
 /// are fully on disk - a failure part-way (a filesystem that rejects the write, a crash)
 /// leaves the old keyfile intact instead of truncated. A re-run over a keyfile written by an
 /// older build replaces it with an owner-only one for the same reason.
+///
+/// The directory is synced after the rename, so the new entry is on disk when this returns and
+/// two calls reach the disk in the order they were made: `keytool rewrap` writes `bls.kw.bak`
+/// before it replaces `bls.kw`, and a crash cannot keep the second without the first. A failed
+/// directory sync is returned as an error even though the rename already happened, unless the
+/// filesystem cannot sync a directory at all ([`dir_sync_result`]).
 fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
@@ -148,7 +161,54 @@ fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<
     // one whose contents never landed.
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp_path, path)
+    std::fs::rename(&tmp_path, path)?;
+    sync_parent_dir(path).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("{} was replaced, but syncing its directory failed: {e}", path.display()),
+        )
+    })
+}
+
+/// Fsync the directory that holds `path`'s entry, so a rename into it survives a crash. The
+/// file's own fsync does not cover the entry that names it.
+#[cfg(unix)]
+fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    dir_sync_result(std::fs::File::open(dir)?.sync_all())
+}
+
+/// `synced`, the result of a directory fsync, with a filesystem that cannot sync a directory at
+/// all treated as success.
+///
+/// Some filesystems refuse an fsync on a directory: `EINVAL` (`InvalidInput`), or `EOPNOTSUPP` or
+/// `ENOSYS` (`Unsupported`), on some FUSE, 9p and shared-folder mounts. There a rename is as
+/// durable as the filesystem makes it, as every key write was before directories were synced,
+/// and failing would stop `keytool generate` after its first key file. PostgreSQL ignores
+/// `EINVAL` on a directory fsync for the same reason (`fsync_fname_ext`). Any other error is
+/// returned.
+#[cfg(unix)]
+fn dir_sync_result(synced: std::io::Result<()>) -> std::io::Result<()> {
+    match synced {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// A no-op: off unix there is no portable way to open and sync a directory.
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The group/other-accessible mode of `path`, `None` when the mode is owner-only or `path`
@@ -214,7 +274,36 @@ fn key_file_exists(path: &std::path::Path) -> eyre::Result<bool> {
     std::fs::exists(path).map_err(|e| eyre::eyre!("cannot check key file {}: {e}", path.display()))
 }
 
+/// Read the key file at `path`, naming it in the error.
+///
+/// The contents may be the BLS private key in Base58, so they are returned in a [`Zeroizing`].
+fn read_key_file(path: &std::path::Path) -> eyre::Result<Zeroizing<String>> {
+    std::fs::read_to_string(path)
+        .map(Zeroizing::new)
+        .map_err(|e| eyre::eyre!("cannot read key file {}: {e}", path.display()))
+}
+
+/// The digest of a wrapped keyfile's contents, kept to tell later whether the file was replaced.
+/// The contents are AEAD ciphertext, so the digest gives nothing away about the key.
+fn wrapped_keyfile_digest(contents: &str) -> [u8; 32] {
+    let mut hasher = DefaultHashFunction::new();
+    hasher.update(contents.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
 /// Private key material and derivation inputs shared by a key manager.
+///
+/// Kept in a [`LockedBox`]: on pages of its own, locked into RAM and left out of core dumps, and
+/// cleared when the last [`KeyConfig`] drops (issue #1732). Both keypairs store their secrets
+/// inline (blst's scalar and ed25519-dalek's `SigningKey`), so the secrets are on those pages.
+///
+/// Only those two keys are. Other copies of key material are in ordinary memory, kept out of core
+/// dumps by the process-wide settings (`harden_process` in the CLI) but not out of swap:
+/// - the worker keypairs, which [`KeyConfig::worker_network_keypair`] derives on each call and
+///   returns by value;
+/// - the network layer's own copies of every network keypair: the swarm's identity, gossipsub's
+///   message signer and the keypair that co-signs the node record;
+/// - short-lived copies made while the key is read or a network key is derived.
 struct KeyConfigInner {
     /// DO NOT expose the private key to other code. Tests provide their own primary key.
     /// Use the BlsSigner trait for signing for the primary.
@@ -227,6 +316,10 @@ struct KeyConfigInner {
     /// True when the BLS key is kept on disk in the cleartext keyfile (`bls.key`) rather than
     /// wrapped with a passphrase (`bls.kw`); see [`KeyConfig::bls_key_is_cleartext`].
     bls_key_cleartext: bool,
+    /// The [`wrapped_keyfile_digest`] of the `bls.kw` contents [`KeyConfig::read_config`]
+    /// unwrapped the key from; `None` for a key that was not read from `bls.kw`. Lets
+    /// [`KeyConfig::remove_rewrap_backup`] tell whether the file is still the one that opened.
+    wrapped_keyfile_digest: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for KeyConfigInner {
@@ -237,6 +330,7 @@ impl std::fmt::Debug for KeyConfigInner {
             .field("primary_network_keypair", &self.primary_network_keypair)
             .field("worker_network_seed", &"[REDACTED]")
             .field("bls_key_cleartext", &self.bls_key_cleartext)
+            .field("wrapped_keyfile_digest", &self.wrapped_keyfile_digest)
             .finish()
     }
 }
@@ -254,7 +348,7 @@ impl std::fmt::Debug for KeyConfigInner {
 /// does NOT need to be stored on disk or otherwise saved.
 #[derive(Debug, Clone)]
 pub struct KeyConfig {
-    inner: Arc<KeyConfigInner>,
+    inner: Arc<LockedBox<KeyConfigInner>>,
 }
 
 impl KeyConfig {
@@ -333,7 +427,8 @@ impl KeyConfig {
                     warn_weak_kdf(&format!(
                         "BLS keyfile is protected by a weak KDF ({rounds} PBKDF2 round(s) instead \
                          of {PBKDF2_HMAC_ROUNDS}); it was written by an insecure or poisoned \
-                         build. Re-wrap it with a production binary."
+                         build. Re-wrap it with a production binary: `keytool rewrap`, which \
+                         accepts the same passphrase as the new one."
                     ));
                 }
                 return Ok(keypair);
@@ -407,6 +502,8 @@ impl KeyConfig {
                 .unwrap_or_else(|_| "worker network keypair".to_string());
         let bytes = Zeroizing::new(bs58::decode(contents.as_str().trim()).into_vec()?);
         let bls_key_cleartext = passphrase.is_none();
+        let wrapped_keyfile_digest =
+            passphrase.is_some().then(|| wrapped_keyfile_digest(&contents));
         let primary_keypair = if let Some(passphrase) = passphrase {
             Self::unwrap_bls_key(&bytes, &passphrase)?
         } else {
@@ -415,13 +512,160 @@ impl KeyConfig {
         let primary_network_keypair =
             Self::generate_network_keypair(&primary_keypair, &primary_seed);
         Ok(Self {
-            inner: Arc::new(KeyConfigInner {
+            inner: Arc::new(LockedBox::new(KeyConfigInner {
                 primary_keypair,
                 primary_network_keypair,
                 worker_network_seed: worker_seed,
                 bls_key_cleartext,
-            }),
+                wrapped_keyfile_digest,
+            })),
         })
+    }
+
+    /// Re-encrypt the wrapped BLS key (`bls.kw`) under a new passphrase.
+    ///
+    /// Opens `bls.kw` with `passphrase` first and calls `new_passphrase` only once it has
+    /// opened, so a wrong current passphrase fails before the new one is asked for. The key does
+    /// not change, so its public key, the network keys derived from it and `node-info.yaml` stay
+    /// valid. The new file is wrapped at the production work factor, which also upgrades a key
+    /// that was wrapped at a weak one; the new passphrase may equal the current one for that.
+    /// An empty new passphrase is refused, as every passphrase source refuses one.
+    ///
+    /// The current file is copied byte for byte to `bls.kw.bak`
+    /// ([`BLS_WRAPPED_KEYFILE_BACKUP`]), and then the new contents replace `bls.kw`. Both writes go
+    /// through an owner-only temp file, fsync and rename, so a failed or interrupted rewrap leaves
+    /// `bls.kw` whole: the old file, or the new one. The backup stays until a node opens the new
+    /// file ([`Self::remove_rewrap_backup`]); a second rewrap before that replaces it.
+    ///
+    /// Returns the BLS public key of the rewrapped key.
+    pub fn rewrap<TND: TelcoinDirs>(
+        tn_datadir: &TND,
+        passphrase: Zeroizing<String>,
+        new_passphrase: impl FnOnce() -> eyre::Result<Zeroizing<String>>,
+    ) -> eyre::Result<BlsPublicKey> {
+        Self::rewrap_with_rounds(tn_datadir, passphrase, new_passphrase, PBKDF2_HMAC_ROUNDS)
+    }
+
+    /// [`Self::rewrap`] with a caller-chosen, intentionally weak PBKDF2 round count for the new
+    /// file. NEVER call this outside tests.
+    #[cfg(feature = "test-utils")]
+    pub fn rewrap_insecure<TND: TelcoinDirs>(
+        tn_datadir: &TND,
+        passphrase: Zeroizing<String>,
+        new_passphrase: impl FnOnce() -> eyre::Result<Zeroizing<String>>,
+        rounds: u32,
+    ) -> eyre::Result<BlsPublicKey> {
+        if rounds == 0 {
+            return Err(eyre::eyre!("invalid PBKDF2 round count: must be >= 1"));
+        }
+        tracing::warn!(
+            target: "tn::config",
+            "rewrapping BLS key with INSECURE PBKDF2 rounds = {rounds} - test use only"
+        );
+        Self::rewrap_with_rounds(tn_datadir, passphrase, new_passphrase, rounds)
+    }
+
+    /// Shared implementation of [`Self::rewrap`] and [`Self::rewrap_insecure`]: the new file is
+    /// wrapped at `rounds`.
+    fn rewrap_with_rounds<TND: TelcoinDirs>(
+        tn_datadir: &TND,
+        passphrase: Zeroizing<String>,
+        new_passphrase: impl FnOnce() -> eyre::Result<Zeroizing<String>>,
+        rounds: u32,
+    ) -> eyre::Result<BlsPublicKey> {
+        let keys_dir = tn_datadir.node_keys_path();
+        let keyfile = keys_dir.join(BLS_WRAPPED_KEYFILE);
+        if !key_file_exists(&keyfile)? {
+            return Err(eyre::eyre!(
+                "no encrypted key file {}: only a passphrase-encrypted BLS key can be rewrapped, \
+                 and a cleartext {BLS_KEYFILE} has no passphrase to change",
+                keyfile.display()
+            ));
+        }
+        // read once: these exact bytes are the ones decrypted and the ones kept as the backup
+        let contents = read_key_file(&keyfile)?;
+        let bytes = Zeroizing::new(bs58::decode(contents.as_str().trim()).into_vec()?);
+        let keypair = Self::unwrap_bls_key(&bytes, &passphrase)?;
+        drop(passphrase);
+
+        let new_passphrase = new_passphrase()?;
+        if new_passphrase.is_empty() {
+            return Err(eyre::eyre!("refusing to wrap the BLS key with an empty passphrase"));
+        }
+        let wrapped = Self::wrap_bls_key(&keypair, &new_passphrase, rounds)?;
+        drop(new_passphrase);
+
+        let backup = keys_dir.join(BLS_WRAPPED_KEYFILE_BACKUP);
+        write_secret_file(&backup, &contents).map_err(|e| {
+            eyre::eyre!(
+                "cannot write {}: {e}; {} is unchanged",
+                backup.display(),
+                keyfile.display()
+            )
+        })?;
+        write_secret_file(&keyfile, &wrapped).map_err(|e| {
+            // a failed directory sync comes after the rename, so read back which key it holds
+            if read_key_file(&keyfile).is_ok_and(|now| *now == *contents) {
+                eyre::eyre!(
+                    "cannot replace {}: {e}; it is unchanged and still opens with the current \
+                     passphrase",
+                    keyfile.display()
+                )
+            } else {
+                eyre::eyre!(
+                    "cannot replace {} durably: {e}; {} holds the key under the current passphrase",
+                    keyfile.display(),
+                    backup.display()
+                )
+            }
+        })?;
+        Ok(*keypair.public())
+    }
+
+    /// Remove the `bls.kw.bak` ([`BLS_WRAPPED_KEYFILE_BACKUP`]) that [`Self::rewrap`] keeps, now
+    /// that this config has opened the current `bls.kw`.
+    ///
+    /// The backup is the key wrapped under the previous passphrase, kept so that a mistyped or
+    /// lost new passphrase does not lock the key away. It is removed only when this config was
+    /// read from `bls.kw` by [`Self::read_config`] and `bls.kw` still holds the bytes it was read
+    /// from: then the passphrase in use opens the current file and the backup has done its job.
+    /// It is kept when `bls.kw` changed after the read (a rewrap that ran in between), when the
+    /// key came from the cleartext `bls.key`, and for [`Self::new_with_testing_key`]. A removal
+    /// is logged at info and a kept backup beside a changed `bls.kw` at warn.
+    ///
+    /// Returns the removed path, or `None` when nothing was removed.
+    pub fn remove_rewrap_backup<TND: TelcoinDirs>(
+        &self,
+        tn_datadir: &TND,
+    ) -> eyre::Result<Option<PathBuf>> {
+        let Some(read_digest) = self.inner.wrapped_keyfile_digest else {
+            return Ok(None);
+        };
+        let keys_dir = tn_datadir.node_keys_path();
+        let backup = keys_dir.join(BLS_WRAPPED_KEYFILE_BACKUP);
+        if !key_file_exists(&backup)? {
+            return Ok(None);
+        }
+        let keyfile = keys_dir.join(BLS_WRAPPED_KEYFILE);
+        if wrapped_keyfile_digest(&read_key_file(&keyfile)?) != read_digest {
+            tracing::warn!(
+                target: "tn::config",
+                "{} changed after this node opened it; keeping {}",
+                keyfile.display(),
+                backup.display()
+            );
+            return Ok(None);
+        }
+        std::fs::remove_file(&backup)
+            .map_err(|e| eyre::eyre!("cannot remove {}: {e}", backup.display()))?;
+        tracing::info!(
+            target: "tn::config",
+            "removed {}, the copy of the BLS key under its previous passphrase: {} opened with \
+             the current passphrase",
+            backup.display(),
+            keyfile.display()
+        );
+        Ok(Some(backup))
     }
 
     /// Returns `true` if BLS key material exists on disk for `tn_datadir`, whether
@@ -508,12 +752,13 @@ impl KeyConfig {
             worker_seed,
         )?;
         Ok(Self {
-            inner: Arc::new(KeyConfigInner {
+            inner: Arc::new(LockedBox::new(KeyConfigInner {
                 primary_keypair,
                 primary_network_keypair,
                 worker_network_seed: worker_seed.to_string(),
                 bls_key_cleartext,
-            }),
+                wrapped_keyfile_digest: None,
+            })),
         })
     }
 
@@ -522,12 +767,13 @@ impl KeyConfig {
         let primary_network_keypair =
             Self::generate_network_keypair(&primary_keypair, "primary network keypair");
         Self {
-            inner: Arc::new(KeyConfigInner {
+            inner: Arc::new(LockedBox::new(KeyConfigInner {
                 primary_keypair,
                 primary_network_keypair,
                 worker_network_seed: "worker network keypair".to_string(),
                 bls_key_cleartext: false,
-            }),
+                wrapped_keyfile_digest: None,
+            })),
         }
     }
 
@@ -563,6 +809,9 @@ impl KeyConfig {
     /// keeps worker 0's PeerId stable for deployed nodes: that network identity is advertised
     /// on-chain and cached in peers' kad stores, so it must not change. Worker ids above 0
     /// append the id to the seed to get a distinct keypair per swarm.
+    ///
+    /// The keypair is derived on each call and returned in ordinary memory. Unlike the primary
+    /// network keypair, it is not kept on the key holder's locked pages.
     pub fn worker_network_keypair(&self, worker_id: WorkerId) -> NetworkKeypair {
         if worker_id == 0 {
             Self::generate_network_keypair(
@@ -600,11 +849,28 @@ impl KeyConfig {
 
     /// Derive a NetworkKeypair from a BLS signature, seed string and [DefaultHashFunction].
     /// This is deterministic for a given keypair and seed_str.
+    ///
+    /// The signature over the seed determines the network secret, so this function clears the
+    /// copies it holds before it returns (issue #1732): the signature, its serialized bytes, the
+    /// hasher and output reader that held them, and the secret. blst's signing code leaves its own
+    /// working copies on the stack, out of this function's reach. Like the rest of the stack they
+    /// are kept out of core dumps by the process-wide settings, but not out of swap.
     fn generate_network_keypair(primary_keypair: &BlsKeypair, seed_str: &str) -> NetworkKeypair {
+        let mut signature = primary_keypair.sign(seed_str.as_bytes());
+        let serialized = Zeroizing::new(signature.to_bytes());
+        signature.zeroize();
         let mut hasher = DefaultHashFunction::new();
-        hasher.update(&primary_keypair.sign(seed_str.as_bytes()).to_bytes());
-        let hash = hasher.finalize();
-        NetworkKeypair::ed25519_from_bytes(hash.as_bytes()[0..32].to_vec())
+        hasher.update(serialized.as_slice());
+        // The first 32 bytes of the extended output are the hash `finalize` returns. Reading them
+        // straight into a cleared buffer leaves no uncleared copy of the secret.
+        let mut secret = Zeroizing::new([0_u8; 32]);
+        let mut output = hasher.finalize_xof();
+        output.fill(secret.as_mut_slice());
+        // the hasher's buffer and the output's last block still hold the end of the signature
+        output.zeroize();
+        hasher.zeroize();
+        // `ed25519_from_bytes` clears the buffer it is given, and `secret` is cleared on drop
+        NetworkKeypair::ed25519_from_bytes(secret.as_mut_slice())
             .expect("invalid network key bytes")
     }
 }
@@ -624,6 +890,24 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    /// A directory fsync that the filesystem cannot do at all (`EINVAL`, `EOPNOTSUPP`, `ENOSYS`)
+    /// is no error, so `keytool generate` still writes every key file on such a mount; any other
+    /// failure, such as an I/O error, still is.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_sync_the_filesystem_cannot_do_is_not_an_error() {
+        use std::io::Error;
+        for errno in [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOSYS] {
+            let result = dir_sync_result(Err(Error::from_raw_os_error(errno)));
+            assert!(result.is_ok(), "errno {errno}: {result:?}");
+        }
+        for errno in [libc::EIO, libc::ENOSPC, libc::EACCES] {
+            let result = dir_sync_result(Err(Error::from_raw_os_error(errno)));
+            assert!(result.is_err(), "errno {errno} must stay an error");
+        }
+        assert!(dir_sync_result(Ok(())).is_ok());
+    }
 
     /// Re-implement the on-disk format independently of the production writer, so the reader
     /// tests pin the format contract rather than merely echoing the writer's output:
@@ -1140,6 +1424,118 @@ mod tests {
         );
     }
 
+    /// Pin the network public keys a node advertises to known answers recorded on main (issue
+    /// #1732). They are read through `KeyConfig`'s own accessors, so a change to the derivation,
+    /// to the default seeds or to the worker seed format fails the test. Network public keys are
+    /// peer identities, so any such change would change every node's PeerIds.
+    ///
+    /// Each key is also derived as main derives it, from the first 32 bytes of blake3's
+    /// `finalize`, so the extended-output read the derivation now uses is checked against it
+    /// rather than assumed.
+    #[test]
+    fn network_keypair_derivation_known_answers() {
+        let bls = BlsKeypair::from_bytes(&[0x2a_u8; 32]).expect("valid scalar");
+        let derive_as_on_main = |seed: &str| -> NetworkPublicKey {
+            let mut hasher = DefaultHashFunction::new();
+            hasher.update(&bls.sign(seed.as_bytes()).to_bytes());
+            let hash = hasher.finalize();
+            NetworkKeypair::ed25519_from_bytes(hash.as_bytes()[0..32].to_vec())
+                .expect("valid ed25519 secret")
+                .public()
+                .into()
+        };
+        let ed25519_hex = |key: NetworkPublicKey| {
+            let key = libp2p::identity::PublicKey::from(key)
+                .try_into_ed25519()
+                .expect("network keys are ed25519");
+            hex::encode(key.to_bytes())
+        };
+
+        let config = KeyConfig::new_with_testing_key(bls.copy());
+        for (name, key, seed, expected) in [
+            (
+                "primary",
+                config.primary_network_public_key(),
+                "primary network keypair",
+                "c05d3bf6a02e31d1d6b13fb45e31dbfe91b3aa3826e2b4ef04407b7ab2a08bbd",
+            ),
+            (
+                "worker 0",
+                config.worker_network_public_key(0),
+                "worker network keypair",
+                "1014dad17897bfb7de0d4f0f08fde72277ab2caa302dbf83cebc33415cc74553",
+            ),
+            (
+                "worker 1",
+                config.worker_network_public_key(1),
+                "worker network keypair 1",
+                "d81d165f3c95c5c37a825f45ff3b01643dc6f11bd7c1007e128d052f5521adc5",
+            ),
+        ] {
+            assert_eq!(key, derive_as_on_main(seed), "the {name} key derives as on main");
+            assert_eq!(ed25519_hex(key), expected, "the {name} key");
+        }
+    }
+
+    /// The seeds `generate_and_save` writes to disk are the defaults that
+    /// `network_keypair_derivation_known_answers` pins: a generated key, as saved and as read
+    /// back, gets the same network keys as the testing constructor gives the same BLS key.
+    #[test]
+    fn saved_seeds_are_the_pinned_defaults() {
+        let tmp_dir = TempDir::new().expect("tmp dir");
+        let datadir = tmp_dir.path().to_path_buf();
+        let saved = KeyConfig::generate_and_save(&datadir, None).expect("generate the key");
+        let read = KeyConfig::read_config(&datadir, None).expect("read the key back");
+        let testing = KeyConfig::new_with_testing_key(read.inner.primary_keypair.copy());
+        for (name, config) in [("saved", &saved), ("read back", &read)] {
+            assert_eq!(
+                config.primary_network_public_key(),
+                testing.primary_network_public_key(),
+                "{name}: primary"
+            );
+            for worker in [0, 1] {
+                assert_eq!(
+                    config.worker_network_public_key(worker),
+                    testing.worker_network_public_key(worker),
+                    "{name}: worker {worker}"
+                );
+            }
+        }
+    }
+
+    /// The key holder lives on pages of its own and is cleared when the last [`KeyConfig`]
+    /// drops (issue #1732): both keypairs sit inside those pages while the holder is live, the
+    /// holder outlives a dropped clone, and every byte of the pages is zero once it drops.
+    #[cfg(unix)]
+    #[test]
+    fn key_holder_is_cleared_on_drop() {
+        let config = KeyConfig::new_with_testing_key(random_keypair());
+        drop(config.clone());
+        let holder = Arc::try_unwrap(config.inner).expect("the last KeyConfig owns the holder");
+
+        let pages = holder.pages().expect("the key holder is on pages of its own");
+        let within_pages =
+            |start: usize, size: usize| pages.start <= start && start + size <= pages.end;
+        assert!(
+            within_pages(
+                std::ptr::from_ref(&holder.primary_keypair) as usize,
+                std::mem::size_of::<BlsKeypair>()
+            ),
+            "the BLS keypair is on the holder's pages"
+        );
+        assert!(
+            within_pages(
+                std::ptr::from_ref(&holder.primary_network_keypair) as usize,
+                std::mem::size_of::<NetworkKeypair>()
+            ),
+            "the network keypair is on the holder's pages"
+        );
+
+        let bytes = holder.into_cleared_bytes();
+        assert_eq!(bytes.len(), pages.len());
+        assert!(bytes.iter().all(|byte| *byte == 0), "every byte of the pages is cleared");
+    }
+
     /// Worker 0 must keep the legacy bare-seed derivation (its PeerId is advertised on-chain),
     /// worker 1 must get a distinct keypair, and derivation must be deterministic per id.
     #[test]
@@ -1293,5 +1689,238 @@ mod tests {
         assert!(!KeyConfig::read_config(&datadir, pp)
             .expect("wrapped read")
             .bls_key_is_cleartext());
+    }
+
+    fn passphrase(value: &str) -> Zeroizing<String> {
+        Zeroizing::new(value.to_string())
+    }
+
+    /// A fresh datadir holding a `bls.kw` wrapped under `current` at the test round count.
+    fn wrapped_datadir(current: &str) -> (TempDir, PathBuf, KeyConfig) {
+        let tmp_dir = TempDir::new().expect("tmp dir");
+        let datadir = tmp_dir.path().to_path_buf();
+        let generated = KeyConfig::generate_and_save_with_rounds(
+            &datadir,
+            Some(passphrase(current)),
+            TEST_ONLY_INSECURE_ROUNDS,
+        )
+        .expect("wrapped key");
+        (tmp_dir, datadir, generated)
+    }
+
+    /// Whether the `bls.kw` contents in `path` open with `passphrase` at exactly `rounds`.
+    fn opens_at(path: &std::path::Path, passphrase: &str, rounds: u32) -> bool {
+        let contents = std::fs::read_to_string(path).expect("read keyfile");
+        let bytes = bs58::decode(contents.trim()).into_vec().expect("base58");
+        let (nonce, ciphertext) = bytes[SALT_LEN..].split_at(NONCE_LEN);
+        KeyConfig::try_decrypt(passphrase, &bytes[..SALT_LEN], nonce, ciphertext, rounds).is_some()
+    }
+
+    /// After a rewrap `bls.kw` holds the same key under the new passphrase only, and
+    /// `bls.kw.bak` is the previous file byte for byte, owner-only.
+    #[test]
+    fn rewrap_changes_the_passphrase_and_keeps_the_key() {
+        let (_tmp_dir, datadir, generated) = wrapped_datadir("old");
+        let keys_dir = datadir.node_keys_path();
+        let keyfile = keys_dir.join(BLS_WRAPPED_KEYFILE);
+        let before = std::fs::read(&keyfile).expect("read bls.kw");
+
+        let public_key = KeyConfig::rewrap_with_rounds(
+            &datadir,
+            passphrase("old"),
+            || Ok(passphrase("new")),
+            TEST_ONLY_INSECURE_ROUNDS,
+        )
+        .expect("rewrap");
+        assert_eq!(public_key, generated.primary_public_key());
+
+        assert!(opens_at(&keyfile, "new", TEST_ONLY_INSECURE_ROUNDS));
+        assert!(!opens_at(&keyfile, "old", TEST_ONLY_INSECURE_ROUNDS));
+        let reopened = KeyConfig::read_config(&datadir, Some(passphrase("new"))).expect("reopen");
+        assert_eq!(
+            reopened.inner.primary_keypair.to_bytes(),
+            generated.inner.primary_keypair.to_bytes()
+        );
+
+        let backup = keys_dir.join(BLS_WRAPPED_KEYFILE_BACKUP);
+        assert_eq!(std::fs::read(&backup).expect("read bls.kw.bak"), before);
+        assert!(opens_at(&backup, "old", TEST_ONLY_INSECURE_ROUNDS));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [&keyfile, &backup] {
+                let mode = std::fs::metadata(path).expect("metadata").permissions().mode();
+                assert_eq!(mode & 0o077, 0, "{} mode {:o}", path.display(), mode & 0o7777);
+            }
+        }
+        assert!(!keys_dir.join("bls.kw.tmp").exists());
+        assert!(!keys_dir.join("bls.kw.bak.tmp").exists());
+    }
+
+    /// The production rewrap wraps at `PBKDF2_HMAC_ROUNDS`, so it upgrades a weakly wrapped key,
+    /// and accepts the current passphrase as the new one for that.
+    #[test]
+    fn rewrap_writes_at_the_production_work_factor() {
+        let (_tmp_dir, datadir, _) = wrapped_datadir("same");
+        KeyConfig::rewrap(&datadir, passphrase("same"), || Ok(passphrase("same")))
+            .expect("rewrap under the same passphrase");
+        let keyfile = datadir.node_keys_path().join(BLS_WRAPPED_KEYFILE);
+        assert!(!opens_at(&keyfile, "same", TEST_ONLY_INSECURE_ROUNDS));
+        assert!(opens_at(&keyfile, "same", PBKDF2_HMAC_ROUNDS));
+    }
+
+    /// A wrong current passphrase fails before the new passphrase is asked for, and nothing is
+    /// written.
+    #[test]
+    fn rewrap_with_a_wrong_passphrase_writes_nothing() {
+        let (_tmp_dir, datadir, _) = wrapped_datadir("right");
+        let keys_dir = datadir.node_keys_path();
+        let before = std::fs::read(keys_dir.join(BLS_WRAPPED_KEYFILE)).expect("read bls.kw");
+        let mut asked = false;
+        let err = KeyConfig::rewrap_with_rounds(
+            &datadir,
+            passphrase("wrong"),
+            || {
+                asked = true;
+                Ok(passphrase("new"))
+            },
+            TEST_ONLY_INSECURE_ROUNDS,
+        )
+        .expect_err("wrong passphrase");
+        assert!(err.to_string().contains("wrong passphrase"), "{err}");
+        assert!(!asked, "the new passphrase must not be asked for");
+        assert_eq!(std::fs::read(keys_dir.join(BLS_WRAPPED_KEYFILE)).expect("read"), before);
+        assert!(!keys_dir.join(BLS_WRAPPED_KEYFILE_BACKUP).exists());
+    }
+
+    /// An empty new passphrase is refused and nothing is written.
+    #[test]
+    fn rewrap_refuses_an_empty_new_passphrase() {
+        let (_tmp_dir, datadir, _) = wrapped_datadir("current");
+        let keys_dir = datadir.node_keys_path();
+        let before = std::fs::read(keys_dir.join(BLS_WRAPPED_KEYFILE)).expect("read bls.kw");
+        let err = KeyConfig::rewrap_with_rounds(
+            &datadir,
+            passphrase("current"),
+            || Ok(passphrase("")),
+            TEST_ONLY_INSECURE_ROUNDS,
+        )
+        .expect_err("empty new passphrase");
+        assert!(err.to_string().contains("empty passphrase"), "{err}");
+        assert_eq!(std::fs::read(keys_dir.join(BLS_WRAPPED_KEYFILE)).expect("read"), before);
+        assert!(!keys_dir.join(BLS_WRAPPED_KEYFILE_BACKUP).exists());
+    }
+
+    /// A cleartext `bls.key` has no passphrase to change: the rewrap is refused without asking
+    /// for a new passphrase or writing anything.
+    #[test]
+    fn rewrap_refuses_a_cleartext_key() {
+        let tmp_dir = TempDir::new().expect("tmp dir");
+        let datadir = tmp_dir.path().to_path_buf();
+        KeyConfig::generate_and_save_with_rounds(&datadir, None, TEST_ONLY_INSECURE_ROUNDS)
+            .expect("cleartext key");
+        let err = KeyConfig::rewrap_with_rounds(
+            &datadir,
+            passphrase("any"),
+            || panic!("the new passphrase must not be asked for"),
+            TEST_ONLY_INSECURE_ROUNDS,
+        )
+        .expect_err("cleartext key");
+        assert!(err.to_string().contains("no encrypted key file"), "{err}");
+        let keys_dir = datadir.node_keys_path();
+        assert!(!keys_dir.join(BLS_WRAPPED_KEYFILE).exists());
+        assert!(!keys_dir.join(BLS_WRAPPED_KEYFILE_BACKUP).exists());
+    }
+
+    /// A key directory the rewrap cannot write to fails the rewrap at the backup, before
+    /// `bls.kw` is touched: the file keeps its bytes and its passphrase.
+    #[cfg(unix)]
+    #[test]
+    fn rewrap_into_an_unwritable_keys_dir_leaves_the_keyfile_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_tmp_dir, datadir, _) = wrapped_datadir("current");
+        let keys_dir = datadir.node_keys_path();
+        let keyfile = keys_dir.join(BLS_WRAPPED_KEYFILE);
+        let before = std::fs::read(&keyfile).expect("read bls.kw");
+        std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o500))
+            .expect("make keys dir read-only");
+        // root writes through a read-only directory, so there is nothing to check as root
+        let probe = keys_dir.join("probe");
+        let writable = std::fs::write(&probe, "").is_ok();
+        let result = KeyConfig::rewrap_with_rounds(
+            &datadir,
+            passphrase("current"),
+            || Ok(passphrase("new")),
+            TEST_ONLY_INSECURE_ROUNDS,
+        );
+        std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore keys dir");
+        if writable {
+            return;
+        }
+        let err = result.expect_err("read-only keys dir");
+        assert!(err.to_string().contains("is unchanged"), "{err}");
+        assert_eq!(std::fs::read(&keyfile).expect("read bls.kw"), before);
+        assert!(opens_at(&keyfile, "current", TEST_ONLY_INSECURE_ROUNDS));
+        assert!(!keys_dir.join(BLS_WRAPPED_KEYFILE_BACKUP).exists());
+    }
+
+    /// Once a config read from the rewrapped `bls.kw` exists, the backup is removed, and a second
+    /// call finds nothing to remove.
+    #[test]
+    fn remove_rewrap_backup_after_the_new_file_opened() {
+        let (_tmp_dir, datadir, _) = wrapped_datadir("old");
+        KeyConfig::rewrap_with_rounds(
+            &datadir,
+            passphrase("old"),
+            || Ok(passphrase("new")),
+            TEST_ONLY_INSECURE_ROUNDS,
+        )
+        .expect("rewrap");
+        let backup = datadir.node_keys_path().join(BLS_WRAPPED_KEYFILE_BACKUP);
+        assert!(backup.exists());
+
+        let opened = KeyConfig::read_config(&datadir, Some(passphrase("new"))).expect("open");
+        assert_eq!(opened.remove_rewrap_backup(&datadir).expect("remove"), Some(backup.clone()));
+        assert!(!backup.exists());
+        assert_eq!(opened.remove_rewrap_backup(&datadir).expect("nothing left"), None);
+    }
+
+    /// The backup is kept when the config did not open the current `bls.kw`: one read before a
+    /// rewrap replaced the file, a cleartext key, and a testing key.
+    #[test]
+    fn remove_rewrap_backup_keeps_it_unless_the_current_file_opened() {
+        let (_tmp_dir, datadir, _) = wrapped_datadir("old");
+        let opened_before =
+            KeyConfig::read_config(&datadir, Some(passphrase("old"))).expect("read");
+        KeyConfig::rewrap_with_rounds(
+            &datadir,
+            passphrase("old"),
+            || Ok(passphrase("new")),
+            TEST_ONLY_INSECURE_ROUNDS,
+        )
+        .expect("rewrap");
+        let backup = datadir.node_keys_path().join(BLS_WRAPPED_KEYFILE_BACKUP);
+
+        assert_eq!(opened_before.remove_rewrap_backup(&datadir).expect("stale read"), None);
+        assert!(backup.exists(), "a config read before the rewrap must keep the backup");
+
+        let testing = KeyConfig::new_with_testing_key(random_keypair());
+        assert_eq!(testing.remove_rewrap_backup(&datadir).expect("testing key"), None);
+        assert!(backup.exists());
+
+        let clear_dir = TempDir::new().expect("tmp dir");
+        let clear_path = clear_dir.path().to_path_buf();
+        let cleartext =
+            KeyConfig::generate_and_save_with_rounds(&clear_path, None, TEST_ONLY_INSECURE_ROUNDS)
+                .expect("cleartext key");
+        std::fs::copy(&backup, clear_path.node_keys_path().join(BLS_WRAPPED_KEYFILE_BACKUP))
+            .expect("plant a backup");
+        let read = KeyConfig::read_config(&clear_path, None).expect("cleartext read");
+        for config in [&cleartext, &read] {
+            assert_eq!(config.remove_rewrap_backup(&clear_path).expect("cleartext"), None);
+        }
+        assert!(clear_path.node_keys_path().join(BLS_WRAPPED_KEYFILE_BACKUP).exists());
     }
 }

@@ -16,6 +16,9 @@ use tracing::info;
 pub const BLS_KEYFILE: &str = "bls.key";
 /// The filename to use when reading/writing a wrapped (encypted) validator BlsKey.
 pub const BLS_WRAPPED_KEYFILE: &str = "bls.kw";
+/// The filename of the copy of the previous [`BLS_WRAPPED_KEYFILE`] that a passphrase change
+/// (`keytool rewrap`) keeps until a node opens the new file.
+pub const BLS_WRAPPED_KEYFILE_BACKUP: &str = "bls.kw.bak";
 /// The filename to use when reading/writing the primary's network keys seed.
 pub const PRIMARY_NETWORK_SEED_FILE: &str = "primary.seed";
 /// The filename to use when reading/writing the network key seed used by all workers.

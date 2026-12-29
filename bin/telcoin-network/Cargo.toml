@@ -14,6 +14,10 @@ exclude.workspace = true
 telcoin-network-cli = { workspace = true }
 tn-node = { workspace = true }
 
+[dev-dependencies]
+# temp datadirs for the tests that run the built binary (tests/keytool.rs)
+tempfile = { workspace = true }
+
 [features]
 # Adiri-testnet build. Propagates the `adiri` feature through the whole node graph so the
 # testnet-only fork logic (`tn_types::forks`, the ConsensusRegistry fork, `ADIRI_DUP_BATCH_EPOCH`)

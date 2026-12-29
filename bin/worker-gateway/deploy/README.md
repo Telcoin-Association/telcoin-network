@@ -11,6 +11,7 @@ deploy/
     deployment.yaml      # apps/v1 Deployment (hardened pod securityContext, replicas spread over nodes and zones)
     service.yaml         # v1 ClusterIP Services: worker-gateway (rpc 8545), worker-gateway-metrics (metrics 9100)
     servicemonitor.yaml  # monitoring.coreos.com/v1 ServiceMonitor (Prometheus Operator)
+    prometheusrule.yaml  # monitoring.coreos.com/v1 PrometheusRule: alerts on worker readiness and failing forwards
     hpa.yaml             # autoscaling/v2 HPA driven by in-flight requests and worker slots in use (2 to 10 replicas)
     pdb.yaml             # policy/v1 PodDisruptionBudget (keeps at most one Ready gateway disrupted at a time; pods already terminating are not counted, so evicted pods can still be draining; not-ready pods are always evictable (AlwaysAllow))
 ```
@@ -77,7 +78,7 @@ After SIGTERM the gateway keeps accepting and serving for those 5s while `/ready
 The 5s covers the endpoint controller dropping the terminating pod from the Service, which happens when the pod is deleted whatever the readiness probe says, and that change reaching kube-proxy and any load balancer fed from the endpoints.
 An external load balancer or DNS health check that probes `/ready` or `/ready/any` stops routing here within those 5s only if its interval times its unhealthy threshold (plus the record TTL for DNS) fits in them; for a slower front, raise the delay and the grace period below with it.
 The container has no `preStop` sleep: a sleep only postpones SIGTERM, and fronts outside Kubernetes never learn from it that the pod is going away.
-The Deployment also sets `WORKER_GATEWAY_GRACEFUL_SHUTDOWN_TIMEOUT` (equivalently `--graceful-shutdown-timeout`, default: the whole-request deadline, 45s at the defaults) to `45s`, the gateway's whole-request deadline at the defaults (`--upstream-request-timeout` 35s plus `--header-read-timeout` 10s), so a request whose headers have arrived before the listener closes, such as an `eth_sendRawTransactionSync` waiting for its receipt, can still finish (a connection still sending its headers then can be cut up to `--header-read-timeout` before its own deadline, twice that with `--proxy-protocol`); the drain ends as soon as the last request does.
+The Deployment also sets `WORKER_GATEWAY_GRACEFUL_SHUTDOWN_TIMEOUT` (equivalently `--graceful-shutdown-timeout`, default: the whole-request deadline, 45s at the defaults) to `45s`, the gateway's whole-request deadline at the defaults (`--upstream-request-timeout` 35s plus `--header-read-timeout` 10s), so a request whose headers have arrived before the listener closes, such as an `eth_sendRawTransactionSync` waiting for its receipt, can still finish (a connection still sending its headers then can be cut up to `--header-read-timeout` before its own deadline, 2s more with `--proxy-protocol`); the drain ends as soon as the last request does.
 The `terminationGracePeriodSeconds: 55` in the Deployment covers the 5s delay plus the 45s drain, the gateway's 1s join margin and its 1s runtime shutdown, 52s in total, so the process has room to drain in-flight proxied requests before the kubelet escalates to SIGKILL.
 If you raise the delay, the drain timeout or `--upstream-request-timeout`, raise this and `minReadySeconds` with it: a rollout deletes the next old pod once its replacement has been Ready for `minReadySeconds`, so it must exceed the delay plus the drain plus 2s, or two old pods drain at once and more than `maxReplicas` + 1 gateways hold worker requests, beyond the 11 × 45 sizing of `WORKER_GATEWAY_MAX_UPSTREAM_INFLIGHT` (see the README's "Sizing for N gateways").
 
@@ -90,6 +91,8 @@ Without a query redirect, `/ready/any` is exactly `/ready`.
 Every replica polls the same worker, so when the worker is down every replica's `/ready` fails at once.
 A `readinessProbe` on `/ready` would then take every replica out of the Service, and reads would stop too, although the query upstream could still serve them; removing the replicas gains submissions nothing, since every replica would answer them with the same `503` / `-32000`.
 The Deployment's `readinessProbe` therefore uses `/ready/any`: the replicas stay in the Service while reads can be served, submissions get `503` / `-32000` until the worker is back, and a replica leaves only when neither the worker nor the query upstream answers; the probe allows 5 s per answer and three misses, since `/ready/any` answers from memory and a slow answer means only a runtime starved by a flood that every replica shares.
+
+Because the Deployment's probe keeps a replica Ready while submissions fail, readiness alone will not show that the worker is down; `prometheusrule.yaml` alerts on it (see [Alerts](#alerts-prometheusrule)).
 
 The same choice applies to an external load balancer or DNS health check, which has to check the client port (`8545`), since the probe port is not exposed.
 Check `/ready/any` to keep a gateway published while it can serve reads; that suits a validator's gateways, which all share one worker.
@@ -124,6 +127,29 @@ labels. It selects the `worker-gateway-metrics` Service by its
 you scrape Prometheus some other way (static config, annotations, Grafana
 Alloy, ...), delete this file and point your scraper at that Service's
 `metrics` port / `/metrics` path instead.
+
+## Alerts (PrometheusRule)
+
+`prometheusrule.yaml` uses the same Prometheus Operator CRDs as the ServiceMonitor.
+Prometheus loads it only if its `ruleSelector` matches the rule's labels, so add the label your Prometheus selects on (with kube-prometheus-stack, often `release: <helm release>`).
+It defines four alerts:
+
+| Alert | Severity | Fires when |
+|-------|----------|------------|
+| `WorkerGatewayNoReadyUpstream` | critical | Every worker of a replica has been not-ready (`tn_worker_gateway_upstream_ready` is `0` for all of them) for 2 minutes, so the replica answers every submission with `503` / `-32000`. |
+| `WorkerGatewayUpstreamNotReady` | warning | One worker has been not-ready for 10 minutes; submissions go to the next ready upstream. |
+| `WorkerGatewayWorkerForwardsFailing` | warning | Over half of a replica's forwards to workers failed before the worker answered (a connect error, a timeout or another transport error, the gateway's own included) over 5 minutes, for 10 minutes. |
+| `WorkerGatewayWorkerErrorAnswers` | warning | Over half of a replica's forwards to workers got an error status whose `Content-Type` is not JSON over 5 minutes, for 10 minutes. |
+
+The last two alerts cover what the readiness gauge can miss.
+When a firewall drops the worker's RPC port but not the node's healthcheck port, the upstream cycles between ready and not-ready.
+Under light traffic it stays ready between the few requests that fail and is not-ready for only one to two poll intervals (5 to 10 s at the defaults) after each run of them, so a scrape usually reads the gauge as `1` while nearly every submission fails.
+Under steady traffic it is not-ready most of the time, but each cycle still has a ready window, so `WorkerGatewayNoReadyUpstream` may fire now and then and `WorkerGatewayUpstreamNotReady`, which needs ten unbroken minutes, rarely does.
+With `--upstream-failure-threshold 0` it never leaves ready at all.
+A worker behind a proxy or TLS terminator that answers `502` for it also stays ready, because any answer counts as a sign of life; only `WorkerGatewayWorkerErrorAnswers` sees it, and only when that `502` does not carry a JSON `Content-Type`, which the gateway relays as the worker's own answer.
+That alert also fires when the worker rate limits the gateway (`429`) or clients send requests the worker refuses, such as a `Content-Type` that is not JSON.
+`tn_worker_gateway_routed_requests_total` has no `upstream` label, so with several workers a single failing worker that takes only part of a replica's forwards can stay under either threshold.
+If you scrape without the Prometheus Operator, copy the `expr` lines into your own rule files.
 
 ## Autoscaling (HPA + prometheus-adapter)
 

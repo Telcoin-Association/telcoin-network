@@ -34,8 +34,8 @@ Penalties have four severities and an explicit cause. `Mild`, `Medium`, `Severe`
 
 | Severity | Score change | Examples |
 |----------|--------------|----------|
-| Mild | -1.0 | Invalid requests; `LoadPenalty::Timeout` and `LoadPenalty::SlowPeer`. |
-| Medium | -5.0 | Malformed responses; `LoadPenalty::StreamRateLimit` and `LoadPenalty::KademliaRateLimit`. |
+| Mild | -1.0 | Invalid requests; requests from a peer the node has not identified, at most once every five seconds; `LoadPenalty::Timeout` and `LoadPenalty::SlowPeer`. |
+| Medium | -5.0 | Malformed requests and responses; `LoadPenalty::StreamRateLimit` and `LoadPenalty::KademliaRateLimit`. |
 | Severe | -10.0 | Invalid validation data; `LoadPenalty::KademliaFlood`. |
 | Fatal | Set to -100.0 | Invalid signatures, invalid encoding, and authenticated protocol violations. |
 
@@ -101,7 +101,8 @@ An inbound connection is refused once connected-or-dialing peers reach 39.
 An outbound connection is refused once connected peers reach 42, the higher ceiling reflecting that this node chose to dial.
 The discovery candidate pool is trimmed to 60.
 An important peer bypasses both connection ceilings.
-The remaining three values — 45 priority peers, 9 target outbound, and 6 minimum outbound-only — are configured and resolvable but are not read by any production code path at present.
+The heartbeat's prune reads the target of 9 outbound peers (see [The heartbeat](#the-heartbeat)), and the QUIC listener sizes its queue of incoming connection attempts from the 45 priority peers.
+The 6 minimum outbound-only is configured and resolvable but is not read by any production code path at present.
 
 A separate per-peer ceiling caps concurrent established connections from a single peer at **8**.
 A peer needs at most one inbound and one outbound connection at a time, so eight is headroom for reconnection churn while bounding a hostile peer to a fixed, small fan-out.
@@ -125,6 +126,28 @@ This lets a live endpoint connect after earlier endpoints go silent during an ad
 The effective peer-manager timeout is the greater of the configured `dial_timeout` and the outer transport timeout plus another 5 seconds, or at least 50 seconds by default.
 The heartbeat marks a peer still dialing past that bound disconnected, because dialing peers count against the inbound limit.
 
+## Post-quantum key exchange
+
+The `require_post_quantum_key_exchange` key of the QUIC config, default `false`, refuses every connection whose TLS handshake did not negotiate the `X25519MLKEM768` hybrid key exchange group.
+Each completed handshake counts in `tn_network.key_exchange_negotiated_total` under the `group` label of the group it negotiated.
+Under the default list only `X25519MLKEM768` can complete a handshake, so the other series stay at zero; the counter informs the rollout only while the list carries a classical fallback.
+The six `group` series (`X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, `other`, `none`) register at zero when the node starts, so a missing series means a missing scrape, not a quiet group.
+The transport logs the hybrid at `debug` and any other outcome at `warn`, with the peer id.
+A refused handshake fails with `KeyExchangeDowngrade`, and the peer sees a `CONNECTION_CLOSE` with the application error code `0x4b58`.
+The `key_exchange_groups` key of the QUIC config is the list of TLS key exchange groups of the node, most preferred first; default `["X25519MLKEM768"]`.
+The node offers the groups in this order when it dials.
+When it listens, the order of the dialer decides among the groups in the list, so a list with a classical fallback lets any dialer pick the classical group.
+Accepted names: `X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, `SecP384r1MLKEM1024` (rejected at startup until the rustls release that ships it), `MLKEM768` and `MLKEM1024` (always rejected: pure ML-KEM is not offered).
+The node refuses to start on an empty list, a duplicate, an unsupported name, a list with no hybrid group, or a classical name while `require_post_quantum_key_exchange` is true.
+The node logs the effective list and the strict key once at `info` when it starts.
+With the default list a peer that offers no hybrid group fails the TLS handshake itself, in both policy modes, and the counter records nothing for it.
+With the two-entry list `["X25519MLKEM768", "X25519"]`, which the node accepts only while `require_post_quantum_key_exchange` is `false`, a classical-only peer falls back to `X25519`, the handshake completes, and the counter records it.
+Rollout from a list with a classical fallback: watch the counter until no classical series grows, remove the classical entries from `key_exchange_groups` on every node, then set `require_post_quantum_key_exchange` to `true`.
+Do not set the key to `true` while the list carries a classical entry: the node refuses to start.
+With a hybrid-only list TLS already refuses a classical peer, so the key does not change which peers connect.
+The key asserts the policy: startup refuses a list that adds a classical entry again, and the transport refuses a completed handshake whose group is not the hybrid, which a TLS stack change could otherwise let through.
+Issue #1959 keeps the key for the level-5 hybrid.
+
 ## The heartbeat
 
 The heartbeat runs every 30 seconds and does all periodic maintenance.
@@ -132,8 +155,18 @@ It times out stale dials, decays every non-exempt peer's score, unbans peers who
 It can never penalize a peer: penalties only arrive from the application layer.
 
 The heartbeat then prunes back to the target of 30 connected peers.
-Candidates are shuffled first, then sorted by score and then by Kademlia routability, so the lowest-scoring peers that do not participate in routing are dropped first and equal scores are broken without bias.
+Candidates are sorted by score, then by Kademlia routability, then by connection age, so the lowest-scoring peers that do not participate in routing are dropped first and, among equals, the youngest connection goes first.
+Exact ties are broken at random.
 Important peers are filtered out of the candidate list entirely.
+Peers this node dialed are kept while there are 9 (`target_outbound_peers`) or fewer of them, counting important peers it dialed, so inbound connections cannot push out the peers this node dialed.
+A peer counts as dialed when this node opened the first connection of its current connection span.
+When both sides dial at once and the remote's connection completes first, the span counts as inbound, so the floor can count a peer short but never extra.
+If only such peers are left to prune, the node stays above 30.
+The floor looks at direction and score, not at who the peer is, and it never dials to fill itself: discovery dials only while the node has fewer than 30 peers connected or dialing.
+Under Open admission (the default), a dial Kademlia opens for its own queries counts, and a query's targets come from other peers' answers, so a remote peer can place peers of its choosing in the floor's free slots, at most 9.
+A peer inside the floor is also kept over a higher-scoring inbound peer, as long as its score stays above the disconnect threshold.
+A dialed peer at or below that threshold has no place in the floor and does not count toward it, an important one included.
+A peer can be connected at that score, for example after a penalty while it was not connected, which disconnects nothing, and a later dial; short of a ban, only the prune then closes it.
 Pruned peers are disconnected with a peer-exchange payload so they can find other nodes, and are temporarily banned so they do not immediately reconnect.
 
 ## Two ban tables
@@ -202,10 +235,11 @@ Every series below is exported under the `tn_network` prefix and carries a `netw
 | `discovery_peers` | Dial candidates held in the discovery pool, capped at 60. Persistently low means discovery is starved. |
 | `banned_peers` | Size of the temporary-ban cache, not the reputation-ban table. Rises during excess-peer churn. |
 | `peers_banned_total` | Cumulative reputation bans. This is the flow that matches the ban threshold; `banned_peers` is a different stock. |
+| `dial_backoff_peers` | Peers in the dial back-off ([Discovery](discovery.md)): their last dial failed, or a connection this node opened to them closed at once, within the last two minutes, and they have not connected since. |
 | `peer_penalties_total` | Penalties reported, labelled `severity` (`mild`, `medium`, `severe`, `fatal`), `class` (`load` or `protocol`), and `outcome` (`applied`, or `exempt` when the peer's trust basis suppressed the score change). Applied penalties are the leading indicator for bans. |
 | `connections_established_total` | Connections established, labelled `direction` with `in` or `out`. |
 | `connections_closed_total` | Connections closed, all directions. |
-| `dial_failures_total` | Failed dial attempts. |
+| `dial_failures_total` | Failed dial attempts. A dial refused by the dial back-off or the unlisted-validator rule sends nothing and is not counted. |
 | `inbound_connections_denied_total` | Inbound connections refused, counted once per refusal and labelled `stage` and `reason`. `stage` is `transport_cap` for a connection limit (`reason` `pending_incoming_limit`, `established_per_peer_limit`, `established_total_limit` or `other_limit`), `pre_auth` for `peer_manager_invalid_ip`, `authenticated_policy` for the other `peer_manager_*` reasons and the source admission reasons, and `unknown` for `reason` `unknown`. A sustained `pending_incoming_limit` rate means the pending ceiling is full. |
 | `listen_failures_total` | Failed inbound attempts that the peer manager observes, labelled `reason`: `peer_manager_local_peer`, `peer_manager_banned_peer`, `peer_manager_invalid_ip`, `peer_manager_closed_admission`, `peer_manager_public_share`, `peer_manager_public_peer_connections`, `other_behaviour_denied`, `transport`, `wrong_peer_id`, `local_peer_id` or `aborted`. Every reason is registered at zero. The `peer_manager_*` reasons also count in `inbound_connections_denied_total`. |
 | `closed_admission_denied_total` | Connections refused by Closed admission, labelled `direction` (`in` or `out`). Both directions are registered at zero. |

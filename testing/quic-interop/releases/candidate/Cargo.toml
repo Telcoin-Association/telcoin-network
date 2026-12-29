@@ -38,3 +38,4 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time", 
 [patch.crates-io]
 quinn-proto = { path = "../../../../patches/quinn-proto" }
 libp2p-quic = { path = "../../../../patches/libp2p-quic" }
+libp2p-tls = { path = "../../../../patches/libp2p-tls" }

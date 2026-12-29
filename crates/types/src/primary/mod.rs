@@ -193,6 +193,16 @@ pub const REJOIN_STALLED_HEAD_AFTER: Duration = Duration::from_secs(20);
 /// `gc_depth` 50), which refuses any `gc_depth` above 64.
 pub const ROUNDS_TO_KEEP: Round = 128;
 
+/// The rounds a validator can trail the committee by and still rebuild its DAG from peers:
+/// `ROUNDS_TO_KEEP - gc_depth`, saturating (78 at a `gc_depth` of 50). See [`ROUNDS_TO_KEEP`].
+///
+/// The consensus network handler holds a promoted node's activity-window demotion only inside this
+/// bound ([`REJOIN_DEMOTION_GRACE`]), and demotes a node that has not yet executed an output of the
+/// committee's epoch only past it, counted from that epoch's first round.
+pub const fn dag_rebuild_window(gc_depth: Round) -> Round {
+    ROUNDS_TO_KEEP.saturating_sub(gc_depth)
+}
+
 /// Rounds of certificate retention reserved beyond `gc_depth + gc_activity_window(gc_depth)`.
 ///
 /// A node's lag is measured against the round of an incoming certificate or of the newest header,

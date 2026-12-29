@@ -1247,9 +1247,10 @@ where
     ///
     /// The worker analogue of [`spawn_primary_network_for_epoch`]: every epoch refreshes
     /// committee membership (via [`init_network_for_epoch`]) and the gossip subscriptions, while
-    /// the listener is already bound during process startup. The worker always dials this epoch's
-    /// committee peers (the peer manager drops dials to peers already connected) before spawning
-    /// the network on the epoch-scoped spawner. Reachability is observed independently.
+    /// the listener is already bound during process startup. Like the primary, the worker dials
+    /// this epoch's committee peers when the node is in the committee or its worker swarm has no
+    /// peer, before spawning the network on the epoch-scoped spawner. Reachability is observed
+    /// independently.
     ///
     /// The batch topic is subscribed only by committee validators, restricted to committee
     /// publishers, so they can prefetch batch bodies into `NodeBatchesCache` ahead of the vote
@@ -1302,20 +1303,29 @@ where
         network_handle.inner_handle().set_epoch_position(position).await?;
 
         let worker_address = consensus_config.worker_address(*worker_id);
-
-        // always attempt to dial peers for the new epoch
-        // the network's peer manager will intercept dial attempts for peers that are already
-        // connected
         debug!(target: "epoch-manager", ?worker_address, "spawning worker network for epoch");
-        for (_, peer) in consensus_config
-            .committee()
-            .others_primaries_by_id(consensus_config.authority().as_ref().map(|a| a.id()).as_ref())
+
+        // Dial the committee's workers on the primary's rule: a committee member always does (the
+        // peer manager drops a dial to a peer already connected), a node outside the committee
+        // only while its worker swarm has no peer. Otherwise every synced observer and public
+        // node would dial every validator at each epoch start, and validators that admit only
+        // their committee drop all of those dials (#1910). Any established connection counts, an
+        // inbound one included, as on the primary. That is intended: a public node with a peer
+        // reaches the committee's workers only through the peers it was configured with, since
+        // discovery leaves out the members it was not given, and its batch fetches go to the
+        // peers it is connected to.
+        if self.consensus_bus.is_cvv()
+            || !probe(network_handle.inner_handle().established_peer_count()).await.is_reachable()
         {
-            self.dial_peer_bls(
-                network_handle.inner_handle().clone(),
-                peer,
-                epoch_task_spawner.clone(),
-            );
+            for (_, peer) in consensus_config.committee().others_primaries_by_id(
+                consensus_config.authority().as_ref().map(|a| a.id()).as_ref(),
+            ) {
+                self.dial_peer_bls(
+                    network_handle.inner_handle().clone(),
+                    peer,
+                    epoch_task_spawner.clone(),
+                );
+            }
         }
 
         // Decide the batch-digest gossip subscription for this epoch (issue #960). Committee
@@ -1370,17 +1380,22 @@ where
     /// certified record for this epoch, proves it must catch up, and otherwise starts as
     /// `CvvActive`. `CvvActive` is optimistic: the node assumes it is caught up and is demoted to
     /// inactive later if that turns out to be false.
-    /// The chosen mode is written to the [`ConsensusBus`] before returning.
+    /// The chosen mode is written to the [`ConsensusBus`] before returning. Entering an epoch also
+    /// starts its record of this node's signatures (`SigningActivity`), which a mode change inside
+    /// the epoch keeps.
     async fn identify_node_mode(
         &self,
         consensus_config: &ConsensusConfig<DB>,
         consensus_bus: &ConsensusBus,
     ) -> eyre::Result<NodeMode> {
+        // `tn_signingStatus` reports only this epoch's signatures; re-entering the same epoch on a
+        // mode change keeps them
+        let epoch = consensus_config.committee().epoch();
+        self.consensus_bus.signing_activity().send_if_modified(|state| state.enter_epoch(epoch));
         if self.consensus_bus.is_cvv_inactive() {
             // If we have an inactive mode then it was set so keep it for now.
             // entering a new epoch inactive starts its rejoin count again; a restart inside the
             // epoch (a demotion) keeps it, so the per-epoch cap on failed promotions holds
-            let epoch = consensus_config.committee().epoch();
             self.consensus_bus.rejoin_state().send_if_modified(|state| state.enter_epoch(epoch));
             return Ok(NodeMode::CvvInactive);
         }
@@ -1673,6 +1688,11 @@ mod tests {
             Unsubscribe(WorkerId, String),
         }
 
+        /// How many of `tasks` dial a committee member.
+        fn dial_task_count(tasks: &TaskManager) -> usize {
+            tasks.to_string().lines().filter(|line| line.contains("DialPeer")).count()
+        }
+
         /// The tasks of `tasks` that keep a worker's `net_peerCount` current, sorted.
         fn peer_count_tasks(tasks: &TaskManager) -> Vec<String> {
             let mut names = tasks
@@ -1790,7 +1810,16 @@ mod tests {
         if mode.is_cvv_inactive() {
             manager.consensus_bus.node_mode().send_replace(NodeMode::CvvInactive);
         }
+        // a signature left from another epoch, which entering this one must clear in every mode
+        let epoch = consensus_config.committee().epoch();
+        manager.consensus_bus.record_vote_signed(epoch + 1, 9);
         let identified = manager.identify_node_mode(&consensus_config, &consensus_bus).await?;
+        let signing = *manager.consensus_bus.signing_activity().borrow();
+        assert_eq!(
+            (signing.epoch(), signing.header_round(), signing.vote_round(), signing.signed_at()),
+            (epoch, None, None, None),
+            "entering the epoch starts its signing record empty"
+        );
         assert!(
             match mode {
                 NodeMode::Observer => identified.is_observer(),
@@ -2002,6 +2031,14 @@ mod tests {
         drop(workers);
         epoch_tasks.update_tasks();
         assert_eq!(peer_count_tasks(&epoch_tasks), Vec::<String>::new());
+        // a committee member dials the other members from each worker; a node outside the
+        // committee whose worker swarms have a peer dials no one (#1910)
+        let others = committee.size() - 1;
+        assert_eq!(
+            dial_task_count(&epoch_tasks),
+            if mode.is_cvv() { 2 * others } else { 0 },
+            "{mode:?}: worker dials at epoch entry",
+        );
         epoch_tasks.abort_all_tasks();
         epoch_tasks.wait_for_task_shutdown().await;
         drop(epoch_tasks);
@@ -2279,10 +2316,16 @@ mod tests {
                 signed_authorities: Default::default(),
             };
             manager.consensus_chain.epochs().save(record, certificate).await?;
+            manager.consensus_bus.record_vote_signed(epoch, 9);
             let identified = manager.identify_node_mode(&consensus_config, &consensus_bus).await?;
             assert!(
                 identified.is_cvv_inactive(),
                 "a certified record for the local epoch must demote the validator: {identified:?}",
+            );
+            assert_eq!(
+                manager.consensus_bus.signing_activity().borrow().vote_round(),
+                Some(9),
+                "re-entering the same epoch on a mode change keeps its signing record"
             );
         }
         Ok(())

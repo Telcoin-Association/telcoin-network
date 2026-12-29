@@ -41,8 +41,37 @@ pub struct BatchBuilderOutput {
     pub(crate) peer_deferred: usize,
     /// Transactions evicted for exceeding a whole-batch limit, excluding their descendants.
     pub(crate) unpackable: usize,
+    /// Private transactions left in the pool under [`PrivateTxPolicy::Skip`], excluding their
+    /// descendants.
+    pub(crate) private_skipped: usize,
     /// Selection statistics for the `batch built` line and the build metrics.
     pub(crate) stats: BuildStats,
+}
+
+/// Whether a build may pack transactions of [`TransactionOrigin::Private`].
+///
+/// On a node that forwards its RPC submissions (`--forward-txs`), every private transaction is a
+/// `--forward-txs-mirror` copy of one a validator already accepted. Packing it would send it a
+/// second time, through this node's batch and the observer forwarder, so such a node skips it.
+///
+/// [`TransactionOrigin::Private`]: tn_reth::TransactionOrigin::Private
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateTxPolicy {
+    /// Pack private transactions like any other.
+    Pack,
+    /// Leave private transactions in the pool, unbatched.
+    Skip,
+}
+
+impl PrivateTxPolicy {
+    /// The policy for a node that forwards its RPC submissions when `forwards` is true.
+    pub fn for_node(forwards: bool) -> Self {
+        if forwards {
+            Self::Skip
+        } else {
+            Self::Pack
+        }
+    }
 }
 
 /// Why transaction selection stopped adding transactions to a batch.
@@ -104,11 +133,14 @@ pub(crate) fn spawn_batch_build<P: TxPool + Send + 'static>(
     args: BatchBuilderArgs<P>,
     worker_id: WorkerId,
     base_fee: u64,
+    private_txs: PrivateTxPolicy,
 ) -> tokio::task::JoinHandle<BatchBuilderOutput> {
     // `spawn_blocking` does not carry the caller's tracing span onto the blocking thread;
     // re-enter `propose-batch` so the build's log lines keep worker_id/base_fee/epoch.
     let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(|| build_batch(args, worker_id, base_fee)))
+    tokio::task::spawn_blocking(move || {
+        span.in_scope(|| build_batch(args, worker_id, base_fee, private_txs))
+    })
 }
 
 /// Construct an TN batch using the best transactions from the pool.
@@ -119,6 +151,9 @@ pub(crate) fn spawn_batch_build<P: TxPool + Send + 'static>(
 /// - max byte size of transactions (measured by the encoded EIP-2718 byte length, the same
 ///   measurement peers apply in the batch validator)
 ///
+/// `private_txs` decides whether private-origin transactions are candidates at all
+/// ([`PrivateTxPolicy`]).
+///
 /// NOTE: it's possible to under utilize resources if users submit transactions
 /// with very high gas limits. It's impossible to know the amount of gas a transaction
 /// will use without executing it, and the worker does not execute transactions.
@@ -127,6 +162,7 @@ pub fn build_batch<P: TxPool>(
     args: BatchBuilderArgs<P>,
     worker_id: WorkerId,
     base_fee: u64,
+    private_txs: PrivateTxPolicy,
 ) -> BatchBuilderOutput {
     let build_start = Instant::now();
     let BatchBuilderArgs { mut pool, beneficiary, epoch } = args;
@@ -152,6 +188,7 @@ pub fn build_batch<P: TxPool>(
     let mut sender_nonces: HashMap<Address, u64> = HashMap::new();
     let mut sender_costs: HashMap<Address, U256> = HashMap::new();
     let mut peer_deferred: usize = 0;
+    let mut private_skipped: usize = 0;
     // the first remaining-capacity limit that turned a transaction away
     let mut capacity_limit: Option<BuildReason> = None;
     // pool admission time of every included transaction, turned into ages after selection
@@ -160,6 +197,15 @@ pub fn build_batch<P: TxPool>(
     // begin loop through sorted "best" transactions in pending pool
     // and execute them to build the block
     while let Some(pool_tx) = best_txs.next() {
+        // A mirror copy of a transaction a validator already accepted is never a candidate, so
+        // no batch rule applies to it. The skip is not a rejection: the copy stays pooled for
+        // this node's reads, and its sender's later nonces wait for a later build.
+        if private_txs == PrivateTxPolicy::Skip && pool_tx.origin.is_private() {
+            best_txs.forwarded_private(&pool_tx);
+            private_skipped = private_skipped.saturating_add(1);
+            continue;
+        }
+
         // Check whole-batch limits before peer or remaining-capacity deferrals. A transaction
         // that cannot fit an empty batch must be evicted even when higher-priority traffic
         // exhausts capacity on every build. Clone and encode only transactions selected below.
@@ -329,6 +375,7 @@ pub fn build_batch<P: TxPool>(
         changed_accounts,
         peer_deferred,
         unpackable,
+        private_skipped,
         stats,
     }
 }
@@ -385,7 +432,7 @@ mod tests {
         let mut pool = TestPool::new(&[valid.clone(), invalid, successor]);
 
         let args = BatchBuilderArgs { pool: &mut pool, beneficiary: Address::ZERO, epoch: 0 };
-        let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE);
+        let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
 
         assert_eq!(output.batch.transactions, vec![valid.clone()]);
         assert_eq!(output.mined_transactions.len(), 1);
@@ -404,7 +451,10 @@ mod tests {
         // the rejected sender again.
         pool.prune_mined(output.mined_transactions);
         let args = BatchBuilderArgs { pool: &mut pool, beneficiary: Address::ZERO, epoch: 0 };
-        assert!(build_batch(args, 0, MIN_PROTOCOL_BASE_FEE).batch.transactions.is_empty());
+        assert!(build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack)
+            .batch
+            .transactions
+            .is_empty());
     }
 
     /// A gas limit above the whole batch is evicted, including one that would overflow an
@@ -447,7 +497,7 @@ mod tests {
 
                 let args =
                     BatchBuilderArgs { pool: &mut pool, beneficiary: Address::ZERO, epoch: 0 };
-                let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE);
+                let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
 
                 assert!(output.batch.transactions.is_empty());
                 assert!(pending_encoded(&pool).is_empty());
@@ -470,7 +520,7 @@ mod tests {
 
                 let args =
                     BatchBuilderArgs { pool: &mut pool, beneficiary: Address::ZERO, epoch: 0 };
-                let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE);
+                let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
 
                 assert_eq!(output.batch.transactions, vec![first.clone()]);
                 assert_eq!(pending_encoded(&pool), vec![first]);
@@ -487,7 +537,7 @@ mod tests {
         let all = vec![first.clone(), deferred.clone(), successor.clone()];
         let mut pool = TestPool::new(&all);
         let args = BatchBuilderArgs { pool: &mut pool, beneficiary: Address::ZERO, epoch: 0 };
-        let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE);
+        let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
 
         assert_eq!(output.batch.transactions, vec![first]);
         assert_eq!(pending_encoded(&pool), all);
@@ -495,7 +545,7 @@ mod tests {
         pool.prune_mined(output.mined_transactions);
 
         let args = BatchBuilderArgs { pool: &mut pool, beneficiary: Address::ZERO, epoch: 0 };
-        let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE);
+        let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
         assert_eq!(output.batch.transactions, vec![deferred, successor]);
         assert_eq!(output.unpackable, 0);
     }
@@ -595,7 +645,7 @@ mod tests {
 
         let BatchBuilderOutput {
             batch, mined_transactions, changed_accounts, peer_deferred, ..
-        } = spawn_batch_build(args, 0, MIN_PROTOCOL_BASE_FEE).await?;
+        } = spawn_batch_build(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack).await?;
 
         assert_eq!(batch.transactions, vec![transaction]);
         assert_eq!(mined_transactions.len(), 1);
@@ -654,7 +704,7 @@ mod tests {
 
         let args = BatchBuilderArgs { pool, beneficiary: Address::ZERO, epoch: 0 };
         let BatchBuilderOutput { batch, mined_transactions, peer_deferred, .. } =
-            build_batch(args, 0, MIN_PROTOCOL_BASE_FEE);
+            build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
 
         // only B's transaction is packed
         assert_eq!(batch.transactions, vec![b_nonce_0]);
@@ -663,6 +713,56 @@ mod tests {
         assert!(!mined_transactions.contains(&hash_a0));
         assert!(!mined_transactions.contains(&hash_a1));
         assert_eq!(peer_deferred, 1);
+    }
+
+    /// On a node that forwards its RPC submissions, a private transaction is a
+    /// `--forward-txs-mirror` copy of one a validator already accepted: packing it would send it
+    /// a second time. The build skips it and its sender's later nonces without evicting them,
+    /// still packs other senders, and the copy stays pooled for this node's reads. A node that
+    /// does not forward packs the same pool unchanged.
+    #[test]
+    fn test_batch_builder_skips_private_origin_when_forwarding() {
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let mut mirrored_sender = TransactionFactory::new();
+        let mut other_sender = TransactionFactory::new_random();
+        let transfer = |factory: &mut TransactionFactory| {
+            factory.create_eip1559_encoded(
+                chain.clone(),
+                None,
+                100,
+                None,
+                U256::from(1),
+                Bytes::new(),
+            )
+        };
+        // the mirrored sender's nonce 0 is a private copy; its nonce 1 arrived some other way
+        let private = transfer(&mut mirrored_sender);
+        let successor = transfer(&mut mirrored_sender);
+        let other = transfer(&mut other_sender);
+        let hash = |tx: &[u8]| *tn_reth::recover_raw_transaction(tx).expect("signed tx").hash();
+        let all = vec![private.clone(), successor.clone(), other.clone()];
+        let mut pool = TestPool::new(&all).with_private(&[hash(&private)]);
+
+        let args = BatchBuilderArgs { pool: &mut pool, beneficiary: Address::ZERO, epoch: 0 };
+        let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Skip);
+
+        assert_eq!(output.batch.transactions, vec![other.clone()]);
+        assert_eq!(output.mined_transactions, vec![hash(&other)]);
+        assert_eq!(output.private_skipped, 1);
+        assert_eq!(output.unpackable, 0);
+        // skipped, not evicted: the copy and its successor stay pending
+        let mut pending = pending_encoded(&pool);
+        pending.sort();
+        let mut expected = all;
+        expected.sort();
+        assert_eq!(pending, expected);
+
+        // polarity control: a node that does not forward packs the private transaction
+        let args = BatchBuilderArgs { pool: &mut pool, beneficiary: Address::ZERO, epoch: 0 };
+        let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
+        assert_eq!(output.private_skipped, 0);
+        assert_eq!(output.batch.transactions.len(), 3);
+        assert!(output.batch.transactions.contains(&private));
     }
 
     /// The optimistic `changed_accounts` update must carry the sender's real balance, not an
@@ -703,7 +803,7 @@ mod tests {
 
         let args = BatchBuilderArgs { pool, beneficiary: Address::ZERO, epoch: 0 };
         let BatchBuilderOutput { changed_accounts, .. } =
-            build_batch(args, 0, MIN_PROTOCOL_BASE_FEE);
+            build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
 
         let changed = changed_accounts
             .iter()
@@ -781,7 +881,8 @@ mod tests {
 
         let pool = TestPool::new(&transactions).with_balance(sender, U256::MAX);
         let args = BatchBuilderArgs { pool, beneficiary: Address::ZERO, epoch: EPOCH };
-        let BatchBuilderOutput { batch, .. } = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE);
+        let BatchBuilderOutput { batch, .. } =
+            build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
 
         // the producer packed at least one transaction (the assertion below is not vacuous)
         assert!(!batch.transactions.is_empty(), "the producer must pack some transactions");
@@ -804,7 +905,7 @@ mod tests {
         let mut pool = TestPool::new(txs);
         std::thread::sleep(wait);
         let args = BatchBuilderArgs { pool: &mut pool, beneficiary: Address::ZERO, epoch: 0 };
-        let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE);
+        let output = build_batch(args, 0, MIN_PROTOCOL_BASE_FEE, PrivateTxPolicy::Pack);
         (output, admitted.elapsed())
     }
 

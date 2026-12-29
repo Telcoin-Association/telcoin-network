@@ -10,6 +10,13 @@ use serde::Serialize;
 use std::{fmt::Display, sync::Arc, time::Instant};
 use tn_config::ScoreConfig;
 
+/// Below this magnitude a decayed score is fully decayed and is set to 0.
+///
+/// Exponential decay on its own only approaches 0: in `f64` it stalls at a subnormal value that
+/// still ranks the peer apart from peers at 0. The floor is 1% of the mildest penalty, far from the
+/// disconnect and ban thresholds.
+const SCORE_DECAY_FLOOR: f64 = 0.01;
+
 /// A peer's score (perceived potential usefulness).
 ///
 /// This simplistic version consists of a global score per peer which decays to 0 over time. The
@@ -99,7 +106,8 @@ impl Score {
     /// This method decays the current score using an exponential decay based on a constant half
     /// life. The `checked_duration_since` method is used instead of `elapsed` because
     /// `last_updated` is set in the future when peers are banned. Banned peers return `None`, so
-    /// their score will not decay.
+    /// their score will not decay. Once the decayed score's magnitude falls below
+    /// [SCORE_DECAY_FLOOR], it is set to 0.
     ///
     /// NOTE: this is a separate method for testing purposes.
     fn update_at(&mut self, now: Instant) {
@@ -108,6 +116,9 @@ impl Score {
             let halflife_decay = self.config.halflife_decay();
             let decay_factor = (halflife_decay * duration.as_secs_f64()).exp();
             self.telcoin_score *= decay_factor;
+            if self.telcoin_score.abs() < SCORE_DECAY_FLOOR {
+                self.telcoin_score = 0.0;
+            }
             self.last_updated = now;
             self.update_score();
         });
@@ -298,6 +309,32 @@ mod tests {
             score.update_at(before_ban + Duration::from_secs(seconds * 2));
             assert!((score.aggregate_score() - config.min_score / 2.0).abs() < 1e-10);
         });
+    }
+
+    /// Decay ends at exactly 0, for a penalized score and a maximum score alike, so a fully
+    /// decayed peer ranks equal to a fresh one instead of stalling at a subnormal value (#1923).
+    #[test]
+    fn decay_ends_at_zero() {
+        let config = Arc::new(ScoreConfig::default());
+        let heartbeat = Duration::from_secs(30);
+        let mut penalized = Score::new(config.clone());
+        penalized.apply_penalty(Penalty::Mild);
+        // With the default 300s half-life, -1.0 falls below the floor on the 67th 30s step and
+        // the maximum of 100.0 on the 133rd.
+        [(penalized, 67), (Score::new_max(config.clone()), 133)].into_iter().for_each(
+            |(mut score, zero_at)| {
+                // 20,000 steps of 30s is about a week, well past where plain decay stalls
+                (1..=20_000).for_each(|step| {
+                    score.update_at(score.last_updated + heartbeat);
+                    if step < zero_at {
+                        assert_ne!(score.aggregate_score(), 0.0, "step {step}");
+                    } else {
+                        assert_eq!(score.aggregate_score(), 0.0, "step {step}");
+                    }
+                });
+                assert_eq!(score.cmp(&Score::new(config.clone())), std::cmp::Ordering::Equal);
+            },
+        );
     }
 
     /// Cloning and committee score resets preserve the owning instance's policy.

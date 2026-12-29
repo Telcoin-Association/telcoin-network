@@ -43,11 +43,11 @@ events use the per-swarm listener error log in `consensus.rs` instead of a budge
 | `PeerAdmission` | Source admission failures and banned/disconnecting established-peer inconsistencies. |
 | `PeerState` | Reputation, penalties, bans, dialing, committee/trust unbanning, and lifecycle inconsistencies. |
 | `PeerRecord` | Confirmed-identity repair, invalid initial peer state, configured binding conflicts, and invalid RPC advertisements. |
-| `Reply` | Failed oneshot replies through `send_or_log_error!`, including dial replies. |
+| `Reply` | Failed oneshot replies through `send_or_log_error!`. A dial result whose caller stopped waiting is logged at debug instead: the dialers wait a second for it, and a handshake can take ten. |
 
 The exported `send_or_log_error!` macro retains its existing API. Its caller-resolved `error!` is
-bound to `bounded_reply_error` in each production module that invokes it: `consensus`,
-`peers::all_peers`, and `peers::manager`.
+bound to `bounded_reply_error` in each production module that invokes it: `consensus` and
+`peers::manager`.
 
 ## Immediate transitions and other levels
 

@@ -174,7 +174,7 @@ pub(crate) fn bundles_at_epoch(
 }
 
 /// Load reth's environment and state identifier, correcting only the tip's base fee.
-async fn evm_env_at_epoch<Api>(
+pub(crate) async fn evm_env_at_epoch<Api>(
     eth_api: &Api,
     block_id: BlockId,
     base_fee: &WorkerBaseFee,

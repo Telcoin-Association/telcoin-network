@@ -3,12 +3,9 @@
 > [!NOTE]
 > Served only when `debug` is named in `--http.api` or `--ws.api`; see [Enabling Namespaces](../enabling-namespaces.md).
 
-> [!WARNING]
-> **Fee fields at `latest` and `pending`**
->
-> At `latest` and `pending` this method prices the call against the block header's base fee, not the worker's current epoch base fee that `eth_call` and `eth_estimateGas` use. A request that sets `gasPrice`, `maxFeePerGas` or `maxPriorityFeePerGas` can therefore be accepted by `eth_call` and rejected here, or the reverse; requests without fee fields are unaffected. Tracked in [#1587](https://github.com/Telcoin-Association/telcoin-network/issues/1587).
-
 Runs bundles of calls in sequence on one block's state, without creating transactions, and returns a trace for every call. Each call sees the state changes of the calls before it, across bundles. Each bundle after the first runs with the block number one higher and the timestamp 12 seconds later than the bundle before it.
+
+At `latest` and `pending` every bundle runs at the worker's current epoch base fee, as [eth\_call](../eth/eth_call.md) does, rather than at the block header's; a `baseFee` in the bundle's `blockOverride` replaces it. At any other block the bundles run at that block's base fee.
 
 When all of the block's transactions are replayed (the default), the bundles run on the state after the block. With a smaller `transactionIndex` the node starts from the block's parent state, runs the block's pre-transaction system calls (EIP-4788 beacon root, EIP-2935 block hashes), and replays that many of the block's transactions first.
 

@@ -17,8 +17,9 @@
 //! namespace has no eth methods to correct or guard. The `Result` keeps a future
 //! registration failure from passing silently (issues #1231, #1160).
 //! Epoch-priced simulation replacements also return registration errors. The eth
-//! methods (`crate::rpc_call`, `crate::rpc_bundle`) and debug methods (`crate::rpc_debug`)
-//! are installed only on transports configured to expose their corresponding namespace.
+//! methods (`crate::rpc_call`, `crate::rpc_bundle`), debug methods (`crate::rpc_debug`) and
+//! trace methods (`crate::rpc_trace`) are installed only on transports configured to expose
+//! their corresponding namespace, as is the execution-witness guard (`crate::rpc_witness`).
 //! With `--forward-txs`, the submission install is the forwarding handler
 //! (`crate::rpc_tx_forward`) instead of the fee-cap guard: it enforces the same cap, then
 //! relays to the configured validators rather than delegating to the local pool.
@@ -59,7 +60,9 @@ use crate::{
     rpc_fee_history::{EpochFeeHistoryServer as _, FeeHistoryWithEpochBaseFee},
     rpc_fill_transaction::{EpochFillTransactionServer as _, FillTransactionWithEpochBaseFee},
     rpc_gas_price::{EpochGasPriceServer as _, GasPriceWithEpochBaseFee},
-    rpc_tx_forward::{EthSubmitForwarded, ForwardedEthSubmitServer as _},
+    rpc_trace::{EpochTraceSimulationServer as _, TraceSimulationWithEpochBaseFee},
+    rpc_tx_forward::{EthSubmitForwarded, ForwardMirror, ForwardedEthSubmitServer as _},
+    rpc_witness::{ExecutionWitnessGuard, GuardedExecutionWitnessServer as _},
     traits::{TNExecution, TelcoinNode},
     worker::WorkerNetwork,
     RethEnv, RpcServer, WorkerTxPool,
@@ -326,6 +329,11 @@ impl RethEnv {
         other: impl Into<Methods>,
     ) -> eyre::Result<RpcServer> {
         let admission = network.rpc_admission();
+        // the `--forward-txs-mirror` copy goes into this worker's pool
+        let mirror =
+            self.inner.tx_forwarder.as_ref().filter(|forwarder| forwarder.mirror()).map(|_| {
+                ForwardMirror::new(transaction_pool.clone(), self.inner.task_spawner.clone())
+            });
         let transaction_pool: EthTransactionPool<
             BlockchainProvider<TelcoinNode>,
             DiskFileBlobStore,
@@ -417,11 +425,12 @@ impl RethEnv {
         // RPC boundary and then delegates to these same reth handlers. The same guard checks
         // worker admission, live worker membership, and live node mode before decoding. A
         // `--forward-txs` node enforces the same cap and then relays to its validators
-        // instead of touching its own pool; every worker's server shares the one forwarder.
+        // instead of touching its own pool (unless `--forward-txs-mirror` copies an accepted
+        // transaction into it); every worker's server shares the one forwarder.
         let tx_fee_cap = TxFeeCapWei::new(self.node_config().rpc.rpc_tx_fee_cap);
         let submission: Methods = match &self.inner.tx_forwarder {
             Some(forwarder) => {
-                EthSubmitForwarded::new(eth_api.clone(), forwarder.clone(), tx_fee_cap)
+                EthSubmitForwarded::new(eth_api.clone(), forwarder.clone(), tx_fee_cap, mirror)
                     .into_rpc()
                     .into()
             }
@@ -435,16 +444,20 @@ impl RethEnv {
             .into_rpc()
             .into(),
         };
-        // Use one registry so the replacement debug handlers share reth's concurrency
-        // guard with the other tracing endpoints. Delegate through their RPC traits.
+        // Use one registry so the replacement debug and trace handlers share reth's
+        // concurrency guard with the other tracing endpoints. Delegate through reth's handlers.
         let mut registry = rpc_builder.into_registry(
             modules_config.config().cloned().unwrap_or_default(),
             eth_api,
             engine_events,
         );
         let bundle = BundleWithEpochBaseFee::new(registry.bundle_api(), base_fee.clone());
+        // one debug handler for both replacements: building one spawns a bad-block listener
+        let debug_api = registry.debug_api();
+        let witness = ExecutionWitnessGuard::new(debug_api.clone());
         let debug =
-            DebugSimulationWithEpochBaseFee::new(registry.debug_api(), base_fee, pending_block);
+            DebugSimulationWithEpochBaseFee::new(debug_api, base_fee.clone(), pending_block);
+        let trace = TraceSimulationWithEpochBaseFee::new(registry.trace_api(), base_fee);
         let mut server = registry.create_transport_rpc_modules(modules_config);
         // `tn` is selected like reth's modules; it is in the default set and always on IPC.
         if let Err(e) = server.merge_if_module_configured(crate::cli::tn_module(), other) {
@@ -469,6 +482,9 @@ impl RethEnv {
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, simulation.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Eth, bundle.into_rpc())?;
         server.add_or_replace_if_module_configured(RethRpcModule::Debug, debug.into_rpc())?;
+        // Refuse the execution witness of an epoch-closing block (#1589).
+        server.add_or_replace_if_module_configured(RethRpcModule::Debug, witness.into_rpc())?;
+        server.add_or_replace_if_module_configured(RethRpcModule::Trace, trace.into_rpc())?;
         for method in UNSUPPORTED_DEBUG_METHODS {
             server.remove_method_from_configured(method);
         }
@@ -589,6 +605,7 @@ fn rpc_modules_for(selection: &RpcModuleSelection) -> Option<Methods> {
 mod tests {
     mod namespaces;
     mod simulation;
+    mod witness;
 
     use super::*;
     use crate::{
@@ -1160,6 +1177,9 @@ mod tests {
                         | "eth_callBundle"
                         | "debug_traceCall"
                         | "debug_traceCallMany"
+                        | "trace_call"
+                        | "trace_callMany"
+                        | "trace_rawTransaction"
                 )
             });
         Ok((methods, chain))
@@ -2013,22 +2033,46 @@ mod tests {
         assert!(!ipc_socket_is_live(&live.to_string_lossy()).await);
     }
 
+    /// How the kernel turns away a connect to a full Unix-socket backlog: Linux fails a
+    /// non-blocking connect with `EAGAIN`, macOS and the BSDs refuse it.
+    #[cfg(target_os = "linux")]
+    const FULL_BACKLOG: std::io::ErrorKind = std::io::ErrorKind::WouldBlock;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const FULL_BACKLOG: std::io::ErrorKind = std::io::ErrorKind::ConnectionRefused;
+
     /// A listener that never accepts, whose backlog fills, still counts as live, and the probe
     /// returns within its timeout instead of blocking the runtime's thread.
+    ///
+    /// The listener asks for a backlog of one, so a few connects fill it on every platform.
+    /// std's `UnixListener::bind` asks for the kernel default instead, which on Linux is
+    /// `net.core.somaxconn` (4096 since 5.4): a host whose descriptor limit is lower runs out
+    /// of descriptors before that backlog fills, and the probe then reports `EMFILE` as not
+    /// live. The refusal kinds prove the backlog filled, so descriptor starvation fails loudly.
     #[cfg(unix)]
     #[tokio::test]
     async fn ipc_socket_probe_counts_a_full_backlog_as_live() {
+        use futures::StreamExt as _;
         let tmp_dir = TempDir::new().expect("temp dir");
         let path = tmp_dir.path().join("full.ipc");
-        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
-        // fill the backlog (at least 128 on Linux and macOS): connects that never get accepted
-        let mut pending = Vec::new();
-        while pending.len() < 4_096 {
-            match tokio::net::UnixStream::connect(&path).await {
-                Ok(stream) => pending.push(stream),
-                Err(_) => break,
-            }
-        }
+        let listener = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+            .expect("socket");
+        listener.bind(&socket2::SockAddr::unix(&path).expect("unix address")).expect("bind");
+        listener.listen(1).expect("listen");
+        // connects that never get accepted: the first ones fill the backlog, the rest are turned
+        // away
+        let (pending, refused): (Vec<_>, Vec<_>) = futures::stream::iter(0..8)
+            .then(|_| tokio::net::UnixStream::connect(&path))
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .partition(Result::is_ok);
+        let kinds: Vec<_> =
+            refused.into_iter().filter_map(Result::err).map(|err| err.kind()).collect();
+        assert!(!kinds.is_empty(), "eight connects did not fill a backlog of one");
+        assert!(
+            kinds.iter().all(|kind| *kind == FULL_BACKLOG),
+            "the backlog did not fill: {kinds:?}"
+        );
 
         let started = std::time::Instant::now();
         let live = ipc_socket_is_live(&path.to_string_lossy()).await;

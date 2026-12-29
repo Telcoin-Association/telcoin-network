@@ -3,12 +3,9 @@
 > [!NOTE]
 > Served only when `debug` is named in `--http.api` or `--ws.api`; see [Enabling Namespaces](../enabling-namespaces.md).
 
-> [!WARNING]
-> **Fee fields at `latest` and `pending`**
->
-> At `latest` and `pending` this method prices the call against the block header's base fee, not the worker's current epoch base fee that `eth_call` and `eth_estimateGas` use. A request that sets `gasPrice`, `maxFeePerGas` or `maxPriorityFeePerGas` can therefore be accepted by `eth_call` and rejected here, or the reverse; requests without fee fields are unaffected. Tracked in [#1587](https://github.com/Telcoin-Association/telcoin-network/issues/1587).
-
 Runs a call as [eth\_call](../eth/eth_call.md) does, without creating a transaction, and returns the trace the chosen tracer builds. Without `txIndex` the call runs on the state after the given block. With `txIndex` the node starts from the block's parent state, applies the block's pre-transaction system calls, replays the block's transactions before that index, and runs the call on top.
+
+At `latest` and `pending` the call runs at the worker's current epoch base fee, as [eth\_call](../eth/eth_call.md) does, rather than at the block header's; a `baseFee` in `blockOverrides` replaces it. At any other block the call runs at that block's base fee.
 
 #### Parameters
 

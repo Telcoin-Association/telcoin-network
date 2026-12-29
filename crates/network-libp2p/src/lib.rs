@@ -37,7 +37,9 @@ mod sync;
 pub mod types;
 
 // export types
-pub use codec::{decode_message, encode_message, TNCodec, TNMessage};
+pub use codec::{
+    decode_message, encode_message, MalformedRequest, TNCodec, TNMessage, WireRequest,
+};
 pub use consensus::ConsensusNetwork;
 pub use gossip_config::gossipsub_config;
 pub use metrics::AdmissionShed;
@@ -70,6 +72,9 @@ pub(crate) mod common;
 #[cfg(test)]
 #[path = "tests/fixture_tests.rs"]
 mod fixture_tests;
+#[cfg(test)]
+#[path = "tests/key_exchange.rs"]
+mod key_exchange;
 #[cfg(test)]
 #[path = "tests/quic_retry.rs"]
 mod quic_retry;

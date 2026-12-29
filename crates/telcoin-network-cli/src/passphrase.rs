@@ -168,6 +168,76 @@ fn read_passphrase() -> Option<Zeroizing<String>> {
     None
 }
 
+/// Prompt once for the passphrase of an existing key. `None` when the terminal cannot be read.
+fn prompt_current_passphrase() -> Option<Zeroizing<String>> {
+    rpassword::prompt_password("Enter the BLS key passphrase to decrypt: ").ok().map(Zeroizing::new)
+}
+
+/// Prompt twice on the terminal for the new passphrase of `keytool rewrap`, until the two entries
+/// match.
+fn prompt_new_passphrase() -> eyre::Result<Zeroizing<String>> {
+    let prompt = |text: &str| {
+        rpassword::prompt_password(text).map(Zeroizing::new).map_err(|err| {
+            eyre!(
+                "could not read the new BLS passphrase from the terminal: {err}; without a \
+                 terminal, pass both passphrases on stdin with --bls-passphrase-source stdin"
+            )
+        })
+    };
+    loop {
+        let new_passphrase = prompt("Enter the new BLS key passphrase: ")?;
+        if new_passphrase == prompt("Re-enter the new BLS key passphrase to confirm: ")? {
+            return Ok(new_passphrase);
+        }
+        println!("Passphrases do not match, retry.");
+    }
+}
+
+/// Read the new passphrase for `keytool rewrap`, after the current one was resolved from
+/// `source` by [`Cli::resolve_bls_passphrase`].
+///
+/// - `stdin`: the next line of `reader`, the line after the current passphrase, with trailing
+///   whitespace trimmed as for the current one.
+/// - `ask`, `env` and `credential`: prompted twice on the terminal. These sources hold the
+///   passphrase the node starts with, so they give the current one, and the new one is typed.
+/// - `no-passphrase`: an error, as there is no passphrase to give.
+///
+/// An empty new passphrase is an error, as it is for every source of the current one.
+pub(crate) fn read_new_bls_passphrase<R: std::io::BufRead>(
+    source: PassSource,
+    mut reader: R,
+) -> eyre::Result<Zeroizing<String>> {
+    let new_passphrase = match source {
+        PassSource::Stdin => {
+            let mut buffer = Zeroizing::new(String::new());
+            reader
+                .read_line(&mut buffer)
+                .map_err(|err| eyre!("Error reading the new BLS passphrase from stdin: {err:?}"))?;
+            // trim in place: a trimmed copy would be a second, uncleared passphrase buffer
+            let len = buffer.trim_end().len();
+            buffer.truncate(len);
+            if buffer.is_empty() {
+                bail!(
+                    "no new BLS passphrase on stdin: with --bls-passphrase-source stdin, keytool \
+                     rewrap reads the current passphrase from the first line and the new one \
+                     from the second"
+                );
+            }
+            buffer
+        }
+        PassSource::Ask | PassSource::Env | PassSource::Credential => prompt_new_passphrase()?,
+        PassSource::NoPassphrase => {
+            bail!(
+                "--bls-passphrase-source no-passphrase gives no passphrase to rewrap the key with"
+            )
+        }
+    };
+    if new_passphrase.is_empty() {
+        bail!("the new BLS passphrase is empty");
+    }
+    Ok(new_passphrase)
+}
+
 /// Read the BLS passphrase from the systemd credential `name` in `credentials_dir`.
 ///
 /// Removes exactly one trailing `\n`, and a `\r` directly before it, the line ending an
@@ -269,6 +339,10 @@ impl<Ext: clap::Args + fmt::Debug> Cli<Ext> {
                 passphrase = Some(buffer).filter(|s| !s.is_empty());
             }
             PassSource::Ask => match &self.command {
+                // `verify` and `rewrap` only decrypt with it: ask once, as for `node`
+                Commands::Keytool(keytool) if keytool.asks_passphrase_once() => {
+                    passphrase = prompt_current_passphrase();
+                }
                 Commands::Keytool(keytool) if keytool.needs_passphrase() => {
                     // Need to ask and confirm before it used to encrypt.
                     passphrase = read_passphrase();
@@ -280,10 +354,7 @@ impl<Ext: clap::Args + fmt::Debug> Cli<Ext> {
                 Commands::Genesis(_) => {} // Don't need the passphrase..
                 Commands::Node(_) => {
                     // Simple ask once and app will error out later if this is wrong.
-                    passphrase =
-                        rpassword::prompt_password("Enter the BLS key passphrase to decrypt: ")
-                            .ok()
-                            .map(Zeroizing::new);
+                    passphrase = prompt_current_passphrase();
                 }
             },
             PassSource::NoPassphrase => {
@@ -397,6 +468,39 @@ mod tests {
             .unwrap(),
             Some(Zeroizing::new("sekrit".into()))
         );
+    }
+
+    /// With the `stdin` source, `keytool rewrap` takes the current passphrase from the first line
+    /// and the new one from the second, each with trailing whitespace trimmed.
+    #[test]
+    fn test_rewrap_stdin_reads_current_then_new_passphrase() {
+        let cli = cli(&["tn", "--bls-passphrase-source", "stdin", "keytool", "rewrap"]);
+        let mut input = std::io::Cursor::new(b"current pass \nnew pass\t\nignored\n".as_ref());
+        assert_eq!(
+            cli.resolve_bls_passphrase_with_reader(None, &mut input).unwrap(),
+            Some(Zeroizing::new("current pass".into()))
+        );
+        assert_eq!(
+            read_new_bls_passphrase(PassSource::Stdin, &mut input).unwrap(),
+            Zeroizing::new("new pass".into())
+        );
+    }
+
+    /// A missing or empty second line is an error that names the two-line layout, and the
+    /// `no-passphrase` source has no new passphrase to give.
+    #[test]
+    fn test_rewrap_new_passphrase_missing_errors() {
+        for input in [b"".as_ref(), b"\n", b" \t\n"] {
+            let err = read_new_bls_passphrase(PassSource::Stdin, std::io::Cursor::new(input))
+                .unwrap_err();
+            assert!(err.to_string().contains("from the second"), "{input:?}: {err}");
+        }
+        let err = read_new_bls_passphrase(
+            PassSource::NoPassphrase,
+            std::io::Cursor::new(b"new\n".as_ref()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no-passphrase"), "{err}");
     }
 
     #[test]

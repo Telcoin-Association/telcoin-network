@@ -3,6 +3,7 @@ use rand::{CryptoRng, RngCore};
 use super::{BlsPublicKey, BlsSignature, Signer};
 use blst::min_sig::SecretKey as BlsPrivateKey;
 use std::fmt;
+use zeroize::Zeroizing;
 
 /// Validator's main protocol keypair.
 ///
@@ -31,9 +32,11 @@ impl BlsKeypair {
     }
 
     pub fn generate<R: CryptoRng + RngCore>(rng: &mut R) -> Self {
-        let mut ikm = [0u8; 32];
-        rng.fill_bytes(&mut ikm);
-        let private = BlsPrivateKey::key_gen(&ikm, &[]).expect("ikm length should be higher");
+        // the key material the private key is derived from, cleared once the key exists
+        let mut ikm = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(ikm.as_mut_slice());
+        let private =
+            BlsPrivateKey::key_gen(ikm.as_slice(), &[]).expect("ikm length should be higher");
         let pubkey = private.sk_to_pk();
         let mut bytes = [0_u8; 96];
         bytes.copy_from_slice(&pubkey.to_bytes());

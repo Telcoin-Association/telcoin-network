@@ -1,8 +1,8 @@
 diff --git upstream/CHANGELOG.md patched/CHANGELOG.md
-index 0a7645b63c29e8faeb9d70cfc31f03560f2b5592..1a5d071d94f0585c64002e83044a1600821e69c4 100644
+index 0a7645b63c29e8faeb9d70cfc31f03560f2b5592..8fa120aaab9ee34b765d08529681c44a57f440fb 100644
 --- upstream/CHANGELOG.md
 +++ patched/CHANGELOG.md
-@@ -1,3 +1,10 @@
+@@ -1,3 +1,21 @@
 +## 0.14.0 with the telcoin-network carried patch
 +
 +- Do not dial a non-loopback address from a listener bound to a loopback IP: such a socket cannot
@@ -10,11 +10,22 @@ index 0a7645b63c29e8faeb9d70cfc31f03560f2b5592..1a5d071d94f0585c64002e83044a1600
 +  bound to the unspecified address, as it does when no listener exists.
 +  See `PATCH.md`, which also lists the incoming-attempt changes of the carried patch.
 +
++- Read the negotiated TLS key exchange group of every handshake, report it through
++  `Config::key_exchange_observer`, and refuse a handshake that did not negotiate
++  `X25519MLKEM768` under `Config::require_post_quantum_key_exchange`, with the application
++  close code `0x4b58` and `Error::KeyExchangeDowngrade` (telcoin-network #1941).
++
++- Add `Config::with_key_exchange_groups`: rebuild both TLS configurations through the carried
++  `libp2p-tls` `make_client_config_with_kx_groups` and `make_server_config_with_kx_groups`
++  for the given ordered groups; it returns `KeyExchangeGroupsError` (telcoin-network issue #1942).
++  The setter doc states the list order: a dial offers the groups in order, and the order of the
++  dialer decides among the groups when the node listens (telcoin-network #1958).
++
  ## 0.14.0
  
  - Prefer and advertise the X25519MLKEM768 key exchange group for QUIC.
 diff --git upstream/Cargo.toml patched/Cargo.toml
-index 9f9bd3ccddd5c1cbba003e6aff9be27787c5d8b8..e0c3b869e1c3a6de24690bf08d3c925aac063740 100644
+index 9f9bd3ccddd5c1cbba003e6aff9be27787c5d8b8..cfff152a5604ac0a6d51f50adc7025fdc876eba2 100644
 --- upstream/Cargo.toml
 +++ patched/Cargo.toml
 @@ -1,28 +1,32 @@
@@ -63,7 +74,7 @@ index 9f9bd3ccddd5c1cbba003e6aff9be27787c5d8b8..e0c3b869e1c3a6de24690bf08d3c925a
  
  [features]
  tokio = ["dep:tokio", "if-watch/tokio", "quinn/runtime-tokio"]
-@@ -32,19 +36,24 @@ tokio = ["dep:tokio", "if-watch/tokio", "quinn/runtime-tokio"]
+@@ -32,19 +36,30 @@ tokio = ["dep:tokio", "if-watch/tokio", "quinn/runtime-tokio"]
  [package.metadata.docs.rs]
  all-features = true
  
@@ -100,28 +111,42 @@ index 9f9bd3ccddd5c1cbba003e6aff9be27787c5d8b8..e0c3b869e1c3a6de24690bf08d3c925a
 -workspace = true
 +[lints.rust]
 +unreachable_pub = "warn"
++
++# Issue #1942: a build through this manifest needs the carried libp2p-tls group list builders.
++[patch.crates-io]
++libp2p-tls = { path = "../libp2p-tls" }
++# The patched sources use carried quinn-proto items (IncomingStats, the negotiated group).
++quinn-proto = { path = "../quinn-proto" }
 diff --git upstream/src/config.rs patched/src/config.rs
-index 0d514db57516b19062e9b1f35781b6c95841be4a..0154b7986d06ed014c90dc7a025ba0c90499f89f 100644
+index 0d514db57516b19062e9b1f35781b6c95841be4a..894205a639daa54c83e299cf5f050ba40392eaf8 100644
 --- upstream/src/config.rs
 +++ patched/src/config.rs
-@@ -18,13 +18,15 @@
+@@ -18,13 +18,22 @@
  // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  // DEALINGS IN THE SOFTWARE.
  
 -use std::{sync::Arc, time::Duration};
 +use std::{num::NonZeroUsize, sync::Arc, time::Duration};
  
++use libp2p_identity::PeerId;
  use quinn::{
      MtuDiscoveryConfig, VarInt,
-     crypto::rustls::{QuicClientConfig, QuicServerConfig},
+-    crypto::rustls::{QuicClientConfig, QuicServerConfig},
++    crypto::rustls::{NoInitialCipherSuite, QuicClientConfig, QuicServerConfig},
++    rustls::{NamedGroup, crypto::SupportedKxGroup},
  };
  
 +use crate::incoming::IncomingStats;
 +
++/// Observer of the key exchange group each TLS handshake negotiated. It is
++/// called with the remote peer and the group; `None` means that quinn exposed
++/// no rustls handshake data for the connection.
++pub type KeyExchangeObserver = Arc<dyn Fn(&PeerId, Option<NamedGroup>) + Send + Sync>;
++
  /// Config for the transport.
  #[derive(Clone)]
  pub struct Config {
-@@ -71,6 +73,58 @@ pub struct Config {
+@@ -71,6 +80,85 @@ pub struct Config {
  
      /// Parameters governing MTU discovery. See [`MtuDiscoveryConfig`] for details.
      mtu_discovery_config: Option<MtuDiscoveryConfig>,
@@ -177,10 +202,37 @@ index 0d514db57516b19062e9b1f35781b6c95841be4a..0154b7986d06ed014c90dc7a025ba0c9
 +    /// A measurement prototype for telcoin-network issue #1741, not a production
 +    /// default.
 +    pub inbound_accept_task: Option<NonZeroUsize>,
++
++    /// Refuse every connection, inbound and outbound, whose TLS handshake did
++    /// not negotiate the X25519MLKEM768 hybrid key exchange group. Such a
++    /// connection is closed with an application error and its upgrade fails
++    /// with [`Error::KeyExchangeDowngrade`](crate::Error::KeyExchangeDowngrade).
++    ///
++    /// Default `false`: every negotiated group is accepted and only reported
++    /// through [`Config::key_exchange_observer`].
++    pub require_post_quantum_key_exchange: bool,
++
++    /// Called after every completed handshake, inbound and outbound, with the
++    /// remote peer and the negotiated key exchange group, before
++    /// [`Config::require_post_quantum_key_exchange`] applies.
++    ///
++    /// Default `None`.
++    pub key_exchange_observer: Option<KeyExchangeObserver>,
++}
++
++/// Errors from installing a key exchange group list on a [`Config`].
++#[derive(Debug, thiserror::Error)]
++pub enum KeyExchangeGroupsError {
++    /// The carried libp2p-tls builders rejected the list or the node identity.
++    #[error("rebuilding the TLS configurations with the key exchange group list failed: {0}")]
++    Tls(#[from] libp2p_tls::ConfigError),
++    /// quinn found no cipher suite for the QUIC Initial packets in a rebuilt configuration.
++    #[error("the rebuilt TLS configuration has no QUIC initial cipher suite: {0}")]
++    Quic(#[from] NoInitialCipherSuite),
  }
  
  #[expect(deprecated)]
-@@ -98,6 +152,14 @@ impl Config {
+@@ -98,6 +186,16 @@ impl Config {
              max_stream_data: 10_000_000,
              keypair: keypair.clone(),
              mtu_discovery_config: Some(Default::default()),
@@ -192,10 +244,79 @@ index 0d514db57516b19062e9b1f35781b6c95841be4a..0154b7986d06ed014c90dc7a025ba0c9
 +            max_incoming_outcomes_per_poll: 128,
 +            incoming_stats: Arc::new(IncomingStats::default()),
 +            inbound_accept_task: None,
++            require_post_quantum_key_exchange: false,
++            key_exchange_observer: None,
          }
      }
  
-@@ -139,6 +201,14 @@ impl From<Config> for QuinnConfig {
+@@ -114,6 +212,66 @@ impl Config {
+         self.mtu_discovery_config = None;
+         self
+     }
++
++    /// Use only `groups` for the key exchange of every TLS handshake.
++    ///
++    /// When the node dials, it offers these groups in this order, most preferred first. When
++    /// the node listens, it accepts only the groups in this list, and the order of the dialer
++    /// decides among them: the rustls 0.23.46 server takes the first group the client offers
++    /// that it also supports. The order of this list sets no preference for the listener.
++    ///
++    /// Both the client and the server TLS configuration are rebuilt from the node identity
++    /// through the carried libp2p-tls list builders. An empty list, or a list rustls cannot use
++    /// with TLS 1.3, is an error. The stock [`Config::new`] keeps the rustls default list. The
++    /// key exchange policy, [`Config::require_post_quantum_key_exchange`] and
++    /// [`Config::key_exchange_observer`], is unchanged by this call.
++    pub fn with_key_exchange_groups(
++        mut self,
++        groups: &[&'static dyn SupportedKxGroup],
++    ) -> Result<Self, KeyExchangeGroupsError> {
++        let client = libp2p_tls::make_client_config_with_kx_groups(&self.keypair, None, groups)?;
++        let server = libp2p_tls::make_server_config_with_kx_groups(&self.keypair, groups)?;
++        self.client_tls_config = Arc::new(QuicClientConfig::try_from(client)?);
++        self.server_tls_config = Arc::new(QuicServerConfig::try_from(server)?);
++        Ok(self)
++    }
++}
++
++/// How a transport treats the key exchange group a TLS handshake negotiated.
++/// Built once per transport from the [`Config`] and handed to every
++/// [`Connecting`](crate::Connecting) future.
++#[derive(Clone)]
++pub(crate) struct KeyExchangePolicy {
++    /// See [`Config::require_post_quantum_key_exchange`].
++    pub(crate) require_post_quantum: bool,
++    /// See [`Config::key_exchange_observer`].
++    observer: Option<KeyExchangeObserver>,
++}
++
++impl KeyExchangePolicy {
++    /// Copy the key exchange settings out of a transport [`Config`].
++    pub(crate) fn new(config: &Config) -> Self {
++        Self {
++            require_post_quantum: config.require_post_quantum_key_exchange,
++            observer: config.key_exchange_observer.clone(),
++        }
++    }
++
++    /// Report a negotiated group to the observer, when one is set.
++    pub(crate) fn observe(&self, peer_id: &PeerId, group: Option<NamedGroup>) {
++        self.observer
++            .iter()
++            .for_each(|observer| observer(peer_id, group));
++    }
++}
++
++impl std::fmt::Debug for KeyExchangePolicy {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("KeyExchangePolicy")
++            .field("require_post_quantum", &self.require_post_quantum)
++            .field("observer", &self.observer.is_some())
++            .finish()
++    }
+ }
+ 
+ /// Represents the inner configuration for [`quinn`].
+@@ -139,6 +297,16 @@ impl From<Config> for QuinnConfig {
              handshake_timeout: _,
              keypair,
              mtu_discovery_config,
@@ -207,10 +328,12 @@ index 0d514db57516b19062e9b1f35781b6c95841be4a..0154b7986d06ed014c90dc7a025ba0c9
 +            max_incoming_outcomes_per_poll: _,
 +            incoming_stats,
 +            inbound_accept_task: _,
++            require_post_quantum_key_exchange: _,
++            key_exchange_observer: _,
          } = config;
          let mut transport = quinn::TransportConfig::default();
          // Disable uni-directional streams.
-@@ -160,6 +230,18 @@ impl From<Config> for QuinnConfig {
+@@ -160,6 +328,18 @@ impl From<Config> for QuinnConfig {
          // Long-term this should be enabled, however we then need to handle address change
          // on connections in the `Connection`.
          server_config.migration(false);
@@ -229,7 +352,7 @@ index 0d514db57516b19062e9b1f35781b6c95841be4a..0154b7986d06ed014c90dc7a025ba0c9
  
          let mut client_config = quinn::ClientConfig::new(client_tls_config);
          client_config.transport_config(transport);
-@@ -172,6 +254,7 @@ impl From<Config> for QuinnConfig {
+@@ -172,6 +352,7 @@ impl From<Config> for QuinnConfig {
              })
              .unwrap_or_default();
  
@@ -237,11 +360,153 @@ index 0d514db57516b19062e9b1f35781b6c95841be4a..0154b7986d06ed014c90dc7a025ba0c9
          if !support_draft_29 {
              endpoint_config.supported_versions(vec![1]);
          }
+@@ -183,3 +364,116 @@ impl From<Config> for QuinnConfig {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use quinn::rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
++    use quinn_proto::{
++        Side, TransportError,
++        crypto::{ClientConfig as _, ServerConfig as _, Session},
++        transport_parameters::TransportParameters,
++    };
++
++    use super::*;
++
++    /// Errors from setting up the in-memory handshake.
++    type SetupError = Box<dyn std::error::Error>;
++
++    /// Start a client session on `client` and a server session on `server`.
++    fn sessions(
++        client: &Config,
++        server: &Config,
++    ) -> Result<(Box<dyn Session>, Box<dyn Session>), SetupError> {
++        // Decoding an empty extension yields the default transport parameters.
++        let mut empty: &[u8] = &[];
++        let params = TransportParameters::read(Side::Client, &mut empty)?;
++        let client = Arc::clone(&client.client_tls_config).start_session(1, "l", &params)?;
++        let server = Arc::clone(&server.server_tls_config).start_session(1, &params);
++        Ok((client, server))
++    }
++
++    /// Hand each pending handshake chunk of `from` to `to` as soon as it is written. rustls
++    /// stops a chunk at every encryption level change and wants the levels read in separate
++    /// calls, so the chunks are never joined.
++    fn pump(from: &mut dyn Session, to: &mut dyn Session) -> Result<(), TransportError> {
++        let mut bytes = Vec::new();
++        from.write_handshake(&mut bytes);
++        if bytes.is_empty() {
++            Ok(())
++        } else {
++            to.read_handshake(&bytes).and_then(|_| pump(from, to))
++        }
++    }
++
++    /// Exchange handshake flights until both sides finish. `Ok(false)` means that the
++    /// handshake was still open after `rounds_left` more round trips.
++    fn complete(
++        client: &mut dyn Session,
++        server: &mut dyn Session,
++        rounds_left: u8,
++    ) -> Result<bool, TransportError> {
++        pump(client, server)?;
++        pump(server, client)?;
++        let open = client.is_handshaking() || server.is_handshaking();
++        if open {
++            rounds_left.checked_sub(1).map_or(Ok(false), |left| complete(client, server, left))
++        } else {
++            Ok(true)
++        }
++    }
++
++    /// Whether a TLS handshake between the client side of `client` and the server side of
++    /// `server` completes in memory. A rejected handshake is an error; a handshake still open
++    /// after four round trips is `Ok(false)`.
++    fn handshakes(client: &Config, server: &Config) -> Result<bool, SetupError> {
++        let (mut client, mut server) = sessions(client, server)?;
++        complete(client.as_mut(), server.as_mut(), 4).map_err(Into::into)
++    }
++
++    /// The setter installs the list on both TLS configurations: each single-entry list still
++    /// handshakes with the stock default list in both directions, while the two disjoint
++    /// single-entry lists are rejected in both directions.
++    #[test]
++    fn with_key_exchange_groups_rebuilds_both_tls_configs() -> Result<(), SetupError> {
++        let keypair = libp2p_identity::Keypair::generate_ed25519();
++        let stock = Config::new(&keypair);
++        let hybrid_only = Config::new(&keypair).with_key_exchange_groups(&[X25519MLKEM768])?;
++        let x25519_only = Config::new(&keypair).with_key_exchange_groups(&[X25519])?;
++
++        assert!(handshakes(&stock, &hybrid_only)?);
++        assert!(handshakes(&hybrid_only, &stock)?);
++        assert!(handshakes(&stock, &x25519_only)?);
++        assert!(handshakes(&x25519_only, &stock)?);
++        assert!(handshakes(&hybrid_only, &x25519_only).is_err());
++        assert!(handshakes(&x25519_only, &hybrid_only).is_err());
++        Ok(())
++    }
++
++    /// An empty list is rejected by the libp2p-tls builders, never replaced by a default.
++    #[test]
++    fn with_key_exchange_groups_rejects_an_empty_list() {
++        let result = Config::new(&libp2p_identity::Keypair::generate_ed25519())
++            .with_key_exchange_groups(&[]);
++
++        assert!(matches!(result, Err(KeyExchangeGroupsError::Tls(_))));
++    }
++
++    /// The strict switch and the observer survive the rebuild of the TLS configurations.
++    #[test]
++    fn with_key_exchange_groups_keeps_the_policy() -> Result<(), KeyExchangeGroupsError> {
++        let observer: KeyExchangeObserver = Arc::new(|_: &PeerId, _: Option<NamedGroup>| {});
++        let mut config = Config::new(&libp2p_identity::Keypair::generate_ed25519());
++        config.require_post_quantum_key_exchange = true;
++        config.key_exchange_observer = Some(Arc::clone(&observer));
++
++        let config = config.with_key_exchange_groups(&[X25519MLKEM768])?;
++
++        assert!(config.require_post_quantum_key_exchange);
++        assert!(
++            config
++                .key_exchange_observer
++                .is_some_and(|kept| Arc::ptr_eq(&kept, &observer))
++        );
++        Ok(())
++    }
++}
 diff --git upstream/src/connection/connecting.rs patched/src/connection/connecting.rs
-index b0e52410e1e338905f0aa156523191d8849d8d64..8dbdd422a886d445c45039055ce94c178a19e87f 100644
+index b0e52410e1e338905f0aa156523191d8849d8d64..9948b5e73e42f00bc9068c934da307d23532f500 100644
 --- upstream/src/connection/connecting.rs
 +++ patched/src/connection/connecting.rs
-@@ -40,15 +40,26 @@ use crate::{Connection, ConnectionError, Error};
+@@ -32,23 +32,56 @@ use futures::{
+ };
+ use futures_timer::Delay;
+ use libp2p_identity::PeerId;
+-use quinn::rustls::pki_types::CertificateDer;
++use quinn::{
++    VarInt,
++    rustls::{NamedGroup, pki_types::CertificateDer},
++};
+ use quinn_proto::TransportError;
+ 
+-use crate::{Connection, ConnectionError, Error};
++use crate::{Connection, ConnectionError, Error, config::KeyExchangePolicy};
++
++/// The key exchange group every handshake must negotiate under
++/// [`Config::require_post_quantum_key_exchange`](crate::Config::require_post_quantum_key_exchange):
++/// the X25519 + ML-KEM-768 hybrid.
++pub(crate) const REQUIRED_KEY_EXCHANGE_GROUP: NamedGroup = NamedGroup::X25519MLKEM768;
++
++/// Application error code of the CONNECTION_CLOSE frame sent when a handshake
++/// negotiated another key exchange group under the strict policy ("KX").
++const KEY_EXCHANGE_DOWNGRADE_CODE: u32 = 0x4b58;
++
++/// Reason bytes of the CONNECTION_CLOSE frame sent on a key exchange downgrade.
++const KEY_EXCHANGE_DOWNGRADE_REASON: &[u8] = b"post-quantum key exchange required";
+ 
  /// A QUIC connection currently being negotiated.
  #[derive(Debug)]
  pub struct Connecting {
@@ -249,14 +514,22 @@ index b0e52410e1e338905f0aa156523191d8849d8d64..8dbdd422a886d445c45039055ce94c17
 +    incoming: Option<crate::incoming::HandshakeGuard>,
 +    /// The handshake raced against its configured deadline.
      connecting: Select<quinn::Connecting, Delay>,
++    /// How to treat the key exchange group the handshake negotiates.
++    key_exchange: KeyExchangePolicy,
  }
  
  impl Connecting {
+-    pub(crate) fn new(connection: quinn::Connecting, timeout: Duration) -> Self {
 +    /// Race a QUIC handshake against the configured transport deadline.
-     pub(crate) fn new(connection: quinn::Connecting, timeout: Duration) -> Self {
++    pub(crate) fn new(
++        connection: quinn::Connecting,
++        timeout: Duration,
++        key_exchange: KeyExchangePolicy,
++    ) -> Self {
          Connecting {
 +            incoming: None,
              connecting: select(connection, Delay::new(timeout)),
++            key_exchange,
          }
      }
 +
@@ -268,7 +541,61 @@ index b0e52410e1e338905f0aa156523191d8849d8d64..8dbdd422a886d445c45039055ce94c17
  }
  
  impl Connecting {
-@@ -82,7 +93,9 @@ impl Future for Connecting {
+@@ -76,18 +109,74 @@ impl Connecting {
+             .map_err(|_| transport_err("Could not parse certificate"))?;
+         Ok(p2p_cert.peer_id())
+     }
++
++    /// Log the completed handshake with the peer and the key exchange group it
++    /// negotiated: the required hybrid at `debug`, any other outcome at `warn`,
++    /// so the `warn` lines list the peers that downgraded. Kept out of `poll`
++    /// so that the tracing expansion stays in one small function.
++    fn report_key_exchange(peer_id: &PeerId, group: Option<NamedGroup>) {
++        if group == Some(REQUIRED_KEY_EXCHANGE_GROUP) {
++            tracing::debug!(
++                peer = %peer_id,
++                key_exchange_group = ?group,
++                "QUIC handshake complete"
++            );
++        } else {
++            tracing::warn!(
++                peer = %peer_id,
++                key_exchange_group = ?group,
++                "QUIC handshake negotiated a non post-quantum key exchange group"
++            );
++        }
++    }
++
++    /// The key exchange group the TLS handshake negotiated, read from quinn's
++    /// rustls handshake data. `None` when quinn exposes no handshake data or
++    /// the data does not come from rustls.
++    fn negotiated_key_exchange_group(connection: &quinn::Connection) -> Option<NamedGroup> {
++        connection
++            .handshake_data()
++            .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
++            .and_then(|data| data.negotiated_key_exchange_group)
++    }
++
++    /// Refuse the connection unless the handshake negotiated
++    /// [`REQUIRED_KEY_EXCHANGE_GROUP`]: close it with an application error so
++    /// that the remote learns the reason, and fail the upgrade.
++    fn enforce_post_quantum_key_exchange(
++        connection: &quinn::Connection,
++        group: Option<NamedGroup>,
++    ) -> Result<(), Error> {
++        if group == Some(REQUIRED_KEY_EXCHANGE_GROUP) {
++            Ok(())
++        } else {
++            connection.close(
++                VarInt::from_u32(KEY_EXCHANGE_DOWNGRADE_CODE),
++                KEY_EXCHANGE_DOWNGRADE_REASON,
++            );
++            Err(Error::KeyExchangeDowngrade(group))
++        }
++    }
+ }
+ 
+ impl Future for Connecting {
      type Output = Result<(PeerId, Connection), Error>;
  
      fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -279,6 +606,17 @@ index b0e52410e1e338905f0aa156523191d8849d8d64..8dbdd422a886d445c45039055ce94c17
              Either::Right(_) => return Poll::Ready(Err(Error::HandshakeTimedOut)),
              Either::Left((connection, _)) => connection.map_err(ConnectionError)?,
          };
+ 
+         let peer_id = Self::remote_peer_id(&connection)?;
++        let group = Self::negotiated_key_exchange_group(&connection);
++        self.key_exchange.observe(&peer_id, group);
++        Self::report_key_exchange(&peer_id, group);
++        if self.key_exchange.require_post_quantum {
++            Self::enforce_post_quantum_key_exchange(&connection, group)?;
++        }
+         let muxer = Connection::new(connection);
+         Poll::Ready(Ok((peer_id, muxer)))
+     }
 diff --git patched/src/incoming.rs patched/src/incoming.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..9d0147dcbcd8399d2134efd0b33592bebe0d80dd
@@ -591,10 +929,10 @@ index 0000000000000000000000000000000000000000..9d0147dcbcd8399d2134efd0b33592be
 +    }
 +}
 diff --git upstream/src/lib.rs patched/src/lib.rs
-index 65c61f6e3bec84c85ea3ecce68b86592adb7427f..fe46fe8122a47ba40aeb2f6707fe2afda9ea6a90 100644
+index 65c61f6e3bec84c85ea3ecce68b86592adb7427f..805024628e252f3a38f0c59ec73a8bb6e05dd5a3 100644
 --- upstream/src/lib.rs
 +++ patched/src/lib.rs
-@@ -63,6 +63,7 @@
+@@ -63,13 +63,15 @@
  mod config;
  mod connection;
  mod hole_punching;
@@ -602,14 +940,29 @@ index 65c61f6e3bec84c85ea3ecce68b86592adb7427f..fe46fe8122a47ba40aeb2f6707fe2afd
  mod provider;
  mod transport;
  
-@@ -70,6 +71,7 @@ use std::net::SocketAddr;
+ use std::net::SocketAddr;
  
- pub use config::Config;
+-pub use config::Config;
++pub use config::{Config, KeyExchangeGroupsError, KeyExchangeObserver};
  pub use connection::{Connecting, Connection, Stream};
 +pub use incoming::{IncomingOutcome, IncomingStats};
  pub use provider::Provider;
  #[cfg(feature = "tokio")]
  pub use provider::tokio;
+@@ -101,6 +103,13 @@ pub enum Error {
+     /// Error when holepunching for a remote is already in progress
+     #[error("Already punching hole for {0}).")]
+     HolePunchInProgress(SocketAddr),
++
++    /// The TLS handshake negotiated a key exchange group other than the
++    /// X25519MLKEM768 hybrid while [`Config::require_post_quantum_key_exchange`]
++    /// is set. The connection was closed. `None`: quinn exposed no rustls
++    /// handshake data for it.
++    #[error("Key exchange downgrade: the handshake negotiated {0:?} instead of X25519MLKEM768.")]
++    KeyExchangeDowngrade(Option<quinn::rustls::NamedGroup>),
+ }
+ 
+ /// Dialing a remote peer failed.
 diff --git upstream/src/provider/tokio.rs patched/src/provider/tokio.rs
 index 26436e557f2b2f29ee534143fc171ea517e09ad2..84e2227b22358bcea4e2bbb7e82fc2afc8311a2b 100644
 --- upstream/src/provider/tokio.rs
@@ -656,7 +1009,7 @@ index 5c2af397d314e582acedbdbe894fa95c3cdce3b6..695deee93db1eb5ab9b9234f4a56e1ff
      /// returns the number of bytes written.
      fn send_to<'a>(
 diff --git upstream/src/transport.rs patched/src/transport.rs
-index 78f633eebe8b037469a32e62b526cfebfc7e068a..8e62c4899048613aeb4445e34e54e7097bad8d15 100644
+index 78f633eebe8b037469a32e62b526cfebfc7e068a..e4e5749c7fc9e65194fe3f4f2d51931f6db93dd0 100644
 --- upstream/src/transport.rs
 +++ patched/src/transport.rs
 @@ -27,14 +27,15 @@ use std::{
@@ -685,7 +1038,7 @@ index 78f633eebe8b037469a32e62b526cfebfc7e068a..8e62c4899048613aeb4445e34e54e709
      provider::Provider,
  };
  
-@@ -82,6 +84,10 @@ pub struct GenTransport<P: Provider> {
+@@ -82,6 +84,12 @@ pub struct GenTransport<P: Provider> {
      waker: Option<Waker>,
      /// Holepunching attempts
      hole_punch_attempts: HashMap<SocketAddr, oneshot::Sender<Connecting>>,
@@ -693,28 +1046,32 @@ index 78f633eebe8b037469a32e62b526cfebfc7e068a..8e62c4899048613aeb4445e34e54e709
 +    incoming_policy: IncomingPolicy,
 +    /// See [`Config::inbound_accept_task`].
 +    inbound_accept_task: Option<NonZeroUsize>,
++    /// How to treat the key exchange group each handshake negotiates.
++    key_exchange_policy: crate::config::KeyExchangePolicy,
  }
  
  #[expect(deprecated)]
-@@ -90,6 +96,8 @@ impl<P: Provider> GenTransport<P> {
+@@ -90,6 +98,9 @@ impl<P: Provider> GenTransport<P> {
      pub fn new(config: Config) -> Self {
          let handshake_timeout = config.handshake_timeout;
          let support_draft_29 = config.support_draft_29;
 +        let incoming_policy = IncomingPolicy::new(&config);
 +        let inbound_accept_task = config.inbound_accept_task;
++        let key_exchange_policy = crate::config::KeyExchangePolicy::new(&config);
          let quinn_config = config.into();
          Self {
              listeners: SelectAll::new(),
-@@ -99,6 +107,8 @@ impl<P: Provider> GenTransport<P> {
+@@ -99,6 +110,9 @@ impl<P: Provider> GenTransport<P> {
              waker: None,
              support_draft_29,
              hole_punch_attempts: Default::default(),
 +            incoming_policy,
 +            inbound_accept_task,
++            key_exchange_policy,
          }
      }
  
-@@ -162,7 +172,9 @@ impl<P: Provider> GenTransport<P> {
+@@ -162,7 +176,9 @@ impl<P: Provider> GenTransport<P> {
                          .iter()
                          .any(|ip_addr| ip_addr.is_loopback())
                  } else {
@@ -725,16 +1082,34 @@ index 78f633eebe8b037469a32e62b526cfebfc7e068a..8e62c4899048613aeb4445e34e54e709
                  }
              })
              .collect();
-@@ -235,6 +247,8 @@ impl<P: Provider> Transport for GenTransport<P> {
+@@ -235,6 +251,9 @@ impl<P: Provider> Transport for GenTransport<P> {
              endpoint,
              self.handshake_timeout,
              version,
 +            self.incoming_policy.clone(),
 +            self.inbound_accept_task,
++            self.key_exchange_policy.clone(),
          )?;
          self.listeners.push(listener);
  
-@@ -415,6 +429,134 @@ impl From<Error> for TransportError<Error> {
+@@ -294,6 +313,7 @@ impl<P: Provider> Transport for GenTransport<P> {
+                     }
+                 };
+                 let handshake_timeout = self.handshake_timeout;
++                let key_exchange_policy = self.key_exchange_policy.clone();
+                 let mut client_config = self.quinn_config.client_config.clone();
+                 if version == ProtocolVersion::Draft29 {
+                     client_config.version(0xff00_001d);
+@@ -305,7 +325,7 @@ impl<P: Provider> Transport for GenTransport<P> {
+                     let connecting = endpoint
+                         .connect_with(client_config, socket_addr, "l")
+                         .map_err(ConnectError)?;
+-                    Connecting::new(connecting, handshake_timeout).await
++                    Connecting::new(connecting, handshake_timeout, key_exchange_policy).await
+                 }))
+             }
+             (Endpoint::Listener, _) => {
+@@ -415,6 +435,134 @@ impl From<Error> for TransportError<Error> {
      }
  }
  
@@ -869,7 +1244,7 @@ index 78f633eebe8b037469a32e62b526cfebfc7e068a..8e62c4899048613aeb4445e34e54e709
  /// Listener for incoming connections.
  struct Listener<P: Provider> {
      /// Id of the listener.
-@@ -429,8 +571,8 @@ struct Listener<P: Provider> {
+@@ -429,8 +577,8 @@ struct Listener<P: Provider> {
      /// An underlying copy of the socket to be able to hole punch with
      socket: UdpSocket,
  
@@ -880,26 +1255,30 @@ index 78f633eebe8b037469a32e62b526cfebfc7e068a..8e62c4899048613aeb4445e34e54e709
      /// Timeout for connection establishment on inbound connections.
      handshake_timeout: Duration,
  
-@@ -449,6 +591,9 @@ struct Listener<P: Provider> {
+@@ -449,6 +597,12 @@ struct Listener<P: Provider> {
      close_listener_waker: Option<Waker>,
  
      listening_addresses: HashSet<IpAddr>,
 +
 +    /// How to decide on incoming connection attempts.
 +    incoming_policy: IncomingPolicy,
++
++    /// How to treat the key exchange group each handshake negotiates.
++    key_exchange_policy: crate::config::KeyExchangePolicy,
  }
  
  impl<P: Provider> Listener<P> {
-@@ -458,6 +603,8 @@ impl<P: Provider> Listener<P> {
+@@ -458,6 +612,9 @@ impl<P: Provider> Listener<P> {
          endpoint: quinn::Endpoint,
          handshake_timeout: Duration,
          version: ProtocolVersion,
 +        incoming_policy: IncomingPolicy,
 +        inbound_accept_task: Option<NonZeroUsize>,
++        key_exchange_policy: crate::config::KeyExchangePolicy,
      ) -> Result<Self, Error> {
          let if_watcher;
          let pending_event;
-@@ -476,13 +623,15 @@ impl<P: Provider> Listener<P> {
+@@ -476,13 +633,15 @@ impl<P: Provider> Listener<P> {
              })
          }
  
@@ -918,11 +1297,12 @@ index 78f633eebe8b037469a32e62b526cfebfc7e068a..8e62c4899048613aeb4445e34e54e709
              listener_id,
              version,
              handshake_timeout,
-@@ -491,9 +640,98 @@ impl<P: Provider> Listener<P> {
+@@ -491,9 +650,103 @@ impl<P: Provider> Listener<P> {
              pending_event,
              close_listener_waker: None,
              listening_addresses,
 +            incoming_policy,
++            key_exchange_policy,
          })
      }
  
@@ -988,8 +1368,12 @@ index 78f633eebe8b037469a32e62b526cfebfc7e068a..8e62c4899048613aeb4445e34e54e709
 +        let send_back_addr = socketaddr_to_multiaddr(&remote_addr, self.version);
 +
 +        TransportEvent::Incoming {
-+            upgrade: Connecting::new(connecting, self.handshake_timeout)
-+                .observe_incoming(&self.incoming_policy.stats),
++            upgrade: Connecting::new(
++                connecting,
++                self.handshake_timeout,
++                self.key_exchange_policy.clone(),
++            )
++            .observe_incoming(&self.incoming_policy.stats),
 +            local_addr,
 +            send_back_addr,
 +            listener_id: self.listener_id,
@@ -1017,7 +1401,7 @@ index 78f633eebe8b037469a32e62b526cfebfc7e068a..8e62c4899048613aeb4445e34e54e709
      /// Report the listener as closed in a [`TransportEvent::ListenerClosed`] and
      /// terminate the stream.
      fn close(&mut self, reason: Result<(), Error>) {
-@@ -587,32 +825,9 @@ impl<P: Provider> Stream for Listener<P> {
+@@ -587,32 +840,9 @@ impl<P: Provider> Stream for Listener<P> {
                  return Poll::Ready(Some(event));
              }
  
