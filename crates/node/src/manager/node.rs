@@ -1706,6 +1706,18 @@ where
         // Include inactive configured workers: their swarms also live for the whole process.
         network_config.validate_process_budget(workers.len().saturating_add(1))?;
 
+        // Reject a key exchange group list this build cannot negotiate before any swarm is built.
+        network_config.validate_key_exchange_groups()?;
+
+        // Log the effective key exchange policy once per process start, after the validation.
+        info!(
+            target: "epoch-manager",
+            key_exchange_groups = ?network_config.quic_config().key_exchange_groups,
+            require_post_quantum_key_exchange =
+                network_config.quic_config().require_post_quantum_key_exchange,
+            "effective QUIC key exchange policy"
+        );
+
         // Validate once before constructing any swarm. All workers and the primary
         // share this process-lifetime accounting instance, including across epochs.
         let source_budget =
