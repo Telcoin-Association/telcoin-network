@@ -21,11 +21,16 @@ python3 -P testing/quic-handshake/run.py \
   --samples 1000 --output testing/quic-handshake/results/local
 ```
 
-Preparation downloads the published libp2p-tls 0.7.0 archive, checks its checksum
-against the node's lockfile, checks the three instrumented source hashes, and
-copies it into the ignored `generated` directory. For an offline preparation,
-pass `--tls-source /path/to/cargo/registry/src/.../libp2p-tls-0.7.0`.
-The registry is never edited. This standalone Cargo workspace is outside the
+The node builds the carried libp2p-tls 0.7.0 crate at `patches/libp2p-tls`, so its
+lockfile entry has no checksum. Preparation reads that carried source, checks the
+three instrumented source hashes, and copies it without `target` into the ignored
+`generated` directory. It needs no network access. To use another copy of the same
+source, pass `--tls-source /path/to/libp2p-tls`. If the lockfile entry has a
+checksum, preparation downloads the published archive and checks it against that
+checksum. The `lib.rs` hash and the provider site count in `prepare.py` are those of
+the carried file; update both before you prepare a published source.
+Preparation never edits the carried crate or the registry.
+This standalone Cargo workspace is outside the
 node's dependency graph. Its patch and counters are disposable profiling tools,
 not a production TLS fork or permanent negotiated-group metric.
 
