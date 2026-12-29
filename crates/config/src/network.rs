@@ -17,7 +17,7 @@ use tracing::{info, warn};
 pub use trusted::{TrustedNode, TrustedNodeConfigError};
 
 mod quic;
-pub use quic::{InboundAcceptTask, QuicConfig};
+pub use quic::{InboundAcceptTask, KeyExchangeGroupError, KeyExchangeGroupName, QuicConfig};
 #[cfg(test)]
 mod key_exchange_floor;
 
@@ -334,6 +334,11 @@ impl NetworkConfig {
             .map_or(Ok(()), |budget| budget.validate_swarm_count(swarm_count))
     }
 
+    /// Reject a key exchange group list this build cannot negotiate, before any swarm is built.
+    pub fn validate_key_exchange_groups(&self) -> Result<(), KeyExchangeGroupError> {
+        self.quic_config.validate_key_exchange_groups()
+    }
+
     /// Derive one swarm's resource allocation, or preserve legacy limits when not configured.
     pub fn swarm_budget(&self) -> Result<Option<SwarmNetworkBudget>, NetworkBudgetError> {
         self.process_budget.as_ref().map(NetworkProcessBudget::allocate).transpose()
@@ -619,6 +624,9 @@ pub const CONSENSUS_OUTPUT_TOPIC_PREFIX: &str = "tn-consensus-output-";
 #[serde(default)]
 pub struct LibP2pConfig {
     /// Maximum message size between request/response network messages in bytes.
+    ///
+    /// A request or response over this size is a codec violation, and the node charges the peer
+    /// that sent it. Lowering this below what honest peers send therefore penalizes them.
     pub max_rpc_message_size: usize,
     /// The maximum duration to keep an idle connection alive between peers.
     ///

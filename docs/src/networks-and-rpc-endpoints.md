@@ -9,7 +9,7 @@
 
 ### Unstable Testnet
 
-Adiri Testnet is the only network currently deployed. While Adiri Testnet is intended to be as stable as possible, the protocol is still under heavy development and may be reset from time to time before mainnet is launched to incorporate breaking changes.
+Adiri Testnet may be reset from time to time to test protocol changes.
 
 ### Developer Notes
 
@@ -21,4 +21,13 @@ Developers should use [Chainlist](https://chainlist.org/?testnets=true&search=ad
 
 ## Mainnet
 
-Mainnet has not launched. It will use chain ID `0x2db` (731) and the public RPC URL https://rpc.telcoin.network. That hostname does not serve mainnet before launch, so check that `eth_chainId` returns `0x2db` before sending anything through it.
+| Parameter | Value |
+| --- | --- |
+| Network name | Telcoin Network |
+| Chain ID | `731` (`0x2db`) |
+| Currency symbol | TEL |
+| Public RPC URL | [rpc.telcoin.network](https://rpc.telcoin.network/) |
+| Safe wallet | [safe.telcoin.network](https://safe.telcoin.network/) |
+| Block explorer | [telscan.io](https://telscan.io/) |
+
+Use the public RPC URL when adding Telcoin Mainnet to a wallet or configuring a deployment. Confirm that `eth_chainId` returns `0x2db` before deploying a contract or submitting a transaction.

@@ -10,6 +10,12 @@
   `X25519MLKEM768` under `Config::require_post_quantum_key_exchange`, with the application
   close code `0x4b58` and `Error::KeyExchangeDowngrade` (telcoin-network #1941).
 
+- Add `Config::with_key_exchange_groups`: rebuild both TLS configurations through the carried
+  `libp2p-tls` `make_client_config_with_kx_groups` and `make_server_config_with_kx_groups`
+  for the given ordered groups; it returns `KeyExchangeGroupsError` (telcoin-network issue #1942).
+  The setter doc states the list order: a dial offers the groups in order, and the order of the
+  dialer decides among the groups when the node listens (telcoin-network #1958).
+
 ## 0.14.0
 
 - Prefer and advertise the X25519MLKEM768 key exchange group for QUIC.
