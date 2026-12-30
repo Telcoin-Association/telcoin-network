@@ -140,6 +140,13 @@ pub struct Config {
     ///
     /// Default `false`: every negotiated group is accepted and only reported
     /// through [`Config::key_exchange_observer`].
+    ///
+    /// Whatever the switch, the transport logs every handshake that did not
+    /// negotiate the hybrid, before the switch applies: at `debug` for an
+    /// inbound handshake (the remote dialed this node, the line runs before
+    /// peer admission, and the observer counts it) and at `warn` for an
+    /// outbound handshake (this node dialed the remote). A hybrid handshake
+    /// is logged at `debug` in both directions.
     pub require_post_quantum_key_exchange: bool,
 
     /// Called after every completed handshake, inbound and outbound, with the

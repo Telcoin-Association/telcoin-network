@@ -16,6 +16,10 @@
   The setter doc states the list order: a dial offers the groups in order, and the order of the
   dialer decides among the groups when the node listens (telcoin-network #1958).
 
+- Log a handshake that did not negotiate `X25519MLKEM768` at `debug` when inbound and at `warn`
+  when outbound, so that a remote host cannot write `warn` lines before peer admission; the
+  observer stays the production signal (telcoin-network #1951).
+
 ## 0.14.0
 
 - Prefer and advertise the X25519MLKEM768 key exchange group for QUIC.
