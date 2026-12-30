@@ -211,8 +211,8 @@ mod tests {
         )
     }
 
-    /// Builds an EVM through both constructors and tells for each one whether `0x25` is in its
-    /// precompile set: `create_evm` first, then `create_evm_with_inspector`.
+    /// Builds an EVM through both constructors and tells for each one whether `0x7e1…d5ab` is in
+    /// its precompile set: `create_evm` first, then `create_evm_with_inspector`.
     fn ml_dsa_registered(factory: &TNEvmFactory, spec: SpecId, timestamp: u64) -> [bool; 2] {
         let registered = |map: &PrecompilesMap| {
             map.addresses().any(|address| *address == ML_DSA_65_PRECOMPILE_ADDRESS)

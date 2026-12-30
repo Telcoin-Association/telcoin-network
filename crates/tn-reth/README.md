@@ -207,7 +207,7 @@ TN repurposes several Ethereum header fields for protocol data. Assembly happens
   the key, so the precompile is dormant on every network. The switch does not depend on Osaka. A
   malformed value stops the node at startup. A misspelled key reads as unset. The key is not part of
   the genesis hash, so every node of a network must use the same value. Nodes with different values
-  compute different state from the first transaction that touches `0x25`.
+  compute different state from the first transaction that touches `0x7e1…d5ab`.
 - **EIP-4844 blob transactions are economically disabled, not fork-disabled.** The block
   environment prices blob gas at `u128::MAX` on every path (`TN_BLOB_EXCESS_GAS_AND_PRICE` in
   `src/evm/config.rs`, shared by `next_evm_env` for block building and execution and by `evm_env`
@@ -429,14 +429,18 @@ gate, for blocks at or after its switch time:
   consensus layer signs with, for 150,000 gas plus 12 gas per 32-byte word of the ABI-encoded
   arguments, charged before the arguments are decoded. `ConsensusRegistry` staticcalls it for
   proof-of-possession checks; the message is otherwise opaque.
-- **ML-DSA-65 verify precompile at `0x25`** (`ML_DSA_65_PRECOMPILE_ADDRESS`,
+- **ML-DSA-65 verify precompile at `0x7e1…d5ab`** (`ML_DSA_65_PRECOMPILE_ADDRESS`,
   `src/evm/ml_dsa_precompile/mod.rs`): verifies one ML-DSA-65 signature (EIP-8051 draft) over raw
   calldata for a flat 17,000 gas. A call with nonzero value fails. It is dormant on every network
-  until a genesis sets `mlDsaPrecompileTime` (see "Fork and EVM configuration").
+  until a genesis sets `mlDsaPrecompileTime` (see "Fork and EVM configuration"). The full address is
+  `0x7e1000000000000000000000000000000000d5ab`: `7e1` reads as TEL, `d5a` reads as DSA, and `b`
+  stands for the parameter set 65 (6 + 5 = 11, which is `b` in hex). It is not the `0x25` of the
+  EIP-8051 draft, which is provisional and lies in the low range that Ethereum uses for its own
+  precompiles.
 - The TEL and BLS precompile accounts carry a single `0xfe` (INVALID) byte of genesis code
   (`PRECOMPILE_GENESIS_BYTECODE`, `src/system_calls.rs`) so they are never state-pruned and any
-  call bypassing precompile dispatch reverts. `0x25` has no genesis account, like the standard
-  Ethereum precompiles.
+  call bypassing precompile dispatch reverts. `0x7e1…d5ab` has no genesis account, like the
+  standard Ethereum precompiles.
 
 **Feature-flag hazard:** the `faucet` feature replaces the timelocked mint with an instant,
 role-gated `mint(address,uint256)` and **must never ship in mainnet builds**. Note
@@ -1854,7 +1858,7 @@ Block production must be a pure function of certified consensus output. Concrete
 | `src/evm/utils.rs` | `calculate_gas_penalty`. |
 | `src/evm/tel_precompile/` | Native TEL issuance at `0x…07e1` (see its README). |
 | `src/evm/bls_precompile/` | BLS12-381 signature verification at `0x…b151`. |
-| `src/evm/ml_dsa_precompile/` | ML-DSA-65 signature verification at `0x25` and its switch, `mlDsaPrecompileTime`. |
+| `src/evm/ml_dsa_precompile/` | ML-DSA-65 signature verification at `0x7e1…d5ab` and its switch, `mlDsaPrecompileTime`. |
 | `src/forward.rs` | `WorkerRpcForwarder`: observer → committee transaction forwarding. |
 | `src/metrics.rs` | Block-building drop counters (`unrecoverable` alertable, `invalid` expected), the per-block stage timings, the epoch-close system-call gas gauges, the `--forward-txs` submission counters, and the series of transactions stored by position (`tx_body_*`). |
 | `src/payload.rs` | `TNPayload` and `BuildArguments`: consensus data shaped for execution. |

@@ -1,4 +1,5 @@
-//! Property-based tests for the native ML-DSA-65 verification precompile (`0x25`, EIP-8051).
+//! Property-based tests for the native ML-DSA-65 verification precompile (`0x7e1…d5ab`, EIP-8051
+//! draft).
 //!
 //! These tests call the precompile through the real EVM call path with raw calldata. The
 //! calldata has no selector: message (32 bytes), then signature (3309 bytes), then public key
@@ -7,6 +8,7 @@
 //! - Random input of the exact length, input of a wrong length and a mutated signature return the
 //!   zero word. They do not revert.
 //! - A call with less than the flat 17,000 gas halts.
+//! - A call from a contract costs the flat gas and the warm account access.
 //! - A call with value fails, and so does a `DELEGATECALL` from a frame that received value.
 
 use alloy::primitives::hex;
@@ -108,7 +110,7 @@ fn kat_vector_verifies_through_evm() -> Result<(), String> {
 
 /// The precompile is not payable. A call with value halts with a precompile error and uses all
 /// the gas forwarded to it. The transfer is rolled back: the caller keeps the wei and nothing
-/// stays at `0x25`, which has no way to send it out. The zero-value control uses the same
+/// stays at `0x7e1…d5ab`, which has no way to send it out. The zero-value control uses the same
 /// calldata, so the attached value is what fails.
 #[test]
 fn value_bearing_verify_is_rejected() -> Result<(), String> {
@@ -139,14 +141,20 @@ fn value_bearing_verify_is_rejected() -> Result<(), String> {
     Ok(())
 }
 
-/// Runtime code of a relay. It forwards its calldata to `0x25` with `DELEGATECALL` and all its
-/// gas, then returns the success flag of that call as one word.
-const DELEGATECALL_RELAY: [u8; 18] = [
-    0x36, 0x5f, 0x5f, 0x37, // CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY
-    0x5f, 0x5f, 0x36, 0x5f, // PUSH0 PUSH0 CALLDATASIZE PUSH0
-    0x60, 0x25, 0x5a, 0xf4, // PUSH1 0x25 GAS DELEGATECALL
-    0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3, // PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
-];
+/// Returns the runtime code of a relay. It forwards its calldata to the precompile with
+/// `DELEGATECALL` and all its gas, then returns the success flag of that call as one word.
+fn delegatecall_relay() -> Bytes {
+    [
+        [0x36, 0x5f, 0x5f, 0x37].as_slice(), // CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY
+        &[0x5f, 0x5f, 0x36, 0x5f],           // PUSH0 PUSH0 CALLDATASIZE PUSH0
+        &[0x73],                             // PUSH20, then the precompile address
+        tn_reth::ML_DSA_65_PRECOMPILE_ADDRESS.as_slice(),
+        &[0x5a, 0xf4],                         // GAS DELEGATECALL
+        &[0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3], // PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+    ]
+    .concat()
+    .into()
+}
 
 /// A `DELEGATECALL` keeps the value of the frame that makes it. From a frame that received wei
 /// the precompile call fails and uses the gas forwarded to it. From a frame without value the
@@ -156,7 +164,7 @@ fn delegatecall_from_value_bearing_frame_is_rejected() -> Result<(), String> {
     let valid = valid_input()?;
     let relay = Address::repeat_byte(0xdd);
     let mut env = TestEnv::new();
-    env.deploy_code(relay, Bytes::from_static(&DELEGATECALL_RELAY));
+    env.deploy_code(relay, delegatecall_relay());
 
     let control = env.exec_to(USER, relay, valid.clone(), VERIFY_GAS);
     assert!(decode_bool(&control), "relay without value must succeed");
@@ -166,6 +174,28 @@ fn delegatecall_from_value_bearing_frame_is_rejected() -> Result<(), String> {
     assert!(!decode_bool(&funded), "relay with value must fail at the precompile");
     assert!(assert_success(&funded).gas_used() > VERIFY_GAS / 2, "the forwarded gas is used up");
     Ok(())
+}
+
+/// The precompile address is warm from the start of a transaction, like every address in the
+/// precompile set of the EVM. The first call from a contract pays 100 gas for the account access.
+/// A cold account costs 2,600.
+#[test]
+fn first_call_from_a_contract_pays_warm_access() {
+    /// Cost of the relay opcodes with empty calldata, without the `DELEGATECALL`.
+    const RELAY_GAS: u64 = 35;
+    /// Cost of access to a warm account (EIP-2929).
+    const WARM_ACCESS_GAS: u64 = 100;
+
+    let relay = Address::repeat_byte(0xdd);
+    let mut env = TestEnv::new();
+    env.deploy_code(relay, delegatecall_relay());
+
+    let result = env.exec_to(USER, relay, Vec::new(), VERIFY_GAS);
+    assert!(decode_bool(&result), "the precompile call must succeed");
+    assert_eq!(
+        assert_success(&result).gas_used(),
+        BASE_TX_GAS + RELAY_GAS + WARM_ACCESS_GAS + ML_DSA_65_GAS
+    );
 }
 
 proptest! {

@@ -397,8 +397,8 @@ mod tests {
         TnEvmConfig::new(Arc::new(genesis.into()), GasAccumulator::default())
     }
 
-    /// The genesis key reaches the EVMs that the config builds: `0x25` is a precompile from the
-    /// configured timestamp and not one second before it.
+    /// The genesis key reaches the EVMs that the config builds: `0x7e1…d5ab` is a precompile from
+    /// the configured timestamp and not one second before it.
     #[test]
     fn test_ml_dsa_genesis_key_reaches_the_evm() {
         let config = config_with_ml_dsa_time(serde_json::json!(1_000)).expect("evm config");

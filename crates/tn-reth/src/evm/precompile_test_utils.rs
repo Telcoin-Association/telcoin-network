@@ -2,9 +2,9 @@
 //!
 //! This is the single source of truth for lightweight EVM test infrastructure used to exercise the
 //! precompiles registered by the production factory (TEL at `0x7e1`, BLS at `0x…b151`, ML-DSA-65 at
-//! `0x25`). It builds a [`TestEnv`] backed by an [`InMemoryDB`] through that factory, with the
-//! ML-DSA-65 switch set to time 0 so all three precompiles are registered, and provides execution,
-//! balance/storage inspection, and output-decoding helpers.
+//! `0x7e1…d5ab`). It builds a [`TestEnv`] backed by an [`InMemoryDB`] through that factory, with
+//! the ML-DSA-65 switch set to time 0 so all three precompiles are registered, and provides
+//! execution, balance/storage inspection, and output-decoding helpers.
 //!
 //! Precompile-specific helpers live alongside their precompile: the TEL token helpers
 //! (`mint`, `get_total_supply`, `set_total_supply`, [`GENESIS_SUPPLY`]) are defined in
@@ -58,7 +58,7 @@ pub type TestCtx = TNEvmContext<InMemoryDB>;
 /// Fully-assembled EVM instance for tests, with the native precompiles registered.
 ///
 /// Its precompile map holds the standard Ethereum precompiles and the Telcoin precompiles (TEL at
-/// [`TELCOIN_PRECOMPILE_ADDRESS`], BLS at `0x…b151`, ML-DSA-65 at `0x25`).
+/// [`TELCOIN_PRECOMPILE_ADDRESS`], BLS at `0x…b151`, ML-DSA-65 at `0x7e1…d5ab`).
 pub type TestEvmInner = TelcoinEvm<TestCtx, NoOpInspector>;
 
 /// Result type returned by [`TestEnv::exec`] and [`TestEnv::exec_default`].

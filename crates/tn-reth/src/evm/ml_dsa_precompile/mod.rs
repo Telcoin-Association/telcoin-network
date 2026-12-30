@@ -1,4 +1,4 @@
-//! ML-DSA-65 signature verification precompile (EIP-8051 draft, address `0x25`).
+//! ML-DSA-65 signature verification precompile (EIP-8051 draft, address `0x7e1…d5ab`).
 //!
 //! # Input and output
 //!
@@ -27,6 +27,8 @@
 //!
 //! # Differences from the EIP
 //!
+//! - The address is `0x7e1…d5ab`, not the `0x25` of the draft (see
+//!   [`ML_DSA_65_PRECOMPILE_ADDRESS`]).
 //! - A call with nonzero value is rejected. The call fails and uses all the gas forwarded to it.
 //!   `DELEGATECALL` keeps the value of the frame that makes it, so a `DELEGATECALL` from a function
 //!   that received value fails the same way. The BLS precompile has the same rule.
@@ -41,21 +43,36 @@
 //! (see [`ml_dsa_precompile_active`]).
 //!
 //! The switch is unset by default, and unset means never. No genesis file in this repository sets
-//! the key, so the precompile is dormant on every network. While it is dormant, `0x25` is an empty
-//! account. The switch does not depend on Osaka: a network can activate one without the other.
+//! the key, so the precompile is dormant on every network. While it is dormant, `0x7e1…d5ab` is an
+//! empty account. The switch does not depend on Osaka: a network can activate one without the
+//! other.
 //!
 //! The key is not part of the genesis hash, so nodes do not detect a different value when they
-//! connect. Nodes with different values agree until the first transaction that touches `0x25`,
-//! and then they compute different state. Every node of a network must use the same value.
+//! connect. Nodes with different values agree until the first transaction that touches
+//! `0x7e1…d5ab`, and then they compute different state. Every node of a network must use the same
+//! value.
 
+use alloy::primitives::address;
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
 use aws_lc_rs::signature::{UnparsedPublicKey, ML_DSA_65};
 use reth_chainspec::ChainSpec;
 use reth_revm::precompile::{PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult};
 use tn_types::{Address, B256, U256};
 
-/// Address of the ML-DSA-65 verification precompile: `0x25` (EIP-8051).
-pub const ML_DSA_65_PRECOMPILE_ADDRESS: Address = Address::with_last_byte(0x25);
+/// Address of the ML-DSA-65 verification precompile:
+/// `0x7e1000000000000000000000000000000000d5ab`.
+///
+/// How to read it:
+///
+/// - `7e1` reads as TEL. The TEL precompile at `0x7e1` has the same three digits.
+/// - `d5a` reads as DSA.
+/// - `b` stands for the parameter set 65: 6 + 5 = 11, which is `b` in hex.
+///
+/// The EIP-8051 draft puts the precompile at `0x25`. That address is provisional until the EIP is
+/// scheduled for a network upgrade, and it lies in the low range that Ethereum uses for its own
+/// precompiles. The EIP also requires EIP-7932, which this node does not implement.
+pub const ML_DSA_65_PRECOMPILE_ADDRESS: Address =
+    address!("7e1000000000000000000000000000000000d5ab");
 
 /// Flat gas cost of one ML-DSA-65 verification (EIP-8051).
 const ML_DSA_65_GAS: u64 = 17_000;
@@ -247,6 +264,7 @@ fn outcome_word(outcome: &MlDsa65Outcome) -> B256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evm::{BLS_G1_PRECOMPILE_ADDRESS, TELCOIN_PRECOMPILE_ADDRESS};
     use alloy::{genesis::Genesis, primitives::hex};
     use reth_revm::{
         precompile::{PrecompileSpecId, Precompiles},
@@ -561,10 +579,27 @@ mod tests {
         })
     }
 
-    /// The stock Osaka precompile set of revm has nothing at `0x25`, so the address is free.
+    /// The address is free. It is not in the stock Osaka precompile set of revm, whose addresses
+    /// all fit in the last two bytes, while this one starts with a nonzero byte. It also differs
+    /// from the addresses of the TEL and BLS precompiles.
     #[test]
-    fn address_absent_from_stock_osaka_set() {
+    fn address_is_outside_the_stock_range_and_unique() {
         let stock = Precompiles::new(PrecompileSpecId::from_spec_id(SpecId::OSAKA));
         assert!(!stock.contains(&ML_DSA_65_PRECOMPILE_ADDRESS));
+        assert!(stock.addresses().all(|address| address[..18] == [0; 18]));
+        assert_ne!(ML_DSA_65_PRECOMPILE_ADDRESS[0], 0);
+        assert_ne!(ML_DSA_65_PRECOMPILE_ADDRESS, TELCOIN_PRECOMPILE_ADDRESS);
+        assert_ne!(ML_DSA_65_PRECOMPILE_ADDRESS, BLS_G1_PRECOMPILE_ADDRESS);
+    }
+
+    /// Pins the 20 bytes of the address. The last digit stands for the parameter set 65:
+    /// 6 + 5 = 11 = `0xb`.
+    #[test]
+    fn address_bytes_are_pinned() {
+        assert_eq!(
+            ML_DSA_65_PRECOMPILE_ADDRESS.into_array(),
+            [0x7e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xd5, 0xab]
+        );
+        assert_eq!(ML_DSA_65_PRECOMPILE_ADDRESS[19] & 0x0f, 6 + 5);
     }
 }
