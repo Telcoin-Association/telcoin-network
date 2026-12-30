@@ -2132,13 +2132,16 @@ fn verify_record_chain_in_memory<'records>(
                 )
             })?;
 
-            match validate_record_against_anchor(slot, record, cert, parent_hash, &committee) {
+            // every record this walk anchors on has passed this check itself
+            match validate_record_against_anchor(slot, record, cert, parent_hash, &committee, true)
+            {
                 EpochRecordValidation::Valid => Ok(Some(record)),
                 EpochRecordValidation::Invalid {
                     epoch_matches,
                     parents_match,
                     committee_valid,
                     cert_valid,
+                    ..
                 } => Err(eyre!(
                     "epoch {slot} record failed certificate verification (slot: {epoch_matches}, \
                      parent link: {parents_match}, committee anchored to local genesis: \
@@ -2147,7 +2150,7 @@ fn verify_record_chain_in_memory<'records>(
                      that --chain matches the network the bundle came from, then re-export"
                 )),
                 // Unreachable: the anchor is supplied by this walk, never looked up.
-                EpochRecordValidation::NoAnchor => Err(eyre!(
+                EpochRecordValidation::NoAnchor { .. } => Err(eyre!(
                     "epoch {slot} record could not be anchored while verifying the bundle's \
                      record chain"
                 )),
