@@ -1463,11 +1463,25 @@ enum Forward {
 /// reaches the pack if its append was already handed to the blocking pool. If the append lands
 /// before `finish_epoch` reads the pack's tip, `finish_epoch` makes it durable and raises the
 /// latest consensus number to that tip, so the leftover drain forwards it too. If it lands later,
-/// or `finish_epoch` does not run because the epoch's tasks outlive `run_epoch`'s 500 ms wait for
-/// them, the output stays in the pack past the latest number until a later run forwards it, at the
-/// latest the restart's replay. The saved chain stays contiguous either way, and a restart commits
-/// the rest again (from the certificate DAG, or from peers once it is behind) and fetches their
-/// batches again.
+/// or the node stops before `finish_epoch` runs, the output stays in the pack past the latest
+/// number, and what runs next decides how it reaches the engine:
+///
+/// - The same epoch re-entered as an active validator. A mode change replays nothing, and the
+///   subscriber numbers its next output from the pack's tip, one past the number the epoch manager
+///   expects. So the first live output is a gap that stops the node, and the restart's replay
+///   forwards the output left behind. Only if this run ends before its first live output is there
+///   no stop: its `finish_epoch` raises the latest number and its leftover drain forwards the
+///   output.
+/// - The same epoch re-entered as an inactive validator or an observer. State sync delivers the
+///   outputs past the latest number, this one first, so it is forwarded without a stop.
+/// - A restart. Its replay forwards the output.
+///
+/// The first and the last case need the latest number to be in the running epoch. If the output
+/// left behind is the epoch's first, that number still names the previous epoch, whose pack is then
+/// the one the numbering and the replay read, so neither sees the output.
+///
+/// The saved chain stays contiguous either way, and a restart commits the rest again (from the
+/// certificate DAG, or from peers once it is behind) and fetches their batches again.
 ///
 /// Sending never waits. Nothing reads the `consensus_output` queue during teardown, so a send into
 /// a full queue would wait until the epoch's tasks are aborted, and no output behind it would be
