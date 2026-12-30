@@ -6,6 +6,10 @@
 //! key (1952 bytes, FIPS 204 encoding). The output is one 32-byte word. The word is 1 when the
 //! signature verifies and 0 in every other case. A wrong input length gives 0. It does not revert.
 //!
+//! There is one exception, and no input can cause it. If the library cannot set up the public key,
+//! the precompile returns `PrecompileError::Fatal` and there is no output word (see
+//! "Verification").
+//!
 //! # Gas
 //!
 //! The cost is a flat 17,000 gas. The precompile charges it before it reads the input. A call
@@ -24,6 +28,12 @@
 //! key as ML-DSA-44 and rejects a valid signature. This module puts the fixed ML-DSA-65 DER
 //! header in front of the 1952 raw bytes, so there is one way to read the key. The input layout
 //! of the EIP does not change. The library parses one ML-DSA-65 key per call.
+//!
+//! The module fixes the header and the key length, and the library does not check the content of
+//! the key when it parses it. So a parse can fail only inside the library, when a memory allocation
+//! fails. That is a fault of this node and says nothing about the signature. A zero word would then
+//! give this node a state that differs from its peers, so the error is fatal: it ends the execution
+//! of the block and the engine stops.
 //!
 //! # Differences from the EIP
 //!
@@ -64,7 +74,7 @@
 
 use alloy::primitives::address;
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
-use aws_lc_rs::signature::{UnparsedPublicKey, ML_DSA_65};
+use aws_lc_rs::signature::{ParsedPublicKey, ML_DSA_65};
 use reth_chainspec::ChainSpec;
 use reth_revm::precompile::{PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult};
 use tn_types::{Address, B256, U256};
@@ -101,6 +111,9 @@ const ML_DSA_65_INPUT_LEN: usize = 5_293;
 
 /// The error text for a call that carries nonzero value. The text is diagnostic only.
 const NON_PAYABLE_CALL_VALUE: &str = "call value: ml-dsa-65 verify is not payable";
+
+/// The error text for a public key that the library cannot set up. The text is diagnostic only.
+const KEY_SETUP_FAILED: &str = "ml-dsa-65: key setup failed";
 
 /// The DER header of a `SubjectPublicKeyInfo` that holds an ML-DSA-65 key (RFC 5280, FIPS 204).
 ///
@@ -199,11 +212,12 @@ fn reject_call_value(value: U256) -> Result<(), PrecompileError> {
 /// Charges the flat gas cost, then verifies `data` and returns the 32-byte result word.
 ///
 /// The charge comes first. A call with less than `ML_DSA_65_GAS` fails with
-/// `PrecompileError::OutOfGas` whatever its bytes hold. A funded call always succeeds and always
-/// costs `ML_DSA_65_GAS`, also when the signature is rejected.
+/// `PrecompileError::OutOfGas` whatever its bytes hold. A funded call succeeds and costs
+/// `ML_DSA_65_GAS`, also when the signature is rejected. The only error of a funded call is the
+/// fatal one of [`parse_key`], which no input can cause.
 fn metered_verify(data: &[u8], gas: u64) -> PrecompileResult {
     (gas >= ML_DSA_65_GAS).then_some(()).ok_or(PrecompileError::OutOfGas)?;
-    Ok(PrecompileOutput::new(ML_DSA_65_GAS, outcome_word(&verify(data)).into()))
+    verify(data).map(|outcome| PrecompileOutput::new(ML_DSA_65_GAS, outcome_word(&outcome).into()))
 }
 
 /// The three fields of a well-formed input, borrowed from the calldata.
@@ -231,7 +245,7 @@ impl<'a> MlDsa65Input<'a> {
 enum MlDsa65Rejection {
     /// The input is not exactly `ML_DSA_65_INPUT_LEN` bytes long.
     WrongLength,
-    /// The library rejected the public key or the signature.
+    /// The library rejected the signature.
     SignatureRejected,
 }
 
@@ -245,20 +259,37 @@ enum MlDsa65Outcome {
 }
 
 /// Parses `data` and verifies the signature with pure ML-DSA-65 and the empty context string.
-fn verify(data: &[u8]) -> MlDsa65Outcome {
+///
+/// Returns the fatal error of [`parse_key`] when the library cannot set up the public key.
+fn verify(data: &[u8]) -> Result<MlDsa65Outcome, PrecompileError> {
     MlDsa65Input::parse(data).map_or(
-        MlDsa65Outcome::Rejected(MlDsa65Rejection::WrongLength),
+        Ok(MlDsa65Outcome::Rejected(MlDsa65Rejection::WrongLength)),
         |input| {
             // The library tries DER before raw bytes. The header leaves one way to read the key.
             let spki: Vec<u8> =
                 ML_DSA_65_SPKI_PREFIX.iter().chain(input.public_key).copied().collect();
-            UnparsedPublicKey::new(&ML_DSA_65, &spki)
-                .verify(input.message, input.signature)
-                .map_or(MlDsa65Outcome::Rejected(MlDsa65Rejection::SignatureRejected), |()| {
-                    MlDsa65Outcome::Verified
-                })
+            // `verify_sig` allocates two small context objects before it checks the signature. It
+            // returns the same opaque error when one of these allocations fails as for a bad
+            // signature, so that failure still reads as a rejected signature here.
+            parse_key(&spki).map(|key| {
+                key.verify_sig(input.message, input.signature)
+                    .map_or(MlDsa65Outcome::Rejected(MlDsa65Rejection::SignatureRejected), |()| {
+                        MlDsa65Outcome::Verified
+                    })
+            })
         },
     )
+}
+
+/// Parses the DER `SubjectPublicKeyInfo` of an ML-DSA-65 key.
+///
+/// A failure is `PrecompileError::Fatal`, which stops the node. That is safe only because no
+/// calldata can cause it: [`verify`] always passes `ML_DSA_65_SPKI_PREFIX` and exactly
+/// `ML_DSA_65_PUBLIC_KEY_LEN` key bytes, and the library checks the header and the length but not
+/// the content of the key. What remains is a failed allocation inside the library.
+fn parse_key(spki: &[u8]) -> Result<ParsedPublicKey, PrecompileError> {
+    ParsedPublicKey::new(&ML_DSA_65, spki)
+        .map_err(|_| PrecompileError::Fatal(KEY_SETUP_FAILED.into()))
 }
 
 /// Encodes an outcome in the 32-byte output word: 1 for verified, 0 for every rejection.
@@ -344,13 +375,42 @@ mod tests {
         );
         vectors.iter().enumerate().for_each(|(record, vector)| {
             assert_eq!(vector.expected, B256::with_last_byte(1).to_vec(), "record {record}");
-            assert_eq!(verify(&vector.input), MlDsa65Outcome::Verified, "record {record}");
+            assert_eq!(verify(&vector.input), Ok(MlDsa65Outcome::Verified), "record {record}");
             assert!(
                 charged_with(metered_verify(&vector.input, ML_DSA_65_GAS), &vector.expected),
                 "record {record}"
             );
         });
         Ok(())
+    }
+
+    /// A `SubjectPublicKeyInfo` that the library cannot parse is a fatal error, not a rejected
+    /// signature. No calldata reaches this path, so the test calls the key setup directly.
+    ///
+    /// The control is the encoding that [`verify`] builds. The malformed ones are: no bytes, a key
+    /// that is one byte short, an unknown algorithm OID, and a well-formed ML-DSA-44 key.
+    #[test]
+    fn key_setup_failure_is_fatal() {
+        let spki = |prefix: &[u8], key_len: usize| {
+            prefix.iter().copied().chain(std::iter::repeat_n(0xa5, key_len)).collect::<Vec<u8>>()
+        };
+        let control = spki(&ML_DSA_65_SPKI_PREFIX, ML_DSA_65_PUBLIC_KEY_LEN);
+        assert!(parse_key(&control).is_ok());
+        // Byte 16 is the last byte of the OID.
+        [
+            Vec::new(),
+            spki(&ML_DSA_65_SPKI_PREFIX, ML_DSA_65_PUBLIC_KEY_LEN - 1),
+            flipped(&control, 16),
+            spki(&ML_DSA_44_SPKI_PREFIX, 1_312),
+        ]
+        .into_iter()
+        .enumerate()
+        .for_each(|(case, malformed)| {
+            assert!(
+                matches!(parse_key(&malformed), Err(PrecompileError::Fatal(_))),
+                "malformed key {case}"
+            );
+        });
     }
 
     /// Malformed signatures return 0.
@@ -367,7 +427,7 @@ mod tests {
     #[test]
     fn negative_vectors_are_rejected() -> Result<(), String> {
         let vectors = vectors_in(include_str!("testdata/mldsa65_negative.txt"))?;
-        let rejected = MlDsa65Outcome::Rejected(MlDsa65Rejection::SignatureRejected);
+        let rejected = Ok(MlDsa65Outcome::Rejected(MlDsa65Rejection::SignatureRejected));
         assert_eq!(vectors.len(), 5);
         vectors.iter().zip(1..).for_each(|(vector, mutant)| {
             assert_eq!(vector.expected, B256::ZERO.to_vec(), "mutant {mutant}");
@@ -417,9 +477,9 @@ mod tests {
         let short = valid.iter().copied().take(ML_DSA_65_INPUT_LEN - 1).collect::<Vec<u8>>();
         let long = valid.iter().copied().chain(std::iter::once(0)).collect::<Vec<u8>>();
         let wrong = MlDsa65Outcome::Rejected(MlDsa65Rejection::WrongLength);
-        assert_eq!(verify(&[]), wrong);
-        assert_eq!(verify(&short), wrong);
-        assert_eq!(verify(&long), wrong);
+        assert_eq!(verify(&[]), Ok(wrong));
+        assert_eq!(verify(&short), Ok(wrong));
+        assert_eq!(verify(&long), Ok(wrong));
         assert_eq!(outcome_word(&wrong), B256::ZERO);
         Ok(())
     }
@@ -427,7 +487,8 @@ mod tests {
     /// A valid vector with one inverted signature byte is rejected. Its word is 0.
     #[test]
     fn flipped_signature_byte_returns_zero() -> Result<(), String> {
-        let outcome = verify(&flipped(&valid_input()?, ML_DSA_65_MESSAGE_LEN));
+        let outcome =
+            verify(&flipped(&valid_input()?, ML_DSA_65_MESSAGE_LEN)).map_err(|e| e.to_string())?;
         assert_eq!(outcome, MlDsa65Outcome::Rejected(MlDsa65Rejection::SignatureRejected));
         assert_eq!(outcome_word(&outcome), B256::ZERO);
         Ok(())
@@ -437,7 +498,7 @@ mod tests {
     #[test]
     fn flipped_public_key_byte_returns_zero() -> Result<(), String> {
         let index = ML_DSA_65_MESSAGE_LEN + ML_DSA_65_SIGNATURE_LEN;
-        let outcome = verify(&flipped(&valid_input()?, index));
+        let outcome = verify(&flipped(&valid_input()?, index)).map_err(|e| e.to_string())?;
         assert_eq!(outcome, MlDsa65Outcome::Rejected(MlDsa65Rejection::SignatureRejected));
         assert_eq!(outcome_word(&outcome), B256::ZERO);
         Ok(())
@@ -446,7 +507,7 @@ mod tests {
     /// A valid vector with one inverted message byte is rejected. Its word is 0.
     #[test]
     fn flipped_message_byte_returns_zero() -> Result<(), String> {
-        let outcome = verify(&flipped(&valid_input()?, 0));
+        let outcome = verify(&flipped(&valid_input()?, 0)).map_err(|e| e.to_string())?;
         assert_eq!(outcome, MlDsa65Outcome::Rejected(MlDsa65Rejection::SignatureRejected));
         assert_eq!(outcome_word(&outcome), B256::ZERO);
         Ok(())

@@ -259,3 +259,60 @@ proptest! {
         prop_assert!(!decode_bool(&funded));
     }
 }
+
+/// Length of the public key in bytes. It is the last field of the input.
+const PUBLIC_KEY_LEN: usize = 1_952;
+
+/// Starts of a public key that a parser could take for an encoding other than the raw one.
+///
+/// They are the DER `SubjectPublicKeyInfo` headers of ML-DSA-44, ML-DSA-65, ML-DSA-87 and of a
+/// compressed P-521 point, then a run of `0x00` and of `0xff`, first over the 32 bytes of rho and
+/// then over the full key. The empty start leaves the key random.
+fn key_starts() -> [Vec<u8>; 9] {
+    [
+        Vec::new(),
+        hex!("30820532300b06096086480165030403110382052100").to_vec(),
+        hex!("308207b2300b0609608648016503040312038207a100").to_vec(),
+        hex!("30820a32300b060960864801650304031303820a2100").to_vec(),
+        hex!("3058301006072a8648ce3d020106052b8104002303440002").to_vec(),
+        vec![0x00; 32],
+        vec![0xff; 32],
+        vec![0x00; PUBLIC_KEY_LEN],
+        vec![0xff; PUBLIC_KEY_LEN],
+    ]
+}
+
+proptest! {
+    /// No public key makes the precompile return an error. The call succeeds and returns zero.
+    ///
+    /// The precompile returns a fatal error when the library cannot set up the key, and a fatal
+    /// error stops the node, so no calldata may reach it. The message and the signature come from
+    /// a valid vector. Each random key is tried with every start in `key_starts`.
+    #[test]
+    fn prop_no_public_key_is_an_error(
+        key in prop::collection::vec(any::<u8>(), PUBLIC_KEY_LEN),
+    ) {
+        let valid = valid_input().map_err(TestCaseError::fail)?;
+        let mut env = TestEnv::new();
+        key_starts().into_iter().enumerate().try_for_each(|(case, start)| {
+            let calldata = valid
+                .iter()
+                .take(ML_DSA_65_INPUT_LEN - PUBLIC_KEY_LEN)
+                .chain(&start)
+                .chain(key.iter().skip(start.len()))
+                .copied()
+                .collect::<Vec<u8>>();
+            prop_assert_eq!(calldata.len(), ML_DSA_65_INPUT_LEN);
+            let result =
+                env.exec_to(USER, tn_reth::ML_DSA_65_PRECOMPILE_ADDRESS, calldata, VERIFY_GAS);
+            prop_assert!(
+                matches!(&result, Ok(ExecutionResult::Success { .. })),
+                "key start {}: {:?}",
+                case,
+                result
+            );
+            prop_assert_eq!(extract_output_bytes(&result).to_vec(), vec![0_u8; 32]);
+            Ok(())
+        })?;
+    }
+}
