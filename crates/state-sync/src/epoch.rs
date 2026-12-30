@@ -106,7 +106,7 @@ enum OwnEpoch {
     Request,
     /// While the node mode is [`NodeMode::CvvActive`], check a served record of the running epoch
     /// against the local consensus chain (see [`Collection::local_chain`]). Such a record means
-    /// that the network closed the epoch without this node: the node is behind and catches up,
+    /// that the network closed the epoch before this node did: the node is behind and catches up,
     /// and the record lets its own late close match the network's. A record whose final consensus
     /// header the local chain holds with the same digest is stored; one whose digest differs is
     /// refused: a record of the same epoch built by another network with the same genesis keys
@@ -985,7 +985,7 @@ async fn store_epoch_record(
                         info!(
                             target: "epoch-manager",
                             %peer,
-                            "the network closed epoch {epoch} without this node: storing its record from a peer although the local consensus chain has not reached its final consensus {number}",
+                            "the network closed epoch {epoch} before this node did: storing its record from a peer although the local consensus chain has not reached its final consensus {number}",
                         );
                     }
                     let epoch_hash = epoch_rec.digest();
@@ -3037,14 +3037,22 @@ mod tests {
         )
         .await?;
 
-        // the first pass keeps record 0; yielding never moves the paused clock
+        // the first pass keeps record 0. Yielding never moves the paused clock, so the system
+        // clock bounds the wait: a pass that stores or refuses record 0 fails the test here
         let kept = || {
             lines
                 .lock()
                 .iter()
                 .any(|line| line.starts_with("kept the record of the running epoch 0"))
         };
+        let limit = Duration::from_secs(30);
+        let waiting = std::time::Instant::now();
         while !kept() {
+            assert!(
+                waiting.elapsed() < limit,
+                "the first pass did not keep record 0 within {limit:?}; it logged {:?}",
+                lines.lock()
+            );
             tokio::task::yield_now().await;
         }
         member.reach(header, sub_dag).await;
