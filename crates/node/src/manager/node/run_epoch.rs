@@ -1895,9 +1895,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// The raise runs only after the pack persisted: a cut-off save on a pack that can no longer
-    /// persist stops the node with the latest number still behind the pack, so the number never
-    /// names an output the persist could not make durable.
+    /// `finish_epoch` persists the pack before it raises the latest number: with a cut-off save on
+    /// a pack that can no longer persist, that first persist stops the node and the number stays
+    /// behind the pack. The raise is not reached, so this pins only the order of the two calls;
+    /// `finish_epoch_stops_when_the_raise_cannot_persist_the_pack` covers a failure in the raise.
     #[tokio::test]
     async fn finish_epoch_raises_the_latest_number_only_after_the_pack_persists() -> eyre::Result<()>
     {
@@ -1922,6 +1923,70 @@ pub(super) mod tests {
         .await?;
         let Err(err) = result else { panic!("a pack that cannot persist must stop the node") };
         assert!(format!("{err:#}").contains("can no longer make writes durable"), "{err:#}");
+        assert_eq!(
+            manager.consensus_chain.latest_consensus_number(),
+            3,
+            "the number is not raised over a failed persist"
+        );
+        assert!(engine_rx.try_recv().is_err(), "nothing reaches the engine");
+        Ok(())
+    }
+
+    /// A failure in the raise itself stops the node: the pack persists once and then can no longer,
+    /// so the persist the raise makes before it moves the latest number fails. The number stays
+    /// behind the pack and nothing reaches the engine.
+    ///
+    /// `finish_epoch` runs on a runtime with one blocking thread, which runs its queue in order.
+    /// The thread is held until `finish_epoch` has queued its first persist and the test has queued
+    /// the poison behind it, so the poison lands after that persist and before the raise's.
+    #[test]
+    fn finish_epoch_stops_when_the_raise_cannot_persist_the_pack() -> eyre::Result<()> {
+        let temp = TempDir::with_prefix("finish_epoch_raise_poisoned")?;
+        let setup = tokio::runtime::Runtime::new()?;
+        let (mut manager, engine, reth_env, _tasks, _committee) = setup.block_on(async {
+            let (manager, engine, reth_env, tasks, committee) = manager_with_engine(&temp).await?;
+            for number in 1..=3 {
+                let output = member_output_at(&committee, number);
+                manager.consensus_chain.save_consensus_output(output).await?;
+            }
+            let cut = save_cut_off_after_its_append(
+                manager.consensus_chain.clone(),
+                member_output_at(&committee, 4),
+            )
+            .await?;
+            assert!(cut.is_cancelled(), "the save of output 4 was aborted: {cut}");
+            assert_eq!(manager.consensus_chain.latest_consensus_number(), 3);
+            eyre::Ok((manager, engine, reth_env, tasks, committee))
+        })?;
+
+        let (to_engine, mut engine_rx) = mpsc::channel(8);
+        let chain = manager.consensus_chain.clone();
+        let one_blocking_thread = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        let result = one_blocking_thread.block_on(async {
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                let _ = release_rx.recv();
+            });
+            let mut finish = std::pin::pin!(finish_mode_change(
+                &mut manager,
+                &engine,
+                &reth_env,
+                &to_engine,
+                None
+            ));
+            assert!(futures::poll!(finish.as_mut()).is_pending(), "the first persist is queued");
+            let poison = tokio::task::spawn_blocking(move || chain.poison_current_pack_for_test());
+            release_tx.send(())?;
+            let result = tokio::time::timeout(Duration::from_secs(30), finish).await?;
+            holder.await?;
+            poison.await?;
+            eyre::Ok(result)
+        })?;
+        let Err(err) = result else { panic!("a raise that cannot persist must stop the node") };
+        assert!(format!("{err:#}").contains("tip could not be read or made durable"), "{err:#}");
         assert_eq!(
             manager.consensus_chain.latest_consensus_number(),
             3,
