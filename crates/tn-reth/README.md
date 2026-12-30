@@ -208,6 +208,10 @@ TN repurposes several Ethereum header fields for protocol data. Assembly happens
   malformed value stops the node at startup. A misspelled key reads as unset. The key is not part of
   the genesis hash, so every node of a network must use the same value. Nodes with different values
   compute different state from the first transaction that touches `0x7e1…d5ab`.
+  On a live network the time must be in the future, with enough margin for every validator, observer
+  and RPC node to run the release that carries it first. Nothing checks this: verify it against the
+  live chain at merge and at tag time. If the time has passed before every node is upgraded, choose a
+  later one. Never change it after it has passed.
 - **EIP-4844 blob transactions are economically disabled, not fork-disabled.** The block
   environment prices blob gas at `u128::MAX` on every path (`TN_BLOB_EXCESS_GAS_AND_PRICE` in
   `src/evm/config.rs`, shared by `next_evm_env` for block building and execution and by `evm_env`

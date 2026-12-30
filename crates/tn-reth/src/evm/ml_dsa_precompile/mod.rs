@@ -51,6 +51,16 @@
 //! connect. Nodes with different values agree until the first transaction that touches
 //! `0x7e1…d5ab`, and then they compute different state. Every node of a network must use the same
 //! value.
+//!
+//! # Arming constraints
+//!
+//! On a live network the time must be in the future, with enough margin for every validator,
+//! observer and RPC node to run the release that carries it first. Nothing checks this: the node
+//! accepts any timestamp, also one that has passed. Verify the time against the live chain at merge
+//! and at tag time. If the time has passed before every node is upgraded, choose a later one.
+//!
+//! Never change the time after it has passed. A node that executes older blocks again with a
+//! different time can compute different state for them.
 
 use alloy::primitives::address;
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
