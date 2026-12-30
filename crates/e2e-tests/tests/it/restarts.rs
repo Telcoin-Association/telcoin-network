@@ -2862,7 +2862,8 @@ const FROZEN_POLL: Duration = Duration::from_millis(500);
 
 /// The info line the record collector logs as it keeps a peer's record of the running epoch until
 /// the local consensus chain reaches that record's final consensus (`collect_epoch_records`).
-/// Since the fix for issue #1968 it does so only in epoch 0, so the test expects none.
+/// Since the fix for issue #1968 it does so only in epoch 0. The test does not check these lines:
+/// it counts them for its summary and its failure message.
 const KEPT_RUNNING_RECORD_LOG: &str = "kept the record of the running epoch";
 
 /// The warn line `run_epoch` logs as it leaves an epoch that a certified record shows closed.
