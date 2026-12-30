@@ -3955,6 +3955,45 @@ mod test {
         consensus_chain.close().await;
     }
 
+    /// An append that lands after the caller's `persist_current` is made durable by the raise
+    /// itself, before the hint names it: after a power loss the reopened pack still holds the
+    /// output the hint names.
+    #[tokio::test]
+    async fn test_raise_latest_to_pack_makes_a_late_append_durable() {
+        let temp_dir = TempDir::with_prefix("test_raise_late_append").expect("temp dir");
+        let chain: Arc<RethChainSpec> = Arc::new(test_genesis().into());
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let committee = fixture.committee();
+        let (consensus_chain, _record0, parent) =
+            chain_with_epoch0_outputs(&temp_dir, &committee, &chain).await;
+        consensus_chain.persist_current().await.unwrap();
+        let files = ["epoch-0/data", "consensus_slot1", "consensus_slot2"]
+            .map(|name| temp_dir.path().join(name));
+        files.iter().for_each(|file| disk_model::track(file));
+        // a cut-off save's append, landing after that persist: only the raise can sync it
+        let output4 = make_test_output(&committee, 0, chain.clone(), 4, parent);
+        consensus_chain.current_pack().save_consensus_output(output4).await.unwrap();
+        assert_eq!(consensus_chain.latest_consensus_number(), 3);
+
+        tokio::time::timeout(Duration::from_secs(10), consensus_chain.raise_latest_to_pack())
+            .await
+            .expect("the raise returns")
+            .expect("raise");
+        std::mem::forget(consensus_chain); // crash: no clean close
+        files.iter().for_each(|file| disk_model::power_loss(file));
+        files.iter().for_each(|file| disk_model::untrack(file));
+
+        let reopened = ConsensusChain::new(temp_dir.path().to_owned(), committee).expect("reopen");
+        assert_eq!(
+            reopened.current_pack().latest_consensus_number().await.unwrap(),
+            4,
+            "the pack keeps the late append"
+        );
+        assert_eq!(reopened.latest_consensus_epoch(), 0);
+        assert_eq!(reopened.latest_consensus_number(), 4, "the hint names the pack's tip");
+        reopened.close().await;
+    }
+
     /// The raise never names an output the pack could not make durable: with the tip ahead of the
     /// hint and a pack that can no longer persist, it returns the persist's error and leaves the
     /// hint where it was, in memory and in the slot files.
