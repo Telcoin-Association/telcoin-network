@@ -3037,14 +3037,22 @@ mod tests {
         )
         .await?;
 
-        // the first pass keeps record 0; yielding never moves the paused clock
+        // the first pass keeps record 0. Yielding never moves the paused clock, so the system
+        // clock bounds the wait: a pass that stores or refuses record 0 fails the test here
         let kept = || {
             lines
                 .lock()
                 .iter()
                 .any(|line| line.starts_with("kept the record of the running epoch 0"))
         };
+        let limit = Duration::from_secs(30);
+        let waiting = std::time::Instant::now();
         while !kept() {
+            assert!(
+                waiting.elapsed() < limit,
+                "the first pass did not keep record 0 within {limit:?}; it logged {:?}",
+                lines.lock()
+            );
             tokio::task::yield_now().await;
         }
         member.reach(header, sub_dag).await;
