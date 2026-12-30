@@ -1,7 +1,12 @@
 # Candidate: libp2p-tls transcript verification
 
-Status: proposed, not carried or release-qualified. Checked on 2026-09-24
-(America/Vancouver). This record is preparation for
+Note on the 0.7.0 carry (telcoin-network issue #1942): the key exchange group list
+builders are carried as `patches/libp2p-tls` since 2026-12-16 (see
+`patches/libp2p-tls/PATCH.md`). That copy is removed when upstream ships a
+list-shaped key exchange group API (a later release than upstream PR #6854, which
+only adds a boolean). Status: the transcript change of #6634 below
+is not carried or release-qualified; checked on 2026-09-24 (America/Vancouver). This
+record is preparation for
 [Telcoin #1431](https://github.com/Telcoin-Association/telcoin-network/issues/1431);
 it does not complete that issue's acceptance criteria.
 

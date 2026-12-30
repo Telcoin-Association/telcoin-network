@@ -2,14 +2,26 @@
 //!
 //! Two patched peers negotiate the X25519MLKEM768 hybrid group in both directions. A peer
 //! whose TLS stack offers X25519 alone is refused under the strict policy, with the
-//! application close code `0x4b58`, and is recorded as a downgrade under the default policy.
+//! application close code `0x4b58`, and is recorded as a downgrade under the default policy. A
+//! two-entry list `[X25519MLKEM768, X25519]` negotiates the hybrid group between two patched
+//! peers and falls back to X25519 against a classical-only client, while the default hybrid-only
+//! list refuses that client before any policy runs.
 
-use crate::{consensus::key_exchange_wiring, metrics::SwarmMetrics, types::NetworkType};
+use crate::{
+    consensus::{key_exchange_wiring, rustls_kx_groups},
+    error::NetworkError,
+    metrics::SwarmMetrics,
+    quic_incoming::client_hello_model::{
+        worst_case_client_hello_bytes, CLIENT_HELLO_OVERHEAD_BYTES,
+        ML_KEM_768_ENCAPSULATION_KEY_BYTES, X25519_KEY_BYTES,
+    },
+    types::NetworkType,
+};
 use assert_matches::assert_matches;
 use futures::{future::poll_fn, StreamExt as _};
 use libp2p::{
     core::{
-        transport::{DialOpts, ListenerId, PortUse, Transport as _},
+        transport::{DialOpts, ListenerId, PortUse, Transport as _, TransportEvent},
         Endpoint,
     },
     identity::Keypair,
@@ -25,16 +37,21 @@ use rustls::{
         ResolvesClientCert,
     },
     pki_types::{CertificateDer, ServerName, UnixTime},
+    quic::{ClientConnection, Version},
     DigitallySignedStruct, NamedGroup, SignatureScheme,
 };
 use std::{net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
-use tn_config::QuicConfig;
+use tn_config::{KeyExchangeGroupError, KeyExchangeGroupName, QuicConfig};
 
 /// Upper bound on the time one test waits to converge.
 const WAIT: Duration = Duration::from_secs(20);
 
 /// The application close code the transport sends on a key exchange downgrade ("KX").
 const DOWNGRADE_CODE: u32 = 0x4b58;
+
+/// The two-entry list of the issue #1942 acceptance test, most preferred first.
+const TWO_ENTRY: &[KeyExchangeGroupName] =
+    &[KeyExchangeGroupName::X25519Mlkem768, KeyExchangeGroupName::X25519];
 
 /// Every `(peer, group)` the transport reported, one entry per completed handshake.
 type Observed = Arc<Mutex<Vec<(PeerId, Option<NamedGroup>)>>>;
@@ -54,6 +71,33 @@ fn observing_config(keypair: &Keypair, strict: bool, observed: &Observed) -> Qui
     config
 }
 
+/// A transport config like [`observing_config`] that offers exactly `groups`, most preferred
+/// first.
+fn observing_config_with_groups(
+    keypair: &Keypair,
+    strict: bool,
+    observed: &Observed,
+    groups: &[KeyExchangeGroupName],
+) -> eyre::Result<QuicTransportConfig> {
+    observing_config(keypair, strict, observed)
+        .with_key_exchange_groups(&rustls_kx_groups(groups)?)
+        .map_err(Into::into)
+}
+
+/// Pure ML-KEM names map to the error the startup check raises, so the transport never
+/// installs a group this build cannot negotiate.
+#[test]
+fn rustls_kx_groups_refuses_pure_ml_kem_names() {
+    assert_matches!(
+        rustls_kx_groups(&[KeyExchangeGroupName::Mlkem768]),
+        Err(KeyExchangeGroupError::PureMlKem(KeyExchangeGroupName::Mlkem768))
+    );
+    assert_matches!(
+        rustls_kx_groups(&[KeyExchangeGroupName::Mlkem1024]),
+        Err(KeyExchangeGroupError::PureMlKem(KeyExchangeGroupName::Mlkem1024))
+    );
+}
+
 /// Listen on a loopback port and give back the transport and its listen address.
 async fn listen(config: QuicTransportConfig) -> eyre::Result<(QuicTransport, Multiaddr)> {
     let mut transport = QuicTransport::new(config);
@@ -65,7 +109,9 @@ async fn listen(config: QuicTransportConfig) -> eyre::Result<(QuicTransport, Mul
         .ok_or_else(|| eyre::eyre!("first listener event is not a new address"))
 }
 
-/// Drive a listener in the background and report the outcome of every inbound handshake.
+/// Drive a listener in the background and report the outcome of every inbound handshake, and
+/// every listener error (a handshake the QUIC accept already refused), in the order the listener
+/// reports them.
 fn serve(
     mut transport: QuicTransport,
 ) -> (tokio::task::JoinHandle<()>, tokio::sync::mpsc::UnboundedReceiver<Inbound>) {
@@ -73,11 +119,19 @@ fn serve(
     let events = futures::stream::poll_fn(move |cx| Pin::new(&mut transport).poll(cx).map(Some));
     let task = tokio::spawn(events.for_each(move |event| {
         let outcomes = outcomes.clone();
-        let _handshake = event.into_incoming().map(|(upgrade, _addr)| {
-            tokio::spawn(async move {
-                let _delivered = outcomes.send(upgrade.await.map(|(peer, _connection)| peer));
-            })
-        });
+        match event {
+            TransportEvent::Incoming { upgrade, .. } => {
+                let _handshake = tokio::spawn(async move {
+                    let _delivered = outcomes.send(upgrade.await.map(|(peer, _connection)| peer));
+                });
+            }
+            TransportEvent::ListenerError { error, .. } => {
+                let _delivered = outcomes.send(Err(error));
+            }
+            TransportEvent::NewAddress { .. }
+            | TransportEvent::AddressExpired { .. }
+            | TransportEvent::ListenerClosed { .. } => {}
+        }
         futures::future::ready(())
     }));
     (task, inbound)
@@ -217,13 +271,51 @@ async fn hybrid_group_negotiated_between_patched_peers() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Under the strict policy the listener refuses a client that offers X25519 alone: the
-/// upgrade fails with the downgrade error and the client sees the `0x4b58` close.
+/// With the two-entry list on both sides, two patched peers negotiate the first entry in both
+/// directions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn strict_mode_refuses_classical_only_peer() -> eyre::Result<()> {
+async fn two_entry_list_negotiates_first_entry_when_both_support_it() -> eyre::Result<()> {
+    let (key_a, key_b) = (Keypair::generate_ed25519(), Keypair::generate_ed25519());
+    let (seen_a, seen_b) = (Observed::default(), Observed::default());
+    let (mut transport_a, _addr_a) =
+        listen(observing_config_with_groups(&key_a, false, &seen_a, TWO_ENTRY)?).await?;
+    let (transport_b, addr_b) =
+        listen(observing_config_with_groups(&key_b, false, &seen_b, TWO_ENTRY)?).await?;
+    let dial =
+        transport_a.dial(addr_b, DialOpts { role: Endpoint::Dialer, port_use: PortUse::Reuse })?;
+    let (server_a, _inbound_a) = serve(transport_a);
+    let (server_b, mut inbound_b) = serve(transport_b);
+    let (peer_seen_by_a, _connection) = tokio::time::timeout(WAIT, dial).await??;
+    let peer_seen_by_b = tokio::time::timeout(WAIT, inbound_b.recv())
+        .await?
+        .ok_or_else(|| eyre::eyre!("listener b stopped"))??;
+    assert_eq!(peer_seen_by_a, key_b.public().to_peer_id());
+    assert_eq!(peer_seen_by_b, key_a.public().to_peer_id());
+    assert_eq!(
+        seen_a.lock().as_slice(),
+        [(key_b.public().to_peer_id(), Some(NamedGroup::X25519MLKEM768))]
+    );
+    assert_eq!(
+        seen_b.lock().as_slice(),
+        [(key_a.public().to_peer_id(), Some(NamedGroup::X25519MLKEM768))]
+    );
+    server_a.abort();
+    server_b.abort();
+    Ok(())
+}
+
+/// The strict check of the transport refuses a completed classical handshake: the upgrade
+/// fails with the downgrade error and the client sees the `0x4b58` close. The listener is built
+/// through the carried libp2p-quic setters, not through `key_exchange_wiring`, because the
+/// startup validation refuses a strict config whose list carries a classical group. The test
+/// therefore covers the runtime check a validated node keeps as its last line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_transport_refuses_classical_handshake_without_startup_validation(
+) -> eyre::Result<()> {
     let seen = Observed::default();
     let (listener, addr) =
-        listen(observing_config(&Keypair::generate_ed25519(), true, &seen)).await?;
+        listen(observing_config_with_groups(&Keypair::generate_ed25519(), true, &seen, TWO_ENTRY)?)
+            .await?;
     let (server, mut inbound) = serve(listener);
     let client_key = Keypair::generate_ed25519();
     let (_endpoint, dialed) = dial_classical_only(&client_key, &addr).await?;
@@ -248,13 +340,19 @@ async fn strict_mode_refuses_classical_only_peer() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Under the default policy the listener accepts a client that offers X25519 alone and
-/// reports the classical group, so that operators see the downgrade before they enforce.
+/// With the two-entry list, a listener under the default policy falls back to the second entry
+/// against a client that offers X25519 alone, and records the classical group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lenient_mode_records_classical_only_downgrade() -> eyre::Result<()> {
+async fn two_entry_list_falls_back_to_second_entry_against_an_x25519_only_peer() -> eyre::Result<()>
+{
     let seen = Observed::default();
-    let (listener, addr) =
-        listen(observing_config(&Keypair::generate_ed25519(), false, &seen)).await?;
+    let (listener, addr) = listen(observing_config_with_groups(
+        &Keypair::generate_ed25519(),
+        false,
+        &seen,
+        TWO_ENTRY,
+    )?)
+    .await?;
     let (server, mut inbound) = serve(listener);
     let client_key = Keypair::generate_ed25519();
     let (_endpoint, dialed) = dial_classical_only(&client_key, &addr).await?;
@@ -271,6 +369,32 @@ async fn lenient_mode_records_classical_only_downgrade() -> eyre::Result<()> {
     Ok(())
 }
 
+/// The default list carries the hybrid group alone, so under the default policy a client that
+/// offers X25519 alone fails the TLS handshake inside the QUIC accept: the listener reports the
+/// connection error as a listener error, no inbound handshake starts, and nothing is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_list_refuses_classical_only_peer_in_lenient_mode() -> eyre::Result<()> {
+    let seen = Observed::default();
+    let (listener, addr) = listen(observing_config_with_groups(
+        &Keypair::generate_ed25519(),
+        false,
+        &seen,
+        &QuicConfig::default().key_exchange_groups,
+    )?)
+    .await?;
+    let (server, mut inbound) = serve(listener);
+    let client_key = Keypair::generate_ed25519();
+    let (_endpoint, dialed) = dial_classical_only(&client_key, &addr).await?;
+    assert!(dialed.is_err());
+    let outcome = tokio::time::timeout(WAIT, inbound.recv())
+        .await?
+        .ok_or_else(|| eyre::eyre!("listener stopped"))?;
+    assert_matches!(outcome, Err(QuicError::Connection(_)));
+    assert!(seen.lock().is_empty());
+    server.abort();
+    Ok(())
+}
+
 /// The node copies the strict switch into the transport config and installs the observer that
 /// counts every handshake. Losing either line would make strict mode a silent no-op.
 #[test]
@@ -282,7 +406,7 @@ fn node_wiring_copies_strict_switch_and_installs_observer() -> eyre::Result<()> 
         let metrics = SwarmMetrics::new_for(&NetworkType::Worker(2));
         let transport = QuicTransportConfig::new(&Keypair::generate_ed25519());
         key_exchange_wiring(&quic_config, metrics, transport)
-    });
+    })?;
     assert!(config.require_post_quantum_key_exchange);
     let observer = config
         .key_exchange_observer
@@ -298,5 +422,110 @@ fn node_wiring_copies_strict_switch_and_installs_observer() -> eyre::Result<()> 
             x25519_series.then_some(value)
         });
     assert!(matches!(counted, Some(DebugValue::Counter(1))), "{counted:?}");
+    Ok(())
+}
+
+/// The node installs the configured group list on the transport. A listener built through
+/// `key_exchange_wiring` from the default config (the hybrid group alone, lenient mode) refuses
+/// a client that offers X25519 alone inside the QUIC accept. The stock rustls list of the
+/// transport would accept that client, so a lost list fails this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_exchange_wiring_installs_the_default_list() -> eyre::Result<()> {
+    let keypair = Keypair::generate_ed25519();
+    let metrics = SwarmMetrics::new_for(&NetworkType::Worker(2));
+    let config =
+        key_exchange_wiring(&QuicConfig::default(), metrics, QuicTransportConfig::new(&keypair))?;
+    assert!(!config.require_post_quantum_key_exchange);
+    let (listener, addr) = listen(config).await?;
+    let (server, mut inbound) = serve(listener);
+    let (_endpoint, dialed) = dial_classical_only(&Keypair::generate_ed25519(), &addr).await?;
+    assert!(dialed.is_err());
+    let outcome = tokio::time::timeout(WAIT, inbound.recv())
+        .await?
+        .ok_or_else(|| eyre::eyre!("listener stopped"))?;
+    assert_matches!(outcome, Err(QuicError::Connection(_)));
+    server.abort();
+    Ok(())
+}
+
+/// `key_exchange_wiring` runs the startup validation, so every swarm gets every rule. A strict
+/// config whose list carries a classical group and a list with a duplicate are both refused
+/// before the transport config is rebuilt.
+#[test]
+fn key_exchange_wiring_refuses_a_list_the_startup_validation_refuses() {
+    let wire = |quic_config: &QuicConfig| {
+        key_exchange_wiring(
+            quic_config,
+            SwarmMetrics::new_for(&NetworkType::Worker(2)),
+            QuicTransportConfig::new(&Keypair::generate_ed25519()),
+        )
+        .map(|_config| ())
+    };
+    let strict_with_classical = QuicConfig {
+        require_post_quantum_key_exchange: true,
+        key_exchange_groups: TWO_ENTRY.to_vec(),
+        ..QuicConfig::default()
+    };
+    assert_matches!(
+        wire(&strict_with_classical),
+        Err(NetworkError::KeyExchangeGroups(KeyExchangeGroupError::ClassicalInStrictMode(
+            KeyExchangeGroupName::X25519
+        )))
+    );
+    let duplicate = QuicConfig {
+        key_exchange_groups: vec![
+            KeyExchangeGroupName::X25519Mlkem768,
+            KeyExchangeGroupName::X25519Mlkem768,
+        ],
+        ..QuicConfig::default()
+    };
+    assert_matches!(
+        wire(&duplicate),
+        Err(NetworkError::KeyExchangeGroups(KeyExchangeGroupError::Duplicate(
+            KeyExchangeGroupName::X25519Mlkem768
+        )))
+    );
+}
+
+/// QUIC transport parameter bytes of the measured hello: the upper end of the 60 to 150
+/// bytes a node sends.
+const TRANSPORT_PARAMETER_BYTES: usize = 150;
+
+/// A real ClientHello for the default hybrid-only list stays under the model. The hello is
+/// built through the carried `libp2p-tls` client config and a rustls QUIC client connection.
+/// The measured hello is within the upper bound of the model for that list, and the measured
+/// bytes outside the key share are within `CLIENT_HELLO_OVERHEAD_BYTES`, so a rustls or
+/// `libp2p-tls` change that grows the hello past the constant fails here.
+#[test]
+fn measured_hybrid_only_client_hello_is_within_the_model_upper_bound() -> eyre::Result<()> {
+    let groups = rustls_kx_groups(&QuicConfig::default().key_exchange_groups)?;
+    let keypair = Keypair::generate_ed25519();
+    let tls = libp2p_tls::make_client_config_with_kx_groups(&keypair, None, &groups)?;
+    let mut connection = ClientConnection::new(
+        Arc::new(tls),
+        Version::V1,
+        ServerName::try_from("l")?,
+        vec![0; TRANSPORT_PARAMETER_BYTES],
+    )?;
+    let mut hello = Vec::new();
+    let _keys = connection.write_hs(&mut hello);
+    let measured = hello.len();
+    let key_share = ML_KEM_768_ENCAPSULATION_KEY_BYTES + X25519_KEY_BYTES;
+    let overhead = measured
+        .checked_sub(key_share)
+        .ok_or_else(|| eyre::eyre!("the {measured}-byte hello holds no hybrid key share"))?;
+    let upper_bound = key_share + CLIENT_HELLO_OVERHEAD_BYTES;
+    assert!(
+        measured <= upper_bound,
+        "the measured ClientHello is {measured} bytes but the upper bound of the model is {upper_bound} bytes"
+    );
+    assert!(
+        CLIENT_HELLO_OVERHEAD_BYTES >= overhead,
+        "the measured overhead is {overhead} bytes but CLIENT_HELLO_OVERHEAD_BYTES is {CLIENT_HELLO_OVERHEAD_BYTES}"
+    );
+    assert!(
+        measured <= worst_case_client_hello_bytes(),
+        "the measured ClientHello is {measured} bytes, above the worst case of the model"
+    );
     Ok(())
 }

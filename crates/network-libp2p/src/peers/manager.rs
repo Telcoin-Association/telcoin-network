@@ -28,10 +28,12 @@ use libp2p::{
     core::ConnectedPoint, kad::PeerInfo, multiaddr::Protocol, swarm::ConnectionId, Multiaddr,
     PeerId,
 };
+use lru::LruCache;
 use rand::seq::IteratorRandom as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     net::IpAddr,
+    num::NonZeroUsize,
     sync::Arc,
     task::Context,
     time::Duration,
@@ -98,6 +100,26 @@ struct TrustedDial {
     /// Exponential delay between kad lookups while the record stays unresolved.
     lookup_backoff: Duration,
 }
+
+/// Minimum time between two charges to one peer for requests it sends while unidentified.
+///
+/// An honest peer can send many requests before this node holds its signed record, so the charge
+/// follows how long the peer stays unidentified and not how many requests it sends. The node pulls
+/// the record when the connection opens, and retries a failed pull one to two heartbeats after the
+/// last attempt. At the default scores a peer that sends all the time reaches the disconnect
+/// threshold after 22 or 23 charges, which take a little under two minutes and leave room for one
+/// to three retries.
+///
+/// The value has to stay well below the score half-life. Decay gives back part of the score
+/// between charges, and at one charge per default heartbeat (30 seconds) the score levels off at
+/// about -15 and never reaches the threshold.
+pub(crate) const UNIDENTIFIED_CHARGE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Maximum peers whose last charge for an unidentified request is remembered.
+///
+/// A peer evicted from the cache is charged again on its next request, so filling the cache with
+/// other identities never makes requests cheaper.
+const MAX_UNIDENTIFIED_CHARGES: NonZeroUsize = NonZeroUsize::new(1024).expect("1024 is nonzero");
 
 /// Tumbling window over which inbound kad `PutRecord` messages are counted per source.
 const PUT_RECORD_RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -451,6 +473,11 @@ pub(crate) struct PeerManager {
     /// expire on heartbeat, and never exceed [`MAX_RATE_WINDOWS`]. Companion to the
     /// store-side eviction throttle in `KadStore::add_provider`. See issue #1001.
     add_provider_windows: HashMap<PeerId, AddProviderWindow>,
+    /// When each peer was last charged for a request it sent while unidentified.
+    ///
+    /// Spaces the charges by [`UNIDENTIFIED_CHARGE_INTERVAL`]. Entries survive disconnects, so a
+    /// reconnect does not change what the next request costs.
+    unidentified_charges: LruCache<PeerId, Instant>,
     /// Prometheus metrics for peer lifecycle events.
     pub(super) metrics: PeerManagerMetrics,
 }
@@ -852,6 +879,7 @@ impl PeerManager {
             put_record_windows: Default::default(),
             put_record_budget: PutRecordBudget::new(Instant::now()),
             add_provider_windows: Default::default(),
+            unidentified_charges: LruCache::new(MAX_UNIDENTIFIED_CHARGES),
             metrics,
         }
     }
@@ -1431,6 +1459,32 @@ impl PeerManager {
 
         debug!(target: "peer-manager", ?peer_id, ?action, "processed penalty");
         self.apply_peer_action(peer_id, action);
+    }
+
+    /// Charge `peer_id` for a request it sent while this node holds no BLS key for it.
+    ///
+    /// The request cannot be served, because the application needs the requester's key. Such
+    /// requests are an honest race at first: a peer can send before this node has fetched its
+    /// signed record. The charge is therefore [`Penalty::Mild`] and falls at most once per
+    /// [`UNIDENTIFIED_CHARGE_INTERVAL`], however many requests arrive. Only a peer that keeps
+    /// sending and stays unidentified is disconnected.
+    ///
+    /// A peer that configuration names (a committee, bootstrap or trusted peer) is not charged.
+    /// Its key is known and only the signed record that confirms it is still to come, which
+    /// every node goes through each time it starts.
+    ///
+    /// A committee member that configuration does not name cannot be told from any other peer
+    /// until its record arrives, so it is charged like one.
+    pub(crate) fn penalize_unidentified_request(&mut self, peer_id: PeerId) {
+        let now = Instant::now();
+        let charged_recently = self
+            .unidentified_charges
+            .get(&peer_id)
+            .is_some_and(|last| now.duration_since(*last) < UNIDENTIFIED_CHARGE_INTERVAL);
+        if !charged_recently && self.peers.bls_for_peer(&peer_id).is_none() {
+            self.unidentified_charges.put(peer_id, now);
+            self.process_penalty(peer_id, Penalty::Mild);
+        }
     }
 
     /// Process newly banned IP addresses.

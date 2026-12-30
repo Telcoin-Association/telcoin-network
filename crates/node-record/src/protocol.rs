@@ -31,6 +31,11 @@ impl NetworkType {
     /// not-yet-upgraded `/0.0.1` peer, so the two never exchange a stale
     /// discriminant. Only this protocol changed; kad, sync, and peer-exchange
     /// stay at `/0.0.1`.
+    ///
+    /// A request or response that a node cannot decode costs its sender a
+    /// penalty there. A change to what these types encode, or to what their
+    /// decoders accept, therefore needs a new version too, unless it reaches
+    /// every node before any node sends it.
     pub fn req_res_protocol_name(&self, chain_id: u64) -> String {
         match self {
             Self::Primary => format!("/tn-primary-{chain_id}/0.0.2"),
