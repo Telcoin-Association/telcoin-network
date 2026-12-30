@@ -20,7 +20,9 @@ use std::{
 };
 use tn_config::{Config, KeyConfig, PidLock, TelcoinDirs, BLS_KEYFILE, BLS_WRAPPED_KEYFILE_BACKUP};
 use tn_node::{engine::TnBuilder, HealthcheckBind};
-use tn_reth::{parse_socket_address, RethChainSpec, RethCommand, RethConfig, FAUCET_ENABLED};
+use tn_reth::{
+    parse_socket_address, MlDsaActivation, RethChainSpec, RethCommand, RethConfig, FAUCET_ENABLED,
+};
 use tn_types::{
     BlsPublicKey, BootstrapServer, Committee, Epoch, Genesis, ADIRI_CHAIN_ID, B256,
     MAINNET_CHAIN_ID, MAINNET_GENESIS,
@@ -348,6 +350,7 @@ impl<Ext: clap::Args + fmt::Debug> NodeCommand<Ext> {
         // one fixed-format line naming the compiled features and the loaded chain, so operators
         // and deployment checks can confirm both from the log before any guard below refuses
         info!(target: "cli", "{}", node_build_line(chain_id, chain_spec.genesis_hash()));
+        log_genesis_fork_schedule(&chain_spec)?;
         #[cfg(not(feature = "adiri"))]
         if chain_id == ADIRI_CHAIN_ID {
             // If we are trying to start an Adiri node without the adiri feature flag then error
@@ -634,6 +637,19 @@ fn node_build_line(chain_id: u64, genesis_hash: B256) -> String {
     )
 }
 
+/// Log the forks that the genesis file schedules, beside the compiled schedule logged at process
+/// start, so operators can diff them across the fleet too.
+///
+/// The ML-DSA-65 precompile's activation time is read from the genesis `config`, not compiled in,
+/// and the genesis hash does not cover it, so the `node build:` line is the same whatever its
+/// value. An unset switch prints as `None`, and so does a misspelled key. A malformed value is an
+/// error that stops the node.
+fn log_genesis_fork_schedule(chain_spec: &RethChainSpec) -> eyre::Result<()> {
+    let ml_dsa_precompile_time = MlDsaActivation::from_chain_spec(chain_spec)?;
+    info!(target: "cli", ?ml_dsa_precompile_time, "fork schedule (genesis config)");
+    Ok(())
+}
+
 /// The genesis block hash of `genesis`: the hash of the sealed genesis header, covering
 /// the header fields plus the state root computed from `alloc`, built by the same
 /// chain-spec construction the node itself boots with.
@@ -676,6 +692,7 @@ fn check_instance_ports(
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+    use std::io::{Read as _, Seek as _};
     use tn_types::adiri_genesis;
 
     /// The node refuses to open its execution database while a `db reset-execution` there is
@@ -1144,6 +1161,65 @@ mod tests {
         );
         let hex = line.rsplit("genesis_hash=0x").next().unwrap_or_default();
         assert!(hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()), "{line}");
+        Ok(())
+    }
+
+    /// Run [`log_genesis_fork_schedule`] on a genesis whose `config` holds `time` under
+    /// `mlDsaPrecompileTime` (no such key for `None`), and return its result with the log text.
+    fn genesis_fork_schedule_log(
+        time: Option<serde_json::Value>,
+    ) -> eyre::Result<(eyre::Result<()>, String)> {
+        let mut genesis = tn_types::test_genesis();
+        if let Some(time) = time {
+            genesis.config.extra_fields.insert_value("mlDsaPrecompileTime".to_string(), time)?;
+        }
+        let mut log = tempfile::tempfile()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.try_clone()?))
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, || {
+            log_genesis_fork_schedule(&genesis.into())
+        });
+        let mut text = String::new();
+        log.rewind()?;
+        log.read_to_string(&mut text)?;
+        Ok((result, text))
+    }
+
+    /// The startup log prints the ML-DSA switch: `None` when unset, the number when set.
+    #[test]
+    fn genesis_fork_schedule_log_prints_the_ml_dsa_switch() -> eyre::Result<()> {
+        for (time, printed) in [
+            (None, "ml_dsa_precompile_time=None"),
+            (Some(serde_json::Value::Null), "ml_dsa_precompile_time=None"),
+            (
+                Some(serde_json::json!(1_800_000_000_u64)),
+                "ml_dsa_precompile_time=Some(MlDsaActivation(1800000000))",
+            ),
+        ] {
+            let (result, log) = genesis_fork_schedule_log(time)?;
+            result?;
+            let line = format!("INFO cli: fork schedule (genesis config) {printed}\n");
+            assert!(log.ends_with(&line), "{log}");
+        }
+        Ok(())
+    }
+
+    /// A malformed ML-DSA switch stops the node here, and the error the node binary prints
+    /// (`{err:?}`) names the key and the value.
+    #[test]
+    fn genesis_fork_schedule_log_refuses_a_malformed_ml_dsa_switch() -> eyre::Result<()> {
+        for (time, value) in [
+            (serde_json::json!("soon"), "\"soon\""),
+            (serde_json::json!(-1), "`-1`"),
+            (serde_json::json!(1.5), "`1.5`"),
+        ] {
+            let (result, log) = genesis_fork_schedule_log(Some(time))?;
+            let err = format!("{:?}", result.expect_err("a malformed value"));
+            assert!(err.contains("`mlDsaPrecompileTime`") && err.contains(value), "{err}");
+            assert!(log.is_empty(), "{log}");
+        }
         Ok(())
     }
 

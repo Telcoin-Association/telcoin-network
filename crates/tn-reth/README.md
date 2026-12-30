@@ -208,6 +208,8 @@ TN repurposes several Ethereum header fields for protocol data. Assembly happens
   malformed value stops the node at startup. A misspelled key reads as unset. The key is not part of
   the genesis hash, so every node of a network must use the same value. Nodes with different values
   compute different state from the first transaction that touches `0x7e1…d5ab`.
+  The node logs the value it read once at startup (`fork schedule (genesis config)`; `None` when the
+  key is unset or misspelled), so operators can compare it across the fleet.
   On a live network the time must be in the future, with enough margin for every validator, observer
   and RPC node to run the release that carries it first. Nothing checks this: verify it against the
   live chain at merge and at tag time. If the time has passed before every node is upgraded, choose a
