@@ -1319,13 +1319,13 @@ mod tests {
         SnapshotRestorer, StateEntry, StatePackSink, BLOCKHASH_ANCESTORS, KECCAK_EMPTY,
     };
     use crate::{
-        error::{TnRethError, TnRethResult},
+        error::{RestoredStateFloorError, TnRethError, TnRethResult},
         payload::TNPayload,
         system_calls::WorkerConfigs,
         test_utils::{
-            consensus_output_for_tests, execute_payload_and_update_canonical_chain,
-            governance_owner_factory, read_worker_config_entries_at,
-            test_genesis_with_consensus_registry_and_workers,
+            consensus_output_for_tests, create_committee_from_state,
+            execute_payload_and_update_canonical_chain, governance_owner_factory,
+            read_worker_config_entries_at, test_genesis_with_consensus_registry_and_workers,
         },
         MaybePlatformPath, RethChainSpec, RethConfig, RethDb, RethEnv,
     };
@@ -1349,7 +1349,8 @@ mod tests {
     };
     use tn_types::{
         gas_accumulator::{
-            entry_fee_for_worker, next_base_fee_for_config, GasAccumulator, WorkerFeeConfig,
+            entry_fee_for_worker, next_base_fee_for_config, GasAccumulator, RewardsCounter,
+            WorkerFeeConfig,
         },
         keccak256, test_genesis, Address, BlockNumHash, Bytes, ExecHeader, GenesisAccount,
         SealedHeader, SolCall as _, TaskManager, B256, EMPTY_WITHDRAWALS, MIN_PROTOCOL_BASE_FEE,
@@ -2935,6 +2936,132 @@ mod tests {
             )
             .expect("a contract read pinned at the floor must be admitted");
         assert!(output.is_empty(), "a codeless address must return empty output");
+
+        Ok(())
+    }
+
+    /// An epoch close executed on a restored datadir replays. The datadir is restored at block 1,
+    /// which closed epoch 0, then executes block 2, which closes epoch 1 over the imported state,
+    /// and block 3 above it. The replay executes over the state at the floor, and its
+    /// stored-state check reads the state after block 2 from history: the import stored no
+    /// changes for block 1 but a history entry at block 1 for each key it imported, so a key
+    /// block 2 left alone reads as its imported value.
+    #[tokio::test]
+    async fn replay_epoch_close_on_a_restored_datadir() -> eyre::Result<()> {
+        let genesis = test_genesis_with_consensus_registry_and_workers(5, vec![(0u8, 30_000_000)]);
+        let chain: Arc<RethChainSpec> = Arc::new(genesis.into());
+        let src_dir = TempDir::new()?;
+        let src_tm = TaskManager::new("Replay Restored Source");
+        let source = RethEnv::new_for_temp_chain(chain.clone(), src_dir.path(), &src_tm, None)?;
+        let payload = TNPayload::new_for_test(
+            chain.sealed_genesis_header(),
+            &consensus_output_for_tests(2, 0, 1, true),
+        );
+        let snapshot = execute_payload_and_update_canonical_chain(&source, payload, vec![])?
+            .recovered_block
+            .clone_sealed_header();
+
+        let final_state = BlockNumHash::new(snapshot.number, snapshot.hash());
+        let pack_dir = TempDir::new()?;
+        export_pack(&source, snapshot.state_root, &[snapshot.header().clone()], pack_dir.path());
+        let dst_dir = TempDir::new()?;
+        let dst_tm = TaskManager::new("Replay Restored Dest");
+        restore_through_import(
+            chain.clone(),
+            dst_dir.path(),
+            &dst_tm,
+            std::slice::from_ref(&snapshot),
+            final_state,
+            pack_dir.path(),
+        )?
+        .finish(final_state)?;
+        let (dst_config, dst_db) = temp_config_and_db(chain, dst_dir.path())?;
+        let restored = RethEnv::new(&dst_config, &dst_tm, dst_db, None, GasAccumulator::new(1))?;
+        assert_eq!(restored.restored_state_floor(), Some(snapshot.number));
+
+        let payload = TNPayload::new_for_test(snapshot, &consensus_output_for_tests(2, 1, 2, true));
+        let closing = execute_payload_and_update_canonical_chain(&restored, payload, vec![])?
+            .recovered_block
+            .clone_sealed_header();
+        let payload =
+            TNPayload::new_for_test(closing.clone(), &consensus_output_for_tests(2, 2, 3, false));
+        execute_payload_and_update_canonical_chain(&restored, payload, vec![])?;
+        assert_eq!(restored.last_block_number()?, closing.number + 1, "the close is not the tip");
+
+        let traces = restored.replay_epoch_close(closing.hash())?;
+        let labels: Vec<&str> = traces.iter().map(|trace| trace.label).collect();
+        assert_eq!(
+            labels,
+            ["apply_incentives", "apply_slashes", "conclude_epoch", "record_base_fees"],
+            "the restored node's close replays"
+        );
+
+        Ok(())
+    }
+
+    /// The snapshot block of a restored datadir is refused with the restored-state floor error,
+    /// as this datadir's limit. The restore stores it with an empty body while its header commits
+    /// to the leader counts the close paid, so a withdrawals check run first would refuse it as
+    /// the block's fault; its parent is below the floor, which is the real cause.
+    #[tokio::test]
+    async fn replay_epoch_close_of_the_snapshot_block_is_refused_at_the_floor() -> eyre::Result<()>
+    {
+        let genesis = test_genesis_with_consensus_registry_and_workers(5, vec![(0u8, 30_000_000)]);
+        let chain: Arc<RethChainSpec> = Arc::new(genesis.into());
+        let src_dir = TempDir::new()?;
+        let src_tm = TaskManager::new("Replay Snapshot Block Source");
+        let counter = RewardsCounter::default();
+        let acc = GasAccumulator::new_with_rewards(1, counter.clone());
+        let source =
+            RethEnv::new_for_temp_chain(chain.clone(), src_dir.path(), &src_tm, Some(acc))?;
+
+        // two leaders counted, so the close pays them and its header commits to withdrawals
+        let committee =
+            create_committee_from_state(source.epoch_state_from_canonical_tip()?).await?;
+        counter.set_committee(committee.clone());
+        for authority in committee.authorities().iter().take(2) {
+            counter.inc_leader_count(&authority.id());
+        }
+        let payload = TNPayload::new_for_test(
+            chain.sealed_genesis_header(),
+            &consensus_output_for_tests(2, 0, 1, true),
+        );
+        let snapshot = execute_payload_and_update_canonical_chain(&source, payload, vec![])?
+            .recovered_block
+            .clone_sealed_header();
+        assert_ne!(snapshot.withdrawals_root, Some(EMPTY_WITHDRAWALS), "the close paid leaders");
+
+        let final_state = BlockNumHash::new(snapshot.number, snapshot.hash());
+        let pack_dir = TempDir::new()?;
+        export_pack(&source, snapshot.state_root, &[snapshot.header().clone()], pack_dir.path());
+        let dst_dir = TempDir::new()?;
+        let dst_tm = TaskManager::new("Replay Snapshot Block Dest");
+        restore_through_import(
+            chain.clone(),
+            dst_dir.path(),
+            &dst_tm,
+            std::slice::from_ref(&snapshot),
+            final_state,
+            pack_dir.path(),
+        )?
+        .finish(final_state)?;
+        let (dst_config, dst_db) = temp_config_and_db(chain, dst_dir.path())?;
+        let restored = RethEnv::new(&dst_config, &dst_tm, dst_db, None, GasAccumulator::new(1))?;
+        assert_eq!(restored.restored_state_floor(), Some(snapshot.number));
+
+        match restored.replay_epoch_close(snapshot.hash()) {
+            Err(TnRethError::Provider(err)) => {
+                let refusal = err
+                    .downcast_other_ref::<RestoredStateFloorError>()
+                    .ok_or_else(|| eyre!("not a floor refusal: {err:?}"))?;
+                assert_eq!(
+                    refusal.to_string(),
+                    RestoredStateFloorError::new(snapshot.number - 1, snapshot.number).to_string(),
+                    "refused at the parent"
+                );
+            }
+            other => panic!("expected the floor refusal, got {other:?}"),
+        }
 
         Ok(())
     }

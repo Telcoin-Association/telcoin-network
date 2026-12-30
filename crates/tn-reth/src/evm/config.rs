@@ -31,6 +31,11 @@
 //! calls and the transactions, which read no accumulator. The leader counts could be rebuilt from
 //! `block.body.withdrawals`, but the fee words come from the whole epoch's gas, which the block
 //! does not record.
+//! `RethEnv::replay_epoch_close` is the faithful path for an epoch-closing block: it swaps in a
+//! detached accumulator and sets `TNBlockExecutionCtx::epoch_close_replay`, which takes the leader
+//! counts from `body.withdrawals` and the fee words from the block's own post-state, then checks
+//! the replay against the header and against what this node stored for the block. The RPC paths
+//! do not go through it.
 //!
 //! Callers that construct a `RethEnv` with a defaulted accumulator (e.g. the snapshot machinery,
 //! `new_for_temp_chain`) must never drive block EXECUTION through it. The accumulator now backs
@@ -222,6 +227,7 @@ impl ConfigureEvm for TnEvmConfig {
             difficulty: block.difficulty,
             gas_accumulator: self.gas_accumulator.clone(),
             replay: true,
+            epoch_close_replay: None,
             // the header carries no slash list: a replayed block cannot reproduce a
             // test-injected slash (and does not need to — production lists are always empty)
             #[cfg(test)]
@@ -243,6 +249,7 @@ impl ConfigureEvm for TnEvmConfig {
             difficulty: U256::from(payload.batch_index << 16 | payload.worker_id as usize),
             gas_accumulator: self.gas_accumulator.clone(),
             replay: false,
+            epoch_close_replay: None,
             #[cfg(test)]
             epoch_boundary_slashes: payload.epoch_boundary_slashes,
         })
