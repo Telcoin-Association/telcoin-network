@@ -385,11 +385,11 @@ async fn manage_epoch_votes(
                             // self-consistent with its own embedded committee, so a peer could return an
                             // attacker-committee record self-signed by that committee; the anchor rejects
                             // it because its committee is not the one derived from prev.next_committee.
-                            if db
+                            let validation = db
                                 .validate_downloaded_record(epoch_rec.epoch, &new_epoch_rec, &cert)
-                                .await
-                                .is_valid()
-                            {
+                                .await;
+                            network.penalize_false_epoch_record(peer, &validation).await;
+                            if validation.is_valid() {
                                 let new_epoch_hash = new_epoch_rec.digest();
                                 if new_epoch_hash != epoch_hash {
                                     // a record known to differ from the network's certified one is never built
@@ -426,6 +426,7 @@ async fn manage_epoch_votes(
                             } else {
                                 warn!(
                                     target: "epoch-manager",
+                                    %peer,
                                     "rejected an unanchored epoch record for epoch {} received from a peer during recovery",
                                     epoch_rec.epoch,
                                 );
@@ -1273,7 +1274,10 @@ mod epoch_vote_collector_tests {
         Arc,
     };
     use tempfile::TempDir;
-    use tn_network_libp2p::types::{MessageId, NetworkCommand, NetworkResponseMessage};
+    use tn_network_libp2p::{
+        types::{MessageId, NetworkCommand, NetworkResponseMessage},
+        Penalty,
+    };
     use tn_primary::{
         network::{PrimaryRequest, PrimaryResponse},
         ConsensusBus, NodeMode,
@@ -2544,6 +2548,99 @@ mod epoch_vote_collector_tests {
             err.to_string().contains("failed to save epoch cert after reaching quorum"),
             "unexpected error: {err}",
         );
+    }
+
+    /// A peer that answers the recovery download with a false record is charged for it, and the
+    /// round goes on to the next answer instead of ending on that one: here this node's own record
+    /// with the certificate the network gathered for it, which charges nobody.
+    ///
+    /// Paused clock: the round reaches its peer recovery only after its vote windows time out.
+    #[tokio::test(start_paused = true)]
+    async fn test_recovery_charges_a_false_record_and_goes_on() {
+        let mut rng = StdRng::from_os_rng();
+        let mut key_set = || {
+            let pairs: Vec<BlsKeypair> = (0..4).map(|_| BlsKeypair::generate(&mut rng)).collect();
+            let public: Vec<BlsPublicKey> = pairs.iter().map(|pair| *pair.public()).collect();
+            let keys: Vec<KeyConfig> =
+                pairs.into_iter().map(KeyConfig::new_with_testing_key).collect();
+            (public, keys)
+        };
+        let (public, keys) = key_set();
+        let (strangers, stranger_keys) = key_set();
+        let fixture = CommitteeFixture::builder(MemDatabase::default).build();
+        let temp_dir = TempDir::with_prefix("recovery_false_record").unwrap();
+        let consensus_chain =
+            ConsensusChain::new_for_test(temp_dir.path().to_owned(), fixture.committee())
+                .await
+                .unwrap();
+        let rec0 = EpochRecord {
+            epoch: 0,
+            committee: public.clone(),
+            next_committee: public.clone(),
+            ..Default::default()
+        };
+        consensus_chain.epochs().save_record(rec0.clone()).await.unwrap();
+        consensus_chain.epochs().persist().await.unwrap();
+        let ours = EpochRecord {
+            epoch: 1,
+            committee: public.clone(),
+            next_committee: public.clone(),
+            parent_hash: rec0.digest(),
+            ..Default::default()
+        };
+        // chained on the same epoch 0, but by a committee that epoch 0 does not hand over to
+        let false_record = EpochRecord {
+            committee: strangers.clone(),
+            next_committee: strangers.clone(),
+            ..ours.clone()
+        };
+        let false_cert =
+            make_cert(&false_record, &[&stranger_keys[0], &stranger_keys[1], &stranger_keys[2]]);
+        let cert = make_cert(&ours, &[&keys[0], &keys[1], &keys[2]]);
+
+        // two peers answer in turn: first the false record, then ours with its certificate
+        let (net_tx, mut net_rx) =
+            tokio::sync::mpsc::channel::<NetworkCommand<PrimaryRequest, PrimaryResponse>>(100);
+        let primary_network = PrimaryNetworkHandle::new_for_test(net_tx);
+        let liar = strangers[0];
+        let mut answers =
+            vec![(public[1], ours.clone(), cert), (liar, false_record.clone(), false_cert)];
+        let network = tokio::spawn(async move {
+            let mut charged = Vec::new();
+            while let Some(cmd) = net_rx.recv().await {
+                match cmd {
+                    NetworkCommand::SendRequestAny { reply, .. } => {
+                        if let Some((peer, record, certificate)) = answers.pop() {
+                            let result = PrimaryResponse::EpochRecord { record, certificate };
+                            let _ = reply.send(Ok(NetworkResponseMessage { peer, result }));
+                        }
+                    }
+                    NetworkCommand::ReportPenalty { peer, penalty } => {
+                        charged.push((peer, penalty));
+                    }
+                    _ => {}
+                }
+            }
+            charged
+        });
+
+        // held open: the recovery ends when the vote channel closes
+        let (_vote_tx, vote_rx) = mpsc::channel::<EpochVote>(10);
+        manage_epoch_votes(
+            ours.clone(),
+            keys[0].clone(),
+            primary_network,
+            vote_rx,
+            consensus_chain.clone(),
+            ShutdownNotifier::new(),
+            RetainedEpochVotes::default(),
+        )
+        .await
+        .expect("the round must recover from the second answer");
+
+        assert!(consensus_chain.epochs().cert_by_digest(ours.digest()).await.is_some());
+        assert!(consensus_chain.epochs().cert_by_digest(false_record.digest()).await.is_none());
+        assert_eq!(network.await.unwrap(), [(liar, Penalty::Severe)]);
     }
 
     /// A fork a round finds crosses the task boundary as a type: the round started by a peer's

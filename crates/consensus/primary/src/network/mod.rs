@@ -44,6 +44,7 @@ use tn_network_types::{WorkerOthersBatchMessage, WorkerOwnBatchMessage, WorkerTo
 use tn_storage::{
     consensus::{ConsensusChain, ConsensusChainError},
     consensus_pack::PackError,
+    epoch_records::EpochRecordValidation,
     PayloadStore,
 };
 use tn_types::{
@@ -2787,8 +2788,9 @@ impl PrimaryNetworkHandle {
     /// three different peers.
     ///
     /// On success it returns the record, its certificate and the BLS key of the peer that served
-    /// them: the identity the network resolved for the responding connection, used for logs only.
-    /// The caller validates the pair before it uses either.
+    /// them: the identity the network resolved for the responding connection.
+    /// The caller validates the pair before it uses either, and hands the verdict to
+    /// [`Self::penalize_false_epoch_record`].
     ///
     /// The error tells a definitive answer apart from a failed exchange:
     /// - [`NetworkError::RPCError`]: at least one peer answered that it holds no certified record
@@ -2827,6 +2829,25 @@ impl PrimaryNetworkHandle {
             Err(NetworkError::RPCError("Peers do not have the epoch record".to_string()))
         } else {
             Err(NetworkError::RPCRetryable("Could not get the epoch record!".to_string()))
+        }
+    }
+
+    /// Charge `peer` for its answer to [`Self::request_epoch_cert`] when `validation`, this node's
+    /// check of that answer, proves that it sent a false record
+    /// ([`EpochRecordValidation::is_sender_fault`]). Every other verdict charges nobody.
+    ///
+    /// Severe, as for the other contents that a peer can only make up
+    /// (`consensus_chain_error_to_penalty`). Every caller of [`Self::request_epoch_cert`] takes one
+    /// answer per request and asks again on its own schedule, so without a charge a peer could keep
+    /// answering with false records at no cost and hold the caller back each time it is asked. The
+    /// peer manager charges a committee member nothing, as for every penalty.
+    pub async fn penalize_false_epoch_record(
+        &self,
+        peer: BlsPublicKey,
+        validation: &EpochRecordValidation,
+    ) {
+        if validation.is_sender_fault() {
+            self.report_penalty(peer, Penalty::Severe).await;
         }
     }
 

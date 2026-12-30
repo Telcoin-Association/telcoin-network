@@ -3,15 +3,15 @@
 use super::common::{kill_child, ProcessGuard};
 use crate::common::{
     address_from_word, advertise_worker_rpc, assert_epoch_records_verify,
-    assert_nodes_agree_on_commit_times, call_rpc, epoch_seconds_remaining,
+    assert_nodes_agree_on_commit_times, call_rpc, current_epoch, epoch_seconds_remaining,
     fetch_verified_epoch_record, get_balance, get_balance_above_with_retry, get_block,
     get_block_number, get_key, get_latest_consensus_header_number, get_node_info, get_node_mode,
     get_positive_balance_with_retry, log_field, log_line_matches, network_advancing,
     node_log_lines, node_log_path, plain_log_lines, scrape_metric_value, scrape_metrics,
     send_and_confirm, send_tel, start_observer, start_validator, start_validator_with_args,
-    start_validator_with_env, wait_for_epoch_at_least, wait_for_node_log_line, wait_for_node_mode,
-    wait_for_rpc, walk_block_commit_times, EVM_TIMESTAMP_CLAMPED_SERIES, TEST_GAS_PRICE,
-    WEI_PER_TEL,
+    start_validator_with_env, wait_for_epoch_at_least, wait_for_mid_epoch, wait_for_node_log_line,
+    wait_for_node_mode, wait_for_rpc, walk_block_commit_times, EVM_TIMESTAMP_CLAMPED_SERIES,
+    TEST_GAS_PRICE, WEI_PER_TEL,
 };
 use alloy::{primitives::utils::parse_ether, providers::ProviderBuilder};
 use e2e_tests::{
@@ -2827,4 +2827,290 @@ fn wait_for_halt(client_urls: &[String]) -> eyre::Result<(u64, Instant)> {
             halted = (now, Instant::now());
         }
     }
+}
+
+/// The validator [`test_restarts_frozen_validator_two_epochs_behind_catches_up`] freezes.
+const FROZEN_NODE: usize = 2;
+
+/// Epoch duration (seconds) for [`test_restarts_frozen_validator_two_epochs_behind_catches_up`],
+/// the shortest the restart tests run.
+const FROZEN_EPOCH_SECS: u32 = 5;
+
+/// The earliest epoch the frozen validator is frozen in. By then epoch 0 has closed with all four
+/// validators, and the frozen epoch is not epoch 0, whose record a validator left behind keeps back
+/// by design (issue #1968).
+const FREEZE_FROM_EPOCH: Epoch = 2;
+
+/// How many epochs past the frozen one the other three close before it resumes. Two put it out of
+/// reach of the certificates of the epoch after its own; the third gives the records of the
+/// skipped epochs time to be certified.
+const FROZEN_EPOCHS: Epoch = 3;
+
+/// Time limit for the other three to close [`FROZEN_EPOCHS`] epochs past the frozen one: about
+/// 13 to 18 s of [`FROZEN_EPOCH_SECS`] s epochs, with room for a loaded host.
+const FREEZE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Time limit, from the resume, for the frozen validator to reach its peers' epoch and block.
+///
+/// A healthy catch-up needs the record collector's next pass (it runs every few seconds), the exit
+/// from the running epoch, the replay of the idle epochs missed, and one more epoch to be level
+/// again: well under 45 s. The limit is twice that and keeps a failing run under three minutes.
+const FROZEN_CATCH_UP: Duration = Duration::from_secs(90);
+
+/// Interval between reads while the test waits for the resumed validator.
+const FROZEN_POLL: Duration = Duration::from_millis(500);
+
+/// The info line the record collector logs as it keeps a peer's record of the running epoch until
+/// the local consensus chain reaches that record's final consensus (`collect_epoch_records`).
+/// Since the fix for issue #1968 it does so only in epoch 0, so the test expects none.
+const KEPT_RUNNING_RECORD_LOG: &str = "kept the record of the running epoch";
+
+/// The warn line `run_epoch` logs as it leaves an epoch that a certified record shows closed.
+const LEFT_CLOSED_EPOCH_LOG: &str =
+    "a certified epoch record shows the running epoch already closed on the network; leaving it \
+     to catch up";
+
+/// A node's registry epoch and latest block number.
+#[derive(Clone, Copy, Debug)]
+struct EpochHeight {
+    /// The current epoch in the node's `ConsensusRegistry` state.
+    epoch: Epoch,
+    /// The node's latest block number.
+    block: u64,
+}
+
+/// The registry epoch and latest block number `url` reports.
+async fn epoch_height(url: &str) -> eyre::Result<EpochHeight> {
+    let provider = ProviderBuilder::new().connect_http(url.parse()?);
+    let epoch = current_epoch(&provider).await?.epoch_id;
+    let block = get_block_number(url)?;
+    Ok(EpochHeight { epoch, block })
+}
+
+/// `level` as `epoch E block B`, or the error that stood in for it.
+fn describe_epoch_height(level: &eyre::Result<EpochHeight>) -> String {
+    level.as_ref().map_or_else(
+        |e| format!("no answer ({e})"),
+        |level| format!("epoch {} block {}", level.epoch, level.block),
+    )
+}
+
+/// How many [`KEPT_RUNNING_RECORD_LOG`] and [`LEFT_CLOSED_EPOCH_LOG`] lines the frozen validator's
+/// log of `test` holds.
+fn frozen_log_counts(test: &str) -> String {
+    node_log_lines(test, FROZEN_NODE, 0).map_or_else(
+        |e| format!("its log is unreadable ({e})"),
+        |log| {
+            let count = |text: &str| log.iter().filter(|line| line.contains(text)).count();
+            format!(
+                "its log holds {} `{KEPT_RUNNING_RECORD_LOG}` lines and {} `leaving it to catch \
+                 up` lines",
+                count(KEPT_RUNNING_RECORD_LOG),
+                count(LEFT_CLOSED_EPOCH_LOG)
+            )
+        },
+    )
+}
+
+/// An active validator that its peers left two or more epochs behind catches up with them, with no
+/// process restart (issue #1968).
+///
+/// Four validators run [`FROZEN_EPOCH_SECS`] s epochs. Once all four are `CvvActive` in epoch
+/// [`FREEZE_FROM_EPOCH`] or later, [`FROZEN_NODE`] is frozen with SIGSTOP inside its epoch E. The
+/// other three are a quorum: they close E and the epochs after it until they run epoch
+/// E + [`FROZEN_EPOCHS`], and each serves verified records of epochs E to E + 2. The frozen node is
+/// then resumed with SIGCONT, the same process. Within [`FROZEN_CATCH_UP`] it must report the
+/// registry epoch and the block number of its peers in one epoch and again after they close it; it
+/// must then be `CvvActive` and hold the same blocks.
+///
+/// Resumed, the node finds it is behind, replays the epochs it missed as `CvvInactive`, and rejoins
+/// as `CvvActive` once it reaches its peers' newest consensus output. The resume follows the
+/// certificate of record E + 2, early in epoch E + [`FROZEN_EPOCHS`], and the replay takes a few
+/// seconds, so the node reaches that epoch about when its peers close it and can rejoin it on a
+/// consensus chain short of its final consensus. Its peers have moved on, and it cannot verify
+/// their certificates without that epoch's record, so only a certified record of a later epoch
+/// moves it on: `run_epoch` leaves an epoch that such a record shows closed. Before the fix for
+/// issue #1968 the record collector (`collect_epoch_records`) kept the peers' record of the
+/// running epoch until the local consensus chain reached its final consensus, which it never did,
+/// and never asked for the next record, so the node stayed in that epoch while its peers ran on.
+/// A node that rejoins inside a live epoch never meets that stall, so this test shows it only
+/// when the rejoin falls at the epoch's close. The failure message says in which epoch the node
+/// was level with its peers and counts its [`KEPT_RUNNING_RECORD_LOG`] and
+/// [`LEFT_CLOSED_EPOCH_LOG`] lines.
+#[test]
+#[ignore = "should not run with a default cargo test, run restart tests as seperate step"]
+fn test_restarts_frozen_validator_two_epochs_behind_catches_up() -> eyre::Result<()> {
+    let _permit = super::common::acquire_test_permit();
+    let test = "restarts_frozen_two_epochs";
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_io().enable_time().build()?;
+    let tmp_guard = tempfile::TempDir::new()?;
+    let temp_path = tmp_guard.path();
+    config_local_testnet_with_gc_depth_and_epoch_duration(
+        temp_path,
+        Some("restart_test".to_string()),
+        None,
+        RESTART_TEST_GC_DEPTH,
+        FROZEN_EPOCH_SECS,
+    )?;
+    let bin = e2e_tests::get_telcoin_network_binary();
+    let mut guard = ProcessGuard::empty();
+    let mut rpc_urls: [String; 4] = Default::default();
+    for (instance, url) in rpc_urls.iter_mut().enumerate() {
+        let rpc_port =
+            get_available_tcp_port("127.0.0.1").ok_or_else(|| eyre::eyre!("no free local port"))?;
+        *url = format!("http://127.0.0.1:{rpc_port}");
+        guard.push(start_validator(instance, bin, temp_path, rpc_port, test, 0));
+    }
+
+    let checked = runtime.block_on(check_frozen_validator_catches_up(&mut guard, &rpc_urls, test));
+    // a frozen node handles the teardown's sigterm only once it runs again
+    let resumed = guard
+        .get_mut(FROZEN_NODE)
+        .map(|child| pid_of(child).and_then(|pid| Ok(signal::kill(pid, Signal::SIGCONT)?)));
+    if let Some(Err(e)) = resumed {
+        error!(target: "restart-test", ?e, "failed to resume the frozen validator before teardown");
+    }
+    match checked {
+        Ok(summary) => {
+            guard.finish();
+            eprintln!("{test}: {summary}");
+            Ok(())
+        }
+        Err(e) => {
+            guard.kill_all();
+            Err(e.wrap_err(format!(
+                "the validator left behind did not catch up, check logs in test_logs/{test}/"
+            )))
+        }
+    }
+}
+
+/// The steps and checks of [`test_restarts_frozen_validator_two_epochs_behind_catches_up`]: freeze
+/// [`FROZEN_NODE`] of `guard` with SIGSTOP, resume it with SIGCONT, and wait for it to reach its
+/// peers. Returns the measured times and epochs for the test's summary line.
+async fn check_frozen_validator_catches_up(
+    guard: &mut ProcessGuard,
+    rpc_urls: &[String; 4],
+    test: &str,
+) -> eyre::Result<String> {
+    let frozen_url = &rpc_urls[FROZEN_NODE];
+    let peers = (0..rpc_urls.len()).filter(|&index| index != FROZEN_NODE).collect::<Vec<_>>();
+    let providers = rpc_urls
+        .iter()
+        .map(|url| Ok(ProviderBuilder::new().connect_http(url.parse()?)))
+        .collect::<eyre::Result<Vec<_>>>()?;
+    futures::future::try_join_all(providers.iter().map(wait_for_rpc)).await?;
+
+    // every validator is active and past epoch 0's close
+    for provider in &providers {
+        wait_for_epoch_at_least(provider, FREEZE_FROM_EPOCH).await?;
+    }
+    for url in rpc_urls {
+        wait_for_node_mode(url, NodeMode::CvvActive)?;
+    }
+
+    // freeze inside an epoch, away from its boundaries as the block clock measures them
+    let frozen_pid = guard
+        .get_mut(FROZEN_NODE)
+        .map(|child| pid_of(child))
+        .ok_or_else(|| eyre::eyre!("validator-{} is not running", FROZEN_NODE + 1))??;
+    let frozen_epoch = wait_for_mid_epoch(&providers[FROZEN_NODE], frozen_url).await?.epoch_id;
+    signal::kill(frozen_pid, Signal::SIGSTOP)?;
+    let frozen_at = Instant::now();
+    let peers_epoch = frozen_epoch + FROZEN_EPOCHS;
+
+    // the other three are a quorum and close the frozen epoch and the next ones without it
+    let peers_closed = async {
+        for &index in &peers {
+            wait_for_epoch_at_least(&providers[index], peers_epoch).await?;
+        }
+        Ok::<(), eyre::Report>(())
+    };
+    tokio::time::timeout(FREEZE_TIMEOUT, peers_closed).await.map_err(|_| {
+        eyre::eyre!(
+            "the validators other than validator-{} did not reach epoch {peers_epoch} within \
+             {FREEZE_TIMEOUT:?} of its freeze in epoch {frozen_epoch}",
+            FROZEN_NODE + 1
+        )
+    })??;
+    // the records that show the frozen epoch closed are certified and served
+    for &index in &peers {
+        for epoch in frozen_epoch..peers_epoch {
+            fetch_verified_epoch_record(&rpc_urls[index], epoch, BOUNDARY_WINDOW_RECORD_SECS)
+                .await?;
+        }
+    }
+    let frozen_for = frozen_at.elapsed();
+
+    // the same process resumes, still active in the frozen epoch. It is level once it reports the
+    // epoch and the block of every peer, and it has caught up once it is level again after the
+    // peers close that epoch: a node that reaches them only as they close an epoch and stays
+    // there fails
+    signal::kill(frozen_pid, Signal::SIGCONT)?;
+    let resumed = Instant::now();
+    let deadline = resumed + FROZEN_CATCH_UP;
+    let mut first_level: Option<(Epoch, Duration)> = None;
+    let (first_epoch, first_after, caught_up_in) = loop {
+        let mut peer_levels = Vec::with_capacity(peers.len());
+        for &index in &peers {
+            peer_levels.push((index, epoch_height(&rpc_urls[index]).await));
+        }
+        let frozen_level = epoch_height(frozen_url).await;
+        let level_in = frozen_level.as_ref().ok().and_then(|frozen| {
+            peer_levels
+                .iter()
+                .all(|(_, peer)| {
+                    peer.as_ref()
+                        .is_ok_and(|peer| frozen.epoch >= peer.epoch && frozen.block >= peer.block)
+                })
+                .then_some(frozen.epoch)
+        });
+        match (level_in, first_level) {
+            (Some(epoch), Some((first, first_after))) if epoch > first => {
+                break (first, first_after, epoch)
+            }
+            (Some(epoch), None) => first_level = Some((epoch, resumed.elapsed())),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            let mode = get_node_mode(frozen_url)
+                .map_or_else(|e| format!("unknown ({e})"), |mode| format!("{mode:?}"));
+            let peer_levels = peer_levels
+                .iter()
+                .map(|(index, level)| {
+                    format!("validator-{} {}", index + 1, describe_epoch_height(level))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let level_note = first_level.map_or_else(
+                || "it was never level with them".to_string(),
+                |(epoch, after)| {
+                    format!(
+                        "it was level with them only in epoch {epoch}, {after:?} after its SIGCONT"
+                    )
+                },
+            );
+            return Err(eyre::eyre!(
+                "validator-{}, frozen in epoch {frozen_epoch}, did not catch up with its peers \
+                 within {FROZEN_CATCH_UP:?} of its SIGCONT: it reports {} in mode {mode}, its \
+                 peers report {peer_levels}; {level_note}; {}",
+                FROZEN_NODE + 1,
+                describe_epoch_height(&frozen_level),
+                frozen_log_counts(test)
+            ));
+        }
+        tokio::time::sleep(FROZEN_POLL).await;
+    };
+    let caught_up_after = resumed.elapsed();
+
+    wait_for_node_mode(frozen_url, NodeMode::CvvActive)?;
+    test_blocks_same(rpc_urls)?;
+
+    Ok(format!(
+        "validator-{} frozen in epoch {frozen_epoch} for {frozen_for:?} while its peers reached \
+         epoch {peers_epoch}; level with them in epoch {first_epoch} {first_after:?} after its \
+         SIGCONT and again in epoch {caught_up_in} {caught_up_after:?} after it; {}",
+        FROZEN_NODE + 1,
+        frozen_log_counts(test)
+    ))
 }

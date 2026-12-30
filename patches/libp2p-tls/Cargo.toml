@@ -1,0 +1,55 @@
+# Vendored copy of libp2p-tls 0.7.0 (crates.io). See PATCH.md.
+# This manifest follows the upstream Cargo.toml.orig layout, with the
+# rust-libp2p workspace inherits replaced by the registry versions from the
+# published manifest, so that the crate builds outside that workspace.
+[package]
+name = "libp2p-tls"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.88.0"
+description = "TLS configuration based on libp2p TLS specs."
+repository = "https://github.com/libp2p/rust-libp2p"
+license = "MIT"
+exclude = ["src/test_assets"]
+
+[dependencies]
+futures = "0.3"
+futures-rustls = { version = "0.26", default-features = false }
+libp2p-core = "0.44.0"
+libp2p-identity = "0.3.0"
+rcgen = "0.13"
+ring = "0.17"
+thiserror = "2"
+webpki = { version = "0.103", package = "rustls-webpki", features = ["std"] }
+x509-parser = "0.18"
+yasna = "0.6"
+
+# Exposed dependencies. Breaking changes to these are breaking changes to us.
+[dependencies.rustls]
+version = "0.23"
+default-features = false
+features = ["aws-lc-rs", "prefer-post-quantum", "std"] # Must enable this to allow for custom verification code.
+
+[dev-dependencies]
+hex-literal = "1.1"
+libp2p-core = "0.44.0"
+libp2p-identity = { version = "0.3.0", features = ["ed25519", "rsa", "secp256k1", "ecdsa", "rand"] }
+libp2p-swarm = { version = "0.48.0", features = ["tokio"] }
+libp2p-yamux = "0.48.0"
+tokio = { version = "1.53", default-features = false, features = ["full"] }
+
+# Passing arguments to the docsrs builder in order to properly document cfg's.
+# More information: https://docs.rs/about/builds#cross-compiling
+[package.metadata.docs.rs]
+all-features = true
+
+[lints.clippy]
+dbg_macro = "warn"
+manual_let_else = "warn"
+unnecessary_wraps = "warn"
+used_underscore_binding = "warn"
+type_complexity = "allow"
+pedantic = { level = "allow", priority = -1 }
+
+[lints.rust]
+unreachable_pub = "warn"

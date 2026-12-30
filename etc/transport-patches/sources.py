@@ -53,7 +53,7 @@ def run(argv, cwd, output, name):
     return result.stdout
 
 
-RECORDED_PATHS = {"libp2p-quic": "0.14.0", "quinn-proto": "0.11.19"}
+RECORDED_PATHS = {"libp2p-quic": "0.14.0", "libp2p-tls": "0.7.0", "quinn-proto": "0.11.19"}
 
 
 def validate_sources(packages, root, carried):
@@ -134,7 +134,7 @@ def provenance(root, output, name="libp2p-quic", version="0.14.0",
     patched = output / "patched"
     shutil.copytree(original, upstream)
     shutil.copytree(root / "patches" / name, patched)
-    if name == "libp2p-quic":
+    if name in {"libp2p-quic", "libp2p-tls"}:
         (upstream / "Cargo.toml.orig").replace(upstream / "Cargo.toml")
     for artifact in ("Cargo.lock", ".cargo-ok", ".cargo_vcs_info.json"):
         (upstream / artifact).unlink(missing_ok=True)
@@ -170,14 +170,16 @@ def main():
                 carried = result["node"][mode]
                 stock = result["comparison"][mode]
                 def normalized_features(lines):
-                    return [re.sub(r" \(\$NODE/patches/(?:libp2p-quic|quinn-proto)\)", "", line) for line in lines]
+                    return [re.sub(r" \(\$NODE/patches/(?:libp2p-quic|libp2p-tls|quinn-proto)\)", "", line) for line in lines]
                 if (normalized_packages(carried["packages"]) != normalized_packages(stock["packages"])
                         or normalized_features(carried["release_feature_tree"]) != normalized_features(stock["release_feature_tree"])):
                     raise RuntimeError(f"{mode} graph differs beyond the intended QUIC source override")
-            result["source_override_comparison"] = "only recorded libp2p-quic and quinn-proto source identities differ"
+            result["source_override_comparison"] = "only recorded libp2p-quic, libp2p-tls and quinn-proto source identities differ"
         result["provenance"] = provenance(args.root.resolve(), output)
         result["quinn_provenance"] = provenance(args.root.resolve(), output / "quinn-proto",
             "quinn-proto", "0.11.19", "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe")
+        result["tls_provenance"] = provenance(args.root.resolve(), output / "libp2p-tls",
+            "libp2p-tls", "0.7.0", "01dc85ad2bbc3506502f430a00dd913ec87f31e1894291cb9b923168babb6485")
         result["status"] = "passed"
     finally:
         (output / "summary.json").write_text(json.dumps(result, indent=2) + "\n")

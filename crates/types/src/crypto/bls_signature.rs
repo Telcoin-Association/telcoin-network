@@ -91,6 +91,19 @@ impl Default for BlsSignature {
     }
 }
 
+/// Clears the signature, leaving the point at infinity ([`BlsSignature::default`]).
+///
+/// A signature is public, except where a secret is derived from it: the network keys are hashed
+/// from a signature over a fixed seed (issue #1732).
+impl zeroize::Zeroize for BlsSignature {
+    fn zeroize(&mut self) {
+        // SAFETY: blst's `Signature` is a `blst_p1_affine`, two field elements stored as arrays of
+        // integer limbs. It holds no pointers and has no `Drop`, and all zero bytes are a valid
+        // value: blst's affine encoding of the point at infinity.
+        unsafe { zeroize::zeroize_flat_type(&raw mut self.0) };
+    }
+}
+
 impl BlsAggregateSignature {
     // Aggregate
     pub fn aggregate(sigs: &[BlsSignature], sigs_groupcheck: bool) -> eyre::Result<Self> {
@@ -359,6 +372,16 @@ mod tests {
 
     fn make_intent_msg() -> IntentMessage<Vec<u8>> {
         to_intent_message(b"test payload".to_vec())
+    }
+
+    /// Zeroizing a signature leaves the point at infinity, which is what all zero bytes encode.
+    #[test]
+    fn zeroize_leaves_the_point_at_infinity() {
+        use zeroize::Zeroize as _;
+        let mut signature = make_keypair().sign(b"seed");
+        assert_ne!(signature, BlsSignature::default());
+        signature.zeroize();
+        assert_eq!(signature, BlsSignature::default());
     }
 
     /// The PoP message is byte-stable regardless of how the `BlsPublicKey` was decoded: a key

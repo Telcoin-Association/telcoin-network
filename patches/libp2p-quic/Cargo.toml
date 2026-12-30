@@ -57,3 +57,9 @@ pedantic = { level = "allow", priority = -1 }
 
 [lints.rust]
 unreachable_pub = "warn"
+
+# Issue #1942: a build through this manifest needs the carried libp2p-tls group list builders.
+[patch.crates-io]
+libp2p-tls = { path = "../libp2p-tls" }
+# The patched sources use carried quinn-proto items (IncomingStats, the negotiated group).
+quinn-proto = { path = "../quinn-proto" }
