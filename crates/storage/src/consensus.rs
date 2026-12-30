@@ -2023,9 +2023,21 @@ impl ConsensusChain {
     /// the pack, not necessarily durable yet, while the hint still says k-1, so a reader that takes
     /// the hint as the latest saved output (the node's leftover drain, which forwards up to it)
     /// misses k. This only raises the hint; lowering it is [`Self::clamp_latest_to_pack`]'s job, at
-    /// open. A static (imported) current pack is left alone: its saves never append, and an
-    /// imported suffix past the hint may hold outputs nothing has executed (see
-    /// [`Self::recover_latest_consensus_from_execution`]).
+    /// open.
+    ///
+    /// A static current pack is left alone. An import installed its files, and a save never appends
+    /// to it, so no cut-off append can have put its tip past the hint: whatever lies past the hint
+    /// is imported outputs that no save has reached, and later saves move the hint over them.
+    ///
+    /// That check is of the handle, not of where the files came from. [`Self::new`] and
+    /// [`Self::new_epoch`] open the pack of an installed epoch writable, and the raise can then
+    /// move the hint over an imported suffix. When the hint already names the epoch, the node's
+    /// replay at a restart saves that suffix first and leaves nothing to raise. A mode change's
+    /// re-entry does not replay, and the replay does not reach the suffix while the hint still
+    /// names the previous epoch. The raise is sound there too: an install takes only a whole chain
+    /// that ends at the final output of the epoch record it is given ([`Self::stream_import`]; a
+    /// partial import stays in staging), so the leftover drain forwards verified outputs, in
+    /// order, up to the epoch's close.
     ///
     /// Call it once the epoch's tasks have ended, after [`Self::persist_current`] and before
     /// anything reads the hint as the latest saved output (the node's leftover drain). A cut-off
