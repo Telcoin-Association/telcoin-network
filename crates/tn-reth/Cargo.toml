@@ -91,6 +91,7 @@ reth-metrics = { workspace = true }
 
 metrics = { workspace = true }
 rand = { workspace = true }
+rand_chacha = { workspace = true }
 rayon = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
