@@ -10,6 +10,7 @@ use std::{
 use serde::{de::DeserializeOwned, Serialize};
 use tn_types::try_decode;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
+use zstd::zstd_safe::{find_frame_compressed_size, zstd_sys::ZSTD_MAGICNUMBER};
 
 use crate::archive::{
     crc::{crc32, crc32_update},
@@ -27,6 +28,24 @@ fn zstd_decode_error(e: io::Error) -> FetchError {
     FetchError::DeserializeValue(format!("zstd: {e}"))
 }
 
+/// Check that `compressed` is exactly one zstd data frame, from its first byte to its last, as the
+/// pack writer stores a record.
+///
+/// `find_frame_compressed_size` gives the length of the first frame, so a payload with anything
+/// after that frame does not match. It accepts a skippable frame (RFC 8878 3.1.2) as well, which
+/// carries no content, so the magic number of a data frame is checked too. This reads the frame's
+/// header and block headers only: whether the blocks decode is left to the decoder.
+fn check_single_frame(compressed: &[u8]) -> Result<(), FetchError> {
+    let is_data_frame = compressed.starts_with(&ZSTD_MAGICNUMBER.to_le_bytes());
+    let is_whole = find_frame_compressed_size(compressed) == Ok(compressed.len());
+    (is_data_frame && is_whole).then_some(()).ok_or_else(|| {
+        FetchError::DeserializeValue(format!(
+            "zstd: {} stored bytes are not exactly one frame",
+            compressed.len()
+        ))
+    })
+}
+
 /// Decompress a zstd record `compressed` payload into `out`, enforcing the in-memory
 /// `MAX_RECORD_SIZE` cap on the decompressed size, so an oversized record is reported as
 /// `RequestedDecompressSizeTooLarge`, and the [`stored_bound`] on the stored size, so a record
@@ -36,15 +55,19 @@ fn zstd_decode_error(e: io::Error) -> FetchError {
 /// (`PackInner::read_record_into`), which decompresses into a fresh buffer and then decodes the
 /// slice, and the import's `ImportRecords::next`. Clears `out` first and returns a borrow of it.
 ///
+/// The payload must be exactly one zstd data frame ([`check_single_frame`]). Anything else is
+/// refused as `DeserializeValue` before it is decoded.
+///
 /// The record's frame passed its CRC before this runs, so a payload zstd rejects is what the writer
 /// produced, not a read failure: it is reported as a decode fault, never as `IO` (a peer stream's
 /// importer treats `IO` as a transport failure that says nothing about the bytes). The peer paths
-/// map a decode fault to `PackError::UndecodableRecord` (`record_read_error`), so a padded record
-/// fails the probe and the peer is marked for the epoch.
+/// map a decode fault to `PackError::UndecodableRecord` (`record_read_error`), so a record refused
+/// here fails the probe and the peer is marked for the epoch.
 pub(crate) fn decompress_checked<'a>(
     compressed: &[u8],
     out: &'a mut Vec<u8>,
 ) -> Result<&'a [u8], FetchError> {
+    check_single_frame(compressed)?;
     let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(zstd_decode_error)?;
     decoder.window_log_max(24).map_err(zstd_decode_error)?;
     out.clear();
@@ -72,8 +95,8 @@ pub(crate) fn decompress_checked<'a>(
 ///
 /// What the bound gives the sync rate meter: a record must fit zstd's worst case for its decoded
 /// content, so one record can be credited at most about its decoded size `n` plus `n / 256 + 127`
-/// bytes. The bound does not refuse padding that fits under it, and bytes after the last decoded
-/// record are still credited, since the meter counts stored bytes as they arrive.
+/// bytes. [`check_single_frame`] separately requires the payload to be one frame. Bytes after the
+/// last decoded record are still credited, since the meter counts stored bytes as they arrive.
 pub(crate) fn stored_bound(content_len: usize) -> usize {
     zstd::zstd_safe::compress_bound(content_len).saturating_add(64)
 }
@@ -551,8 +574,8 @@ mod tests {
     }
 
     /// A skippable frame (RFC 8878 3.1.2) before or after a record's real frame is padding. The
-    /// zstd crate's multi-frame decoder skips it and yields the content (pinned here: it is why
-    /// the decode needs the bound), and [`decompress_checked`] refuses the record as
+    /// zstd crate's multi-frame decoder skips it and yields the content (pinned here), and
+    /// [`decompress_checked`] refuses the record as
     /// `DeserializeValue` (GHSA-8fj9-xc3h-gmxm, #1787). The plain real frame passes.
     #[test]
     fn decompress_checked_refuses_skippable_frame_padding() {
@@ -575,6 +598,72 @@ mod tests {
                 decompress_checked(stored, &mut out),
                 Err(FetchError::DeserializeValue(_))
             ));
+        });
+    }
+
+    /// A payload that is not exactly one data frame is refused as `DeserializeValue`, by
+    /// [`check_single_frame`] and so by [`decompress_checked`].
+    #[test]
+    fn decompress_checked_refuses_all_but_one_frame() {
+        let content = pseudo_random(64);
+        let real = compress(&content);
+        let pad = skippable(8);
+        let n = content.len();
+        let cases = [
+            ("two data frames", [&real[..], &real[..]].concat(), 2 * n),
+            ("one trailing byte", [&real[..], &[0_u8][..]].concat(), n),
+            ("skippable frame before", [&pad[..], &real[..]].concat(), n),
+            ("skippable frame after", [&real[..], &pad[..]].concat(), n),
+            ("skippable frame alone", pad.clone(), 0),
+            ("empty input", Vec::new(), 0),
+        ];
+        let refused =
+            |result: Result<(), FetchError>| matches!(result, Err(FetchError::DeserializeValue(_)));
+        let accepted: Vec<&str> = cases
+            .iter()
+            .filter(|(name, stored, content_len)| {
+                assert!(stored.len() <= stored_bound(*content_len), "{name} is over the bound");
+                let checked = check_single_frame(stored);
+                let decoded = decompress_checked(stored, &mut Vec::new()).map(|_| ());
+                !(refused(checked) && refused(decoded))
+            })
+            .map(|(name, ..)| *name)
+            .collect();
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    }
+
+    /// The [`stored_bound`] applies to a payload that is one whole data frame too: a frame of
+    /// one-byte raw blocks decodes to its content, is stored in more bytes than the bound, and is
+    /// refused as `DeserializeValue` (#1787).
+    #[test]
+    fn decompress_checked_refuses_one_frame_over_the_bound() {
+        let content = pseudo_random(4096);
+        // the magic number, a frame header descriptor with no content size, checksum or
+        // dictionary, and a window descriptor of 2^17 bytes
+        let mut frame = [&ZSTD_MAGICNUMBER.to_le_bytes()[..], &[0x00, 7 << 3]].concat();
+        for (index, byte) in content.iter().enumerate() {
+            // a block header: the last-block flag, block type 0 (raw), and a size of one byte
+            let last = u8::from(index + 1 == content.len());
+            frame.extend_from_slice(&[last | 1 << 3, 0, 0, *byte]);
+        }
+
+        check_single_frame(&frame).expect("one frame");
+        assert_eq!(zstd::decode_all(&frame[..]).expect("frame decodes"), content);
+        assert!(frame.len() > stored_bound(content.len()));
+        assert!(matches!(
+            decompress_checked(&frame, &mut Vec::new()),
+            Err(FetchError::DeserializeValue(_))
+        ));
+    }
+
+    /// One data frame is accepted, and so is the frame the writer stores for empty content.
+    #[test]
+    fn decompress_checked_accepts_one_frame() {
+        [Vec::new(), pseudo_random(64)].iter().for_each(|content| {
+            let stored = compress(content);
+            check_single_frame(&stored).expect("one frame");
+            let mut out = Vec::new();
+            assert_eq!(decompress_checked(&stored, &mut out).expect("one frame"), &content[..]);
         });
     }
 }

@@ -4627,8 +4627,8 @@ impl Inner {
         // sender's bytes; one that reads but is wrong (a failed CRC, another epoch's uid, a
         // foreign app number), or a stream that ends before its header is complete (see
         // `record_read_error`), is. Its frames are read raw (`pump_import_frames`) and decoded
-        // by `ImportRecords::next` with `decompress_checked`, which bounds the stored size of
-        // every zstd record (#1787).
+        // by `ImportRecords::next` with `decompress_checked`, which requires every zstd record to
+        // be exactly one frame and bounds its stored size (#1787).
         let mut stream_iter =
             AsyncPackIter::<PackRecord, R>::open(stream, epoch as u64, PACK_VERSION)
                 .await
@@ -6027,9 +6027,10 @@ struct ImportRecords {
 
 impl ImportRecords {
     /// The next record, or `None` at the stream's clean end. Bytes that do not decompress or
-    /// decode are the sender's ([`record_read_error`]), and so is a record stored in more than
-    /// `stored_bound` of its content (`decompress_checked`, #1787). A reader that is gone
-    /// without reporting an end means the import was abandoned: its future was dropped.
+    /// decode are the sender's ([`record_read_error`]), and so is a zstd record that
+    /// `decompress_checked` refuses: one that is not exactly one frame, or is stored in more than
+    /// `stored_bound` of its content (#1787). A reader that is gone without reporting an end means
+    /// the import was abandoned: its future was dropped.
     fn next(&mut self) -> Result<Option<ImportRecord>, PackError> {
         let Some(frame) = self.frames.blocking_recv() else {
             return Err(PackError::ReadError("stream import abandoned".to_string()));
@@ -6430,9 +6431,9 @@ impl OutputStreamDecoder {
 /// ConsensusOutput, verifying the header's digest equals `expected_digest` the instant it is read —
 /// BEFORE any batch record is buffered. Used on the requested-output receive path, where the
 /// expected header hash is already known (from verified gossip / a verified descendant's parent).
-/// A mismatch is [`PackError::UnexpectedConsensusDigest`] and no batch bytes are read. A record
-/// stored in more than `stored_bound` of its content is [`PackError::UndecodableRecord`]
-/// (`decompress_checked`, #1787).
+/// A mismatch is [`PackError::UnexpectedConsensusDigest`] and no batch bytes are read. A zstd
+/// record that `decompress_checked` refuses is [`PackError::UndecodableRecord`]: one that is not
+/// exactly one frame, or is stored in more than `stored_bound` of its content (#1787).
 pub async fn bytes_to_verified_output<R: AsyncRead + Unpin>(
     stream: R,
     compression: PackCompression,
@@ -9199,7 +9200,8 @@ pub(crate) mod test {
             .chain(payload.iter().copied())
             .collect();
         let new_len = u32::try_from(new_payload.len()).expect("padded length").to_le_bytes();
-        // The CRC exactly as `AsyncPackIter::read_frame` computes it, so only the bound refuses.
+        // The CRC exactly as `AsyncPackIter::read_frame` computes it, so `decompress_checked` is
+        // what refuses the record.
         let crc = crc32_update(crc32(&new_len), &new_payload);
         let padded: Vec<u8> = new_len
             .into_iter()
