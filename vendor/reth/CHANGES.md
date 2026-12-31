@@ -535,7 +535,7 @@ cleanly; if it conflicts, take upstream's side for the files listed here.
   `crates/storage/nippy-jar/tests/fixtures/zstd-0.13/` (a dictionary and blocks written with zstd
   0.13, and upstream's README for them).
   *Why*: TN's static files (headers, transactions, receipts) are zstd-compressed with
-  dictionaries, and TN ships zstd 0.13.3. The test fails if a zstd bump stops reading what 0.13
+  dictionaries, and TN ships zstd 0.13. The test fails if a zstd bump stops reading what 0.13
   wrote, before any datadir meets it. No shipped code changes. *Tests*: reth-nippy-jar and reth-db
   51/51. *Upstream*: n/a (upstream commit).
 
