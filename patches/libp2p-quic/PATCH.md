@@ -13,7 +13,7 @@ This directory holds a vendored copy of `libp2p-quic` with a small additive chan
   quinn-proto 0.11.19, rustls 0.23.46, AWS-LC 1.18.1 / 0.45.0 and rustls-webpki 0.103.16.
   The carried `Cargo.lock` of this crate pins the provider and quinn versions of the node:
   quinn 0.11.9, AWS-LC 1.18.1 / 0.45.0, rustls-webpki 0.103.16, libp2p-identity 0.3.0 and
-  tokio 1.53.1. The own-manifest tests therefore run on the stack the node ships.
+  tokio 1.53.3. The own-manifest tests therefore run on the stack the node ships.
 - Dependencies, features and crypto provider are the same as upstream (tokio feature, quinn
   `rustls-aws-lc-rs` and `futures-io`, ring). `Cargo.toml` is the upstream
   `Cargo.toml.orig` with registry versions in place of workspace references, so the crate
