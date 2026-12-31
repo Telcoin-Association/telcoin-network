@@ -10,7 +10,7 @@ use std::{
 
 use eyre::WrapErr as _;
 use reqwest::Client;
-use tn_types::{Noticer, ShutdownNotifier, TaskError, TaskManager};
+use tn_primitives::{Noticer, ShutdownNotifier, TaskError, TaskManager};
 use tracing::{info, warn};
 use url::Url;
 

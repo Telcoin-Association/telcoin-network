@@ -241,6 +241,25 @@ check_image_context() {
     echo "$bin image context resolves and compiles: ${paths[*]}"
 }
 
+# The worker gateway builds without the node's crates (#1676): of the crates in this repository,
+# its dependency graph may hold only the gateway itself, tn-metrics and tn-primitives. Anything
+# else (tn-types, a vendored reth crate, a carried patch) means a dependency brought the node's
+# graph back into an internet-facing binary. Normal and build edges on every target, for the
+# package alone, as its image builds it. `cargo tree` prints a path crate with its directory in
+# parentheses and a registry crate without one. Resolves only; compiles nothing.
+check_gateway_graph() {
+    local found
+    found=$(cargo tree --locked -p tn-worker-gateway -e normal,build --target all --prefix none |
+        grep -F ' (/' | cut -d' ' -f1 | LC_ALL=C sort -u | tr '\n' ' ')
+    if [[ $found != "tn-metrics tn-primitives tn-worker-gateway " ]]; then
+        echo "check_gateway_graph: the worker gateway's graph holds these repository crates:" \
+            "${found:-none}" >&2
+        echo "check_gateway_graph: expected only tn-metrics tn-primitives tn-worker-gateway" >&2
+        return 1
+    fi
+    echo "worker gateway graph holds no node crate: $found"
+}
+
 # The instructions of Dockerfile "$1", one per line, with comment lines dropped and continued
 # lines joined, so a rule can read an instruction that spans lines (the cargo build's RUN does).
 dockerfile_instructions() {
@@ -435,6 +454,8 @@ lane_test_default() {
     # the resolved features (compiles nothing); its planted-workspace tests run first.
     run python3 -B -I -m unittest discover -s etc -p 'test_backend_gate.py'
     run ./etc/backend-gate.sh
+    # The gateway's own graph holds none of the node's crates (#1676). Resolves only.
+    check_gateway_graph
     # Keep this library-only: workspace tests unify dev-dependency features and can
     # hide missing dependency features in tn-types/test-utils.
     run cargo check --locked -p tn-types --features test-utils --lib
@@ -452,6 +473,12 @@ lane_test_default() {
     # images' COPY lists.
     run cargo build --locked -p tn-worker-gateway --bin worker-gateway
     run cargo build --locked -p tn-node-record-api --bin node-record-api
+    # The gateway's tests cannot run with the features the gateway ships with: their fixtures
+    # need alloy's `full` set, and the workspace run below unifies features in any case. A test
+    # build of tn-primitives alone resolves alloy as the gateway's own build does, and its suite
+    # decodes and screens a transaction of each type with the calls the gateway's screen makes
+    # (#1676). A few seconds.
+    run cargo nextest run --locked -p tn-primitives "${run_mode[@]}"
     run cargo nextest run --locked --workspace "${run_mode[@]}"
     # New tn-lmdb datadirs are storage layout v2, so the run above gives every temp chain v2,
     # and layout v1 on tn-lmdb, which every testnet datadir migrated from MDBX keeps until it is
@@ -517,11 +544,12 @@ lane_test_mdbx() {
     # feature changes only tn-reth's own code (it adds no dependency and changes no feature of
     # any other package), so a package with no dependency path to tn-reth, dev-dependencies
     # included (`cargo tree --workspace -i tn-reth -e normal,build,dev`), builds and tests the
-    # same as in lane_test_default. The engine's, the adapter's and the engine bench's suites are such
-    # packages and are excluded. Every other package reaches tn-reth, if only through a dev-dependency, and
-    # reruns here (tn-utils, with no path either, holds a single test).
+    # same as in lane_test_default. The engine's, the adapter's and the engine bench's suites and
+    # tn-primitives' are such packages and are excluded. Every other package reaches tn-reth, if
+    # only through a dev-dependency, and reruns here (tn-utils, with no path either, holds a
+    # single test).
     run cargo nextest run --locked --workspace --exclude tn-lmdb --exclude tn-lmdb-reth \
-        --exclude tn-lmdb-bench --features tn-reth/mdbx "${run_mode[@]}"
+        --exclude tn-lmdb-bench --exclude tn-primitives --features tn-reth/mdbx "${run_mode[@]}"
     # The adiri-gated tn-reth suites on MDBX: the consensus-registry fork tests and their
     # determinism oracles read reth state through the database, and lane_test_adiri runs them
     # on tn-lmdb, the default backend, only. The other adiri packages have no database path of

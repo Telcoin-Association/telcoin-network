@@ -64,7 +64,7 @@ use hyper_util::{
 };
 use reqwest::Client;
 use serde::Serialize;
-use tn_types::{Noticer, TaskError, B256};
+use tn_primitives::{Noticer, TaskError, B256};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
@@ -2177,7 +2177,7 @@ mod tests {
         time::Instant,
     };
     use tempfile::NamedTempFile;
-    use tn_types::Notifier;
+    use tn_primitives::Notifier;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::TcpStream,
@@ -8499,8 +8499,8 @@ mod tests {
 
     /// The hash of [`SIGNED_TX`].
     fn submitted_hash() -> B256 {
-        let raw = tn_types::hex::decode(&SIGNED_TX[2..]).expect("fixture hex");
-        tn_types::keccak256(raw)
+        let raw = tn_primitives::hex::decode(&SIGNED_TX[2..]).expect("fixture hex");
+        alloy::primitives::keccak256(raw)
     }
 
     /// `eth_getTransactionCount` for [`ADDRESS`] at `block`.

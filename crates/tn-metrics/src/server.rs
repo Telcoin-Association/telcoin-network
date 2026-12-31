@@ -8,7 +8,7 @@
 
 use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
 
-use tn_types::TaskSpawner;
+use tn_primitives::TaskSpawner;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -180,7 +180,7 @@ pub async fn start_metrics_server(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tn_types::TaskManager;
+    use tn_primitives::TaskManager;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,

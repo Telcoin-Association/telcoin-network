@@ -41,7 +41,8 @@ not list.
 | how reth's test-only dependencies are pinned | `tn/test-only.lock`, `tn/lockfile.py` (DECISIONS.md D7) |
 
 TN code outside `crates/tn-reth` touches reth in a few places only: `tn-types` (primitives,
-`ChainSpec`, reth's `TaskSpawner` for TN's task manager), `tn-config`, `tn-exex`, `tn-lmdb-reth`
+`ChainSpec`), `tn-primitives` (reth's `TaskSpawner` for TN's task manager, behind its `reth`
+feature), `tn-config`, `tn-exex`, `tn-lmdb-reth`
 (implements `reth-db-api` over tn-lmdb, the default execution database), `tn-storage`
 (`reth-libmdbx`: the old consensus DB its MDBX migration reads, and a test backend), and
 `reth-metrics` derives in several crates (usage-map.md has the list).

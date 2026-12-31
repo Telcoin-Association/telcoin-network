@@ -45,7 +45,7 @@ use std::{
 
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
-use tn_types::{Noticer, TaskError};
+use tn_primitives::{Noticer, TaskError};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 use tracing::{debug, info, warn};
 use url::Url;
@@ -706,7 +706,7 @@ mod tests {
     use crate::{proxy::UpstreamClientBuilder, telemetry::test_utils::CapturedMetrics};
     use axum::{body::Body, response::IntoResponse as _, routing::get, Router};
     use std::{io, net::SocketAddr, sync::atomic::AtomicU8};
-    use tn_types::Notifier;
+    use tn_primitives::Notifier;
     use tokio::net::TcpListener;
 
     /// The accepting half of [`parse_readiness`], which the payload tests

@@ -17,8 +17,9 @@ still prints v1.11.3: upstream did not bump the workspace version for v1.11.4 ei
 
 `crates/tn-reth` is the boundary. Outside it, TN touches reth in only a few places:
 
-- `tn-types` (`crates/types/src/`): primitives (`lib.rs:88-101`), `ChainSpec` (`genesis.rs:13`),
-  and reth's `TaskSpawner` trait, implemented for TN's spawner (`task_manager.rs:626`).
+- `tn-types` (`crates/types/src/`): primitives (`lib.rs`) and `ChainSpec` (`genesis.rs`).
+- `tn-primitives` (`crates/primitives/src/task_manager.rs`): reth's `TaskSpawner` trait,
+  implemented for TN's spawner behind the crate's `reth` feature, which `tn-types` turns on.
 - `tn-config`: `ChainSpec` (`crates/config/src/node.rs:4`).
 - `tn-exex`: two items, `Chain` and `CanonStateNotification`.
 - `tn-lmdb-reth`: the reth DB API (`reth-db-api`, `reth-storage-errors`), which it implements
@@ -72,7 +73,7 @@ names another crate.
 | reth-errors | `ProviderError`, `RethError`, `BlockExecutionError`, `BlockValidationError` | moderate |
 | reth-stages-types / reth-prune-types | Checkpoint types written by snapshot restore | light |
 | reth-network-api / -network-peers / reth-eth-wire-types | **Type-only.** `WorkerNetwork` stub impls of `NetworkInfo` and `PeersInfo` (`worker.rs:269-332`) for the `EthApi`, `web3_` and `net_` bounds (the only two network traits left, TN-0031); `Enr`, `NodeRecord`, `PeerId`; `BlockHashNumber` (`env/epoch.rs:80`); `NoopNetwork` in tests | light |
-| reth-tasks, -db-common, -cli-util, -tokio-util, -tracing | `TaskSpawner` (implemented in tn-types), `Runtime`; `init_genesis_with_settings`; 3 parsers; `EventSender`; `Layers` | light |
+| reth-tasks, -db-common, -cli-util, -tokio-util, -tracing | `TaskSpawner` (implemented in tn-primitives behind its `reth` feature, which tn-types turns on), `Runtime`; `init_genesis_with_settings`; 3 parsers; `EventSender`; `Layers` | light |
 | reth-trie-sparse | No items: a dependency only to set its `std` and `metrics` features (`lib.rs:77`) | features only |
 | reth-metrics | `Metrics` derive in 9 TN crates: tn-reth, tn-node, tn-engine, tn-network-libp2p, tn-batch-builder, state-sync, tn-executor, tn-worker, tn-primary | light |
 | reth-execution-types | `Chain` re-export in tn-exex (`crates/exex/src/notification.rs:36`) | 1 item |

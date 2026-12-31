@@ -90,7 +90,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use tn_types::{Noticer, TaskError};
+use tn_primitives::{Noticer, TaskError};
 use tokio::time::MissedTickBehavior;
 
 use crate::{
@@ -1170,7 +1170,7 @@ mod tests {
         let limiters = Arc::new(limiters(clock.clone(), Some(limit(10, 2)), None, 16));
         assert!(limiters.check(Some(ip(1))).is_ok());
         clock.advance(Duration::from_secs(1));
-        let shutdown = tn_types::Notifier::new();
+        let shutdown = tn_primitives::Notifier::new();
         let task = tokio::spawn(run_gc(Arc::clone(&limiters), shutdown.subscribe()));
         // the task starts its ticker and takes the immediate first tick
         tokio::task::yield_now().await;

@@ -8,6 +8,7 @@ members = [
     "crates/engine",
     "crates/exex",
     "crates/node",
+    "crates/primitives",
     "crates/storage",
     "crates/test-utils",
     "crates/test-utils-committee",
@@ -94,14 +95,14 @@ all = "warn"
 clap = "4"
 eyre = "0.6"
 futures = "0.3"
-tokio = { version = "1.44", default-features = false }
+tokio = { version = "1.53.3", default-features = false }
 tracing = "0.1.0"
 tracing-subscriber = { version = "0.3.20", default-features = false }
 metrics = "0.24"                                       # Must stay in sync with reth's `metrics` version - a mismatch silently splits the global recorder
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 metrics-process = "2.4"
 metrics-util = "0.20"
-serde_json = "1.0.94"
+serde_json = "1.0.157"
 humantime-serde = "1.1"
 fdlimit = "0.3.0"
 snap = "1.1.1"
@@ -192,6 +193,12 @@ reth-metrics = { path = "vendor/reth/crates/metrics" }
 # hash flooding, and provides `Address::random*`. reth-network-types used to enable it; TN now
 # asks for it itself (vendor/reth CHANGES.md TN-0031).
 alloy = { version = "1.6.3", features = ["full", "rand"] }
+# The alloy crates tn-primitives names one by one, so that the worker gateway builds without the
+# `alloy` umbrella and its `full` feature set. Same requirements as vendor/reth/Cargo.toml; the
+# umbrella re-exports these crates, so both routes name the same types.
+alloy-consensus = { version = "1.6.3", default-features = false }
+alloy-eips = { version = "1.6.3", default-features = false }
+alloy-primitives = { version = "1.5.6", default-features = false }
 alloy-rlp = "0.3.13"
 alloy-evm = { version = "0.27.2" }
 # ML-DSA-65 verification for the EIP-8051 precompile. Default features are off: `ring-io` and
@@ -215,6 +222,7 @@ assert_matches = { version = "1.5.0" }
 
 # common
 tn-types = { path = "./crates/types" }
+tn-primitives = { path = "./crates/primitives" }
 tn-metrics = { path = "./crates/tn-metrics" }
 tn-reth = { path = "./crates/tn-reth" }
 tn-lmdb = { path = "./crates/tn-lmdb" }
@@ -243,7 +251,7 @@ match_opt = "0.1.2"
 memmap2 = "0.9"
 serde = { version = "^1.0", features = ["derive", "rc"] }
 serde_repr = "0.1"
-rand = "0.9"
+rand = "0.9.3"
 rand_chacha = "0.9"
 thiserror = "1.0.50"
 tempfile = "3.3.0"

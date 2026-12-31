@@ -18,8 +18,10 @@ bincode = { workspace = true }
 reth-primitives-traits = { workspace = true }
 reth-ethereum-primitives = { workspace = true }
 reth-chainspec = { workspace = true }
-reth-tasks = { workspace = true }
-futures = { workspace = true }
+# the task manager, the shutdown notifier and the gateway's transaction types, re-exported from
+# `src/lib.rs` and `src/error.rs`;
+# `reth` adds the reth task-spawner implementations the node needs
+tn-primitives = { workspace = true, features = ["reth"] }
 indexmap = { workspace = true }
 rand = { workspace = true }
 roaring = { workspace = true }
@@ -29,7 +31,7 @@ serde_yaml = { workspace = true }
 serde_repr = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "macros", "signal"] }
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
 tracing = { workspace = true }
 eyre = { workspace = true }
 parking_lot = { workspace = true }
