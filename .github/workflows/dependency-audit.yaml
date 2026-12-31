@@ -1,0 +1,70 @@
+# etc/dependency-audit.sh on the root Cargo.lock: advisories and yanked versions among the locked
+# registry packages. The script's header says what fails it, and its ACCEPTED list holds the
+# entries that have no release to move to.
+#
+# Weekly, because an advisory can appear with no change here, and on a pull request that changes
+# the lock file, the script or this file.
+#
+# Not a required check: `CI Success` stays the only one, and this job is not in its needs list
+# (.github/ACTIONS.md, "Dependency audit"). An advisory published overnight must not stop the
+# merge queue.
+name: Dependency audit
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.lock"
+      - "etc/dependency-audit.sh"
+      - ".github/workflows/dependency-audit.yaml"
+  workflow_dispatch:
+  schedule:
+    # Mondays, off the top of the hour to dodge the scheduled-load spike.
+    - cron: "43 7 * * 1"
+
+# Cancel superseded runs on a pull request only.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Reads the repository and public registries. On a pull request the script is the pull request's
+# own, so no `run:` step gets a secret or a token in its environment.
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # No submodule: the audit reads the root lock file only.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      # Downloads the release archive and checks its SHA-256 before extracting anything, like
+      # `Install Foundry` in pr.yaml. The two values move together, by hand: .github/ACTIONS.md
+      # ("Dependency audit") has the procedure. The digest is that of the x86_64 Linux archive,
+      # because ubuntu-latest is x64.
+      - name: Install cargo-audit
+        env:
+          CARGO_AUDIT_VERSION: 0.22.2
+          CARGO_AUDIT_SHA256: ab28a1bdb54db4d5d8ad5981cf1f959410370b3d28250dbd35f6a44248620e39
+        run: |
+          set -euo pipefail
+          name="cargo-audit-x86_64-unknown-linux-gnu-v${CARGO_AUDIT_VERSION}"
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/${name}.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/${name}.tgz"
+          echo "${CARGO_AUDIT_SHA256}  ${RUNNER_TEMP}/${name}.tgz" | sha256sum --check --strict -
+          tar -xzf "${RUNNER_TEMP}/${name}.tgz" -C "${RUNNER_TEMP}" "${name}/cargo-audit"
+          echo "${RUNNER_TEMP}/${name}" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/${name}/cargo-audit" --version
+
+      # cargo audit asks `cargo` for its version. The runner image's own stable Rust answers, so
+      # the toolchain in rust-toolchain.toml is not downloaded for it.
+      - name: Audit Cargo.lock
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: ./etc/dependency-audit.sh
