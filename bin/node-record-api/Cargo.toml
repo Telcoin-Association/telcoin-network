@@ -67,6 +67,8 @@ socket2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# the refresh scheduler's tests run on a paused clock
+tokio = { workspace = true, features = ["test-util"] }
 # `ServiceExt::oneshot` for driving the router in-process
 tower = { workspace = true, features = ["util"] }
 # a real worker swarm for `tests/live_dht.rs`
