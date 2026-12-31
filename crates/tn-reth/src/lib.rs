@@ -167,9 +167,11 @@ pub use evm::faucet_mint_role_slot;
 #[cfg(not(feature = "faucet"))]
 pub use evm::TIMELOCK_DURATION;
 pub use evm::{
-    add_bls_precompile, add_telcoin_precompile, burnCall, calculate_gas_penalty, claimCall,
-    grantMintRoleCall, hasMintRoleCall, mintCall, revokeMintRoleCall, totalSupplyCall,
-    BLS_G1_PRECOMPILE_ADDRESS, TELCOIN_PRECOMPILE_ADDRESS,
+    add_bls_precompile, add_ml_dsa_precompile, add_telcoin_precompile, burnCall,
+    calculate_gas_penalty, claimCall, grantMintRoleCall, hasMintRoleCall, mintCall,
+    ml_dsa_precompile_active, revokeMintRoleCall, totalSupplyCall, MlDsaActivation,
+    MlDsaActivationError, BLS_G1_PRECOMPILE_ADDRESS, ML_DSA_65_PRECOMPILE_ADDRESS,
+    TELCOIN_PRECOMPILE_ADDRESS,
 };
 pub use forward::{ForwardTargetPolicy, WorkerRpcForwarder};
 pub use metrics::report_db_metrics;

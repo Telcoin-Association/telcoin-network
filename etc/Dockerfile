@@ -21,8 +21,9 @@ ENV CARGO_PROFILE_RELEASE_STRIP=true
 # both. mold emits standard ELF, so the binary behaves the same. Docker builds only.
 # RUSTFLAGS from the environment replaces, rather than extends, any build.rustflags or
 # target.<triple>.rustflags in .cargo/config.toml, for every crate and build script in this
-# build. That config sets only profiles today; a rustflags entry added there must be repeated
-# here or Docker builds silently drop it.
+# build. That config sets no rustflags today, only profiles and an [env] entry, which cargo
+# applies in this build too; a rustflags entry added there must be repeated here or Docker builds
+# silently drop it.
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 
 WORKDIR /usr/src/telcoin-network

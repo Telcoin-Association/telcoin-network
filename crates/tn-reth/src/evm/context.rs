@@ -8,9 +8,10 @@
 //! inner revm `Evm` value that `TNEvmFactory` wraps in a `TNEvm`.
 //!
 //! Note: the builders here install revm's stock precompiles as a placeholder; the factory
-//! immediately replaces that map with the TN set (stock + TEL + BLS G1), so the stock-only map
-//! never executes. TN-specific transaction semantics (`transact_system_call`,
-//! `transact_pre_genesis_create`) live on `TNEvm` in the parent module, not here.
+//! immediately replaces that map with the TN set (stock + TEL + BLS G1, and ML-DSA-65 from its
+//! switch time), so the stock-only map never executes. TN-specific transaction semantics
+//! (`transact_system_call`, `transact_pre_genesis_create`) live on `TNEvm` in the parent module,
+//! not here.
 
 use reth_evm::precompiles::PrecompilesMap;
 use reth_revm::{

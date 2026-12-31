@@ -103,6 +103,8 @@ eyre = { workspace = true }
 # `rpc-types-engine`: `traits.rs` and `rpc_server_args.rs` use `alloy::rpc::types::engine`.
 alloy = { workspace = true, features = ["genesis", "json-rpc", "rpc-types-engine", "rpc-types-mev"] }
 alloy-evm = { workspace = true }
+# ML-DSA-65 verification for the EIP-8051 precompile (`evm/ml_dsa_precompile`).
+aws-lc-rs = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
