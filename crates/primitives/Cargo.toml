@@ -2,13 +2,12 @@
 name = "tn-primitives"
 version.workspace = true
 edition = "2021"
-# Split out of tn-types, so it keeps that crate's license and authors.
+# Split out of tn-types, so it keeps that crate's license.
 license = "Apache-2.0"
 authors = [
     "Grant Kee <grant@telcoin.org>",
     "Steven Stanfield <steve@telcoin.org>",
     "Markus Osterlund <markus@telcoin.org>",
-    "Mysten Labs <build@mystenlabs.com>",
 ]
 description = "The part of tn-types that needs no node crate: the task manager and the transaction types the worker gateway screens with."
 publish = false

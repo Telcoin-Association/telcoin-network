@@ -700,10 +700,10 @@ New with `--redirect-queries`.
 - **Status:** #1612 (P25): partly fixed by #1639 (merged into this branch), which drops `tn-config` (61 fewer packages by that PR's count); `tn-types` and `tn-metrics` remain, and narrowing further needs a smaller crate split out of `tn-types`.
   That split is issue #1676, fixed by `refactor(worker-gateway): build the gateway without the node crates`: `tn-primitives`, split out of `tn-types`, holds the task manager, the transaction types the screen decodes with and `batch_allowlisted_tx_type`, and `tn-types` re-exports them, so the node's code is unchanged.
   The gateway and `tn-metrics` depend on `tn-primitives` in place of `tn-types`.
-  For x86_64 Linux, `cargo tree --locked -p tn-worker-gateway` now lists 339 packages, down from 465, and the only crates of this repository among them are the gateway, `tn-metrics` and `tn-primitives`: no libp2p, no vendored reth and no carried patch.
-  A build of the gateway alone, which leaves out its dev-dependencies, resolves 222 packages there, down from 449.
+  For x86_64 Linux, `cargo tree --locked -p tn-worker-gateway` now lists 338 packages, down from 465, and the only crates of this repository among them are the gateway, `tn-metrics` and `tn-primitives`: no libp2p, no vendored reth and no carried patch.
+  A build of the gateway alone, which leaves out its dev-dependencies, resolves 221 packages there, down from 449.
   `check_gateway_graph` in `etc/ci-lanes.sh` fails the default lane when another crate of this repository enters that build.
-  The default lane also runs `tn-primitives`' tests alone: that test build resolves alloy with the features the gateway ships with, and it decodes and screens a transaction of each type with the calls the gateway's screen makes.
+  The default lane also runs `tn-primitives`' tests alone: that test build resolves alloy with the features the gateway ships with, and it asks the allowlist about every type byte and decodes and screens a transaction of each type from 0 to 4 with the calls the gateway's screen makes.
 
 ### WG-39 TLS pitfalls: an empty root store builds silently — Low
 

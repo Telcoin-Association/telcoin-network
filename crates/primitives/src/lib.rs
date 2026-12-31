@@ -48,9 +48,10 @@ pub fn batch_allowlisted_tx_type<T: Typed2718>(tx: &T) -> bool {
 mod tests {
     use super::*;
     use alloy_consensus::{
-        SignableTransaction, Transaction, TxEip1559, TxEip2930, TxEip7702, TxLegacy,
+        BlobTransactionSidecar, SignableTransaction, Transaction, TxEip1559, TxEip2930, TxEip4844,
+        TxEip4844WithSidecar, TxEip7702, TxLegacy,
     };
-    use alloy_eips::eip2718::Encodable2718;
+    use alloy_eips::{eip2718::Encodable2718, eip7594::BlobTransactionSidecarVariant};
     use alloy_primitives::{address, keccak256, Signature, TxKind, U256};
 
     /// Decoding does not recover the signer, so any well-formed signature will do.
@@ -103,6 +104,47 @@ mod tests {
         let decoded = PooledTransaction::decode_2718(&mut raw.as_slice()).expect("decodes");
         assert_eq!(decoded.ty(), 4);
         assert!(!batch_allowlisted_tx_type(&decoded));
+    }
+
+    /// An EIP-2718 type byte on its own, to ask the allowlist about types no transaction has.
+    struct TypeByte(u8);
+
+    impl Typed2718 for TypeByte {
+        fn ty(&self) -> u8 {
+            self.0
+        }
+    }
+
+    /// The allowlist accepts types 0, 1 and 2 of all 256 type bytes. Asked about a decoded
+    /// transaction it answers the same: for each type byte EIP-2718 allows (up to `0x7f`), a
+    /// typed transaction decodes only under its own type.
+    #[test]
+    fn allowlists_exactly_three_of_every_type_byte() {
+        let sidecar = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::default());
+        let blob = TxEip4844WithSidecar::from_tx_and_sidecar(TxEip4844::default(), sidecar);
+        let typed = [
+            PooledTransaction::Eip2930(TxEip2930::default().into_signed(signature())),
+            PooledTransaction::Eip1559(TxEip1559::default().into_signed(signature())),
+            PooledTransaction::Eip4844(blob.into_signed(signature())),
+            PooledTransaction::Eip7702(TxEip7702::default().into_signed(signature())),
+        ];
+        for ty in 0..=u8::MAX {
+            let accepted = matches!(ty, 0..=2);
+            assert_eq!(batch_allowlisted_tx_type(&TypeByte(ty)), accepted, "type {ty}");
+            if ty > 0x7f {
+                continue;
+            }
+            for tx in &typed {
+                let mut raw = tx.encoded_2718();
+                raw[0] = ty;
+                let screened = PooledTransaction::decode_2718(&mut raw.as_slice())
+                    .ok()
+                    .map(|decoded| batch_allowlisted_tx_type(&decoded));
+                let own_type = tx.ty();
+                let expected = (ty == own_type).then_some(accepted);
+                assert_eq!(screened, expected, "type {own_type} sent as type {ty}");
+            }
+        }
     }
 
     #[test]
