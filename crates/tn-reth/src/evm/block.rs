@@ -129,7 +129,8 @@ use alloy::{
     sol_types::{SolCall as _, SolEventInterface as _},
 };
 use alloy_evm::{Database, Evm};
-use rand::{rngs::StdRng, seq::IteratorRandom, Rng as _, SeedableRng as _};
+use rand::{seq::IteratorRandom, Rng as _, SeedableRng as _};
+use rand_chacha::ChaCha12Rng;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_errors::{BlockExecutionError, BlockValidationError};
 use reth_evm::{
@@ -1645,7 +1646,7 @@ where
     ///
     /// `randomness` is `ctx.close_epoch`, the epoch-gated committee-shuffle seed (epoch seed chain
     /// value for fork-active epochs, legacy leader-aggregate keccak before the fork), used
-    /// verbatim as the `StdRng` seed, so every node derives the same RNG
+    /// verbatim as the `ChaCha12Rng` seed, so every node derives the same RNG
     /// stream. The downstream draw order is consensus-critical: the draws decide which
     /// validators survive the truncation to committee size.
     fn shuffle_new_committee(&mut self, randomness: B256) -> TnRethResult<Vec<Address>> {
@@ -1661,7 +1662,11 @@ where
         trace!(target: "engine", ?seed, "seed after");
 
         // used as deterministic randomness
-        let mut rng = StdRng::from_seed(seed);
+        //
+        // The generator is named instead of taken as `StdRng`, which `rand` documents as
+        // non-portable: any release may replace its algorithm. `ChaCha12Rng` is the algorithm
+        // `StdRng` wraps today, so the draws are the same.
+        let mut rng = ChaCha12Rng::from_seed(seed);
 
         assemble_new_committee(new_committee_size, all_active_validators, &mut rng)
     }
@@ -2302,7 +2307,7 @@ where
 fn assemble_new_committee(
     new_committee_size: usize,
     eligible_pool: Vec<ConsensusRegistry::ValidatorInfo>,
-    rng: &mut StdRng,
+    rng: &mut ChaCha12Rng,
 ) -> TnRethResult<Vec<Address>> {
     // a zero target would sail through the final length check below (`0 == 0`) and forward
     // `concludeEpoch([])` — an opaque on-chain revert; refuse it here with a distinct message
@@ -2404,7 +2409,7 @@ mod tests {
     fn assemble_rejects_undersized_pool() {
         let pool =
             vec![validator(1, ValidatorStatus::Active), validator(2, ValidatorStatus::Active)];
-        let mut rng = StdRng::from_seed([7u8; 32]);
+        let mut rng = ChaCha12Rng::from_seed([7u8; 32]);
 
         let result = assemble_new_committee(5, pool, &mut rng);
 
@@ -2428,7 +2433,7 @@ mod tests {
                 region: 0,
             })
             .collect();
-        let mut rng = StdRng::from_seed([7u8; 32]);
+        let mut rng = ChaCha12Rng::from_seed([7u8; 32]);
 
         let committee = assemble_new_committee(3, pool, &mut rng).ok();
 
@@ -2445,7 +2450,7 @@ mod tests {
             validator(2, ValidatorStatus::PendingExit),
             validator(3, ValidatorStatus::PendingExit),
         ];
-        let mut rng = StdRng::from_seed([7u8; 32]);
+        let mut rng = ChaCha12Rng::from_seed([7u8; 32]);
 
         let result = assemble_new_committee(3, pool, &mut rng);
 
@@ -2468,7 +2473,7 @@ mod tests {
             validator(4, ValidatorStatus::PendingExit),
             validator(5, ValidatorStatus::PendingExit),
         ];
-        let mut rng = StdRng::from_seed([42u8; 32]);
+        let mut rng = ChaCha12Rng::from_seed([42u8; 32]);
 
         let committee = assemble_new_committee(3, pool, &mut rng).ok();
 
@@ -2482,6 +2487,35 @@ mod tests {
                 Address::with_last_byte(3),
             ])
         );
+    }
+
+    /// Twelve eligible validators, seven of them active, fill a committee of ten: all seven active
+    /// validators plus three of the five pending-exit ones. The golden order pins both places the
+    /// generator is used, the pending-exit selection and the shuffle, over more draws than the
+    /// three-member committee above.
+    #[test]
+    fn assemble_with_pending_exit_fill_pins_deterministic_committee() {
+        let pending_exit = [2, 5, 7, 8, 11];
+        let pool = (1..=12)
+            .map(|n| {
+                let status = if pending_exit.contains(&n) {
+                    ValidatorStatus::PendingExit
+                } else {
+                    ValidatorStatus::Active
+                };
+                validator(n, status)
+            })
+            .collect();
+        // all 32 seed bytes differ from each other
+        let randomness = B256::new(std::array::from_fn(|i| 0xa5 ^ (i as u8 * 7)));
+        let mut rng = ChaCha12Rng::from_seed(randomness.0);
+
+        let committee = assemble_new_committee(10, pool, &mut rng).ok();
+
+        // Golden order for this seed; regenerate only when the shuffle algorithm changes on
+        // purpose.
+        let expected = [4, 9, 2, 1, 7, 6, 3, 12, 11, 10].map(Address::with_last_byte);
+        assert_eq!(committee, Some(expected.to_vec()));
     }
 
     /// A replayed close asking for a worker the closing block's rows do not cover fails, naming
@@ -2880,10 +2914,10 @@ mod tests {
     async fn test_committee_backfill_from_pending_exit() -> eyre::Result<()> {
         // the two validators that begin exiting need EOAs to sign their `beginExit` txns
         let mut exit_a_eoa =
-            TransactionFactory::new_random_from_seed(&mut StdRng::seed_from_u64(101));
+            TransactionFactory::new_random_from_seed(&mut ChaCha12Rng::seed_from_u64(101));
         let exit_a = exit_a_eoa.address();
         let mut exit_b_eoa =
-            TransactionFactory::new_random_from_seed(&mut StdRng::seed_from_u64(102));
+            TransactionFactory::new_random_from_seed(&mut ChaCha12Rng::seed_from_u64(102));
         let exit_b = exit_b_eoa.address();
 
         let all_validators = [
@@ -2897,7 +2931,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, addr)| {
-                let mut rng = StdRng::seed_from_u64(i as u64);
+                let mut rng = ChaCha12Rng::seed_from_u64(i as u64);
                 let bls = BlsKeypair::generate(&mut rng);
                 let pop = generate_proof_of_possession_bls_for_test(&bls, addr)
                     .expect("pop generation failed");
@@ -2922,7 +2956,7 @@ mod tests {
         };
 
         let governance_multisig =
-            TransactionFactory::new_random_from_seed(&mut StdRng::seed_from_u64(33));
+            TransactionFactory::new_random_from_seed(&mut ChaCha12Rng::seed_from_u64(33));
         let governance = governance_multisig.address();
         let tmp_genesis = tn_types::test_genesis().extend_accounts([
             (
@@ -3250,7 +3284,7 @@ mod tests {
         use alloy::consensus::TxType;
         use reth_primitives_traits::logs_bloom;
 
-        let mut rng = StdRng::seed_from_u64(0x7c);
+        let mut rng = ChaCha12Rng::seed_from_u64(0x7c);
         let shared_topic = B256::from(rng.random::<[u8; 32]>());
         let tx_types = [TxType::Legacy, TxType::Eip2930, TxType::Eip1559, TxType::Eip7702];
         for count in [0, 1, 2, 5, 33, 200] {

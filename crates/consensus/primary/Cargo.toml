@@ -24,7 +24,6 @@ tokio = { workspace = true, features = [
     "rt",
     "macros",
     "time",
-    "test-util",
 ] }
 tokio-util = { version = "0.7", features = ["compat", "io"] }
 tracing = { workspace = true }
@@ -49,6 +48,7 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 metrics-util = { workspace = true }
 proptest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tracing = { workspace = true }
 tn-storage = { workspace = true, features = ["test-utils"] }
 assert_matches = { workspace = true }

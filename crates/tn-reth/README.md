@@ -262,7 +262,7 @@ failure**:
    collateral), then `applySlashes(Slash[])` (the slashes carrier — the protocol passes an
    empty array today), then `concludeEpoch(address[])` over a committee assembled AFTER the
    slashes commit: the eligible pool (union of `Active`, `PendingActivation`, `PendingExit`)
-   is read from the registry, shuffled by a Fisher-Yates over an `StdRng` seeded with the
+   is read from the registry, shuffled by a Fisher-Yates over a `ChaCha12Rng` seeded with the
    epoch-close randomness, backfilled from pending-exit validators if the active set is short,
    truncated to `getNextCommitteeSize()`, and sorted by address. **The stage-ordering
    obligation lives in the client** — the registry only enforces the outcome (it validates the

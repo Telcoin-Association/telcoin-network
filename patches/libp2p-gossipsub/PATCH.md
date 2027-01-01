@@ -32,9 +32,11 @@ libp2p-connection-limits patches, to preserve upstream lints and style. The
   lines in `handle_prune`, before the `remove_peer_from_mesh` call that records the backoff)
   and its version. The five changes above re-applied with line offsets only, and the other
   `src/` files match the 0.50.1 archive byte for byte.
-- Runtime dependencies, versions and features match the published manifest. The root
-  lockfile changes only this crate's source and checksum, selecting the path package
-  without moving any dependency version. There is no separate patch lockfile.
+- Runtime dependencies, versions and features match the published manifest, except that
+  `async-channel` is dropped because nothing in the crate uses it. The root lockfile changes
+  this crate's source and checksum, selecting the path package, and no longer holds
+  `async-channel`, `event-listener` and `event-listener-strategy`, which nothing else needs.
+  No dependency version moves. There is no separate patch lockfile.
 - The published `[dev-dependencies]` table (`tokio`, `tracing-subscriber` and a second
   `libp2p-core` entry) served only the uncarried `tests/smoke.rs` and is dropped. Cargo
   refuses to test a non-member package that declares dev-dependencies, and it never

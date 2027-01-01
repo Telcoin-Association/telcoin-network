@@ -42,16 +42,14 @@ ENV CARGO_PROFILE_RELEASE_STRIP=true
 
 WORKDIR /usr/src/telcoin-network
 
-# Build dependencies, kept in step with etc/Dockerfile so the shared workspace
-# dependency graph compiles identically (some transitive crates need cmake /
-# libclang at build time). No libssl-dev / libapr1-dev: the workspace uses
-# rustls, and no crate in Cargo.lock links OpenSSL or APR (etc/Dockerfile
-# dropped them for the same reason).
+# Build dependencies. ring compiles C and assembly, which needs the C compiler.
+# No cmake / libclang, unlike etc/Dockerfile: on Linux no crate in the gateway's
+# own graph uses them. No libssl-dev / libapr1-dev: the workspace uses rustls,
+# and no crate in Cargo.lock links OpenSSL or APR (etc/Dockerfile dropped them
+# for the same reason).
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential \
-    cmake \
-    libclang-16-dev \
     pkg-config && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
@@ -59,10 +57,10 @@ RUN apt-get update && \
 COPY Cargo* ./
 COPY bin/ ./bin/
 COPY crates/ ./crates/
-COPY chain-configs/ ./chain-configs/
-COPY tn-contracts/ ./tn-contracts/
 # Workspace members and [patch.crates-io] path sources named by the root
 # Cargo.toml; cargo cannot load the workspace without them, even for -p.
+# chain-configs/ and tn-contracts/ are left out: only node crates read them at
+# compile time, and the gateway builds none of those.
 COPY examples/ ./examples/
 COPY patches/ ./patches/
 # The vendored reth: the root Cargo.toml's reth-* dependencies are paths into it.

@@ -62,7 +62,7 @@ and CI runs that command in `.github/workflows/pr.yaml` and
 `Test the carried TLS key exchange group lists`). The crate has its own `Cargo.lock` for that
 `--locked` run. That lock pins the provider stack of the node build in the resolved-stack
 bullet above: rustls 0.23.46, rustls-webpki 0.103.16, AWS-LC 1.18.1 / 0.45.0,
-libp2p-identity 0.3.0 and tokio 1.53.1. The carried tests therefore run on the stack the node
+libp2p-identity 0.3.0 and tokio 1.53.3. The carried tests therefore run on the stack the node
 ships.
 
 Key logging: the list builders set `key_log` to `rustls::KeyLogFile`, exactly as the stock

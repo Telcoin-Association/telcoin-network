@@ -337,7 +337,7 @@ the selection for the same seed and fork validators on different builds.
 **Recommendation.** Pin the PRNG to a versioned, reproducible algorithm
 constructed directly, so the swap choice is stable independent of the `rand`
 facade version. `rand_chacha::ChaCha12Rng::from_seed` matches the algorithm
-`StdRng` wraps in the locked `rand 0.9.2`, so that pin preserves today's swap
+`StdRng` wraps in the locked `rand 0.9`, so that pin preserves today's swap
 selection exactly with no coordinated change; `rand_chacha` is already a direct
 workspace dependency (`Cargo.toml:199-200`). Pinning `ChaCha20Rng` instead
 would change the concrete swap selection once (a one-time coordinated change).

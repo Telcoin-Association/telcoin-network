@@ -537,6 +537,39 @@ It runs on a `pull_request` or a push to `main` that touches `crates/tn-lmdb/**`
 It is not a required check and is not in `CI Success`'s `needs` list, so a red run blocks nothing but shows on the pull request; keep it that way (item 1 of "Repository settings this requires").
 The checkout takes no submodule (tn-lmdb needs none), the toolchain and `cargo-nextest` install steps are the same as the test lanes', and there is no dependency cache: a second architecture's entries would eat the quota the queue's entries need. tn-lmdb builds from cold in about a minute; tn-lmdb-reth adds the vendored reth database crates it adapts, a few minutes more, inside the job's 30-minute limit.
 
+## Dependency audit
+
+`.github/workflows/dependency-audit.yaml` (*Dependency audit*) runs `etc/dependency-audit.sh`, which runs `cargo audit` on the root `Cargo.lock` against the RustSec advisory database and the crates.io index.
+It fails on an advisory that the script's `ACCEPTED` list does not hold, on a yanked version, and on an `ACCEPTED` entry that no longer matches anything.
+Advisories of the `unmaintained` kind are printed and do not fail it.
+The script's header is the reference for what it checks, and `./etc/dependency-audit.sh` runs the same check locally.
+
+It runs every Monday at 07:43 UTC, by hand (*Dependency audit* -> *Run workflow*), and on a `pull_request` that touches `Cargo.lock`, the script or the workflow.
+It is not a required check and is not in `CI Success`'s `needs` list; keep it that way (item 1 of "Repository settings this requires").
+Its result changes when the advisory database does, with no commit here, and a required check that did so would stop the queue.
+It compiles nothing, so it has no dependency cache, and it runs the pull request's own copy of the script with no secret and no token in its environment.
+
+When it is red:
+
+- For an advisory or a yanked version, move the crate: `cargo update -p <crate>@<version> --precise <new version>`.
+- When no compatible release exists, `cargo tree --target all -i <crate>@<version>` shows which crate holds the version back. Add a line to `ACCEPTED` with the advisory id, the crate, its version and that requirement as the reason. An entry covers one version, so the advisory comes up again when the version changes. A yanked version cannot be accepted.
+- For a stale entry, delete the line that the message prints.
+
+`cargo-audit` is not installed by an action: the job downloads its release archive and checks it against a SHA-256 digest before extracting it, as `Install Foundry` does ("What a pin does not cover" above).
+Dependabot does not move that pin.
+To move it, set `CARGO_AUDIT_VERSION` and `CARGO_AUDIT_SHA256` together, with the digest these commands print; the two digests must be the same:
+
+```sh
+v=X.Y.Z   # the release to move to
+f="cargo-audit-x86_64-unknown-linux-gnu-v$v.tgz"
+curl -fsSLO "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$v/$f"
+gh api "repos/rustsec/rustsec/releases/tags/cargo-audit%2Fv$v" \
+  --jq '.assets[] | select(.name=="'"$f"'") | .digest'
+sha256sum "$f"
+```
+
+That pull request's own run tests the new pin, because it touches the workflow.
+
 ## Environment
 Attesting devs must have "MAINTAINER" role to update contract state.
 

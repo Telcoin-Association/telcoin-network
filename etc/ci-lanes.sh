@@ -257,7 +257,7 @@ check_gateway_graph() {
         echo "check_gateway_graph: expected only tn-metrics tn-primitives tn-worker-gateway" >&2
         return 1
     fi
-    echo "worker gateway graph holds no node crate: $found"
+    echo "worker gateway graph holds only these repository crates: ${found% }"
 }
 
 # The instructions of Dockerfile "$1", one per line, with comment lines dropped and continued
@@ -476,8 +476,8 @@ lane_test_default() {
     # The gateway's tests cannot run with the features the gateway ships with: their fixtures
     # need alloy's `full` set, and the workspace run below unifies features in any case. A test
     # build of tn-primitives alone resolves alloy as the gateway's own build does, and its suite
-    # decodes and screens a transaction of each type with the calls the gateway's screen makes
-    # (#1676). A few seconds.
+    # asks the allowlist about every type byte and decodes and screens a transaction of each type
+    # from 0 to 4 with the calls the gateway's screen makes (#1676). A few seconds.
     run cargo nextest run --locked -p tn-primitives "${run_mode[@]}"
     run cargo nextest run --locked --workspace "${run_mode[@]}"
     # New tn-lmdb datadirs are storage layout v2, so the run above gives every temp chain v2,
